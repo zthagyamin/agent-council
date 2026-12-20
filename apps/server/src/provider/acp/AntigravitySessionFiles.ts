@@ -8,7 +8,11 @@ import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 
 import { protoFields } from "./AntigravityChildWork.ts";
-import { antigravityManagedPath, antigravityProfileRoot } from "./AntigravityProfilePaths.ts";
+import {
+  antigravityManagedPath,
+  antigravityProfileRoot,
+  antigravitySqlitePath,
+} from "./AntigravityProfilePaths.ts";
 
 const isNativeSessionId = Schema.is(Schema.String.check(Schema.isUUID(4)));
 const decodeSessionMetadata = Schema.decodeEffect(
@@ -71,7 +75,7 @@ async function readDatabaseWorkspacePaths(
 
   let database: NodeSqlite.DatabaseSync | undefined;
   try {
-    database = new NodeSqlite.DatabaseSync(databasePath, { readOnly: true });
+    database = new NodeSqlite.DatabaseSync(antigravitySqlitePath(databasePath), { readOnly: true });
     database.exec("PRAGMA busy_timeout = 100");
     const rows = database
       .prepare("SELECT data FROM trajectory_metadata_blob WHERE length(data) <= ? LIMIT 2")

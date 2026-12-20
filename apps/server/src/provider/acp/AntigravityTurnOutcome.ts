@@ -11,12 +11,19 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import type * as EffectAcpSchema from "effect-acp/compat";
 
-import { antigravityManagedPath, antigravityProfileRoot } from "./AntigravityProfilePaths.ts";
+import {
+  antigravityManagedPath,
+  antigravityProfileRoot,
+  antigravitySqlitePath,
+} from "./AntigravityProfilePaths.ts";
 
 // CORTEX_STEP_TYPE_ERROR_MESSAGE in the native trajectory.
 const ERROR_STEP_TYPE = 17;
 // CORTEX_STEP_TYPE_PLANNER_RESPONSE: the model answered within this turn.
 const PLANNER_RESPONSE_STEP_TYPE = 15;
+const CHECKPOINT_STEP_TYPE = 23;
+const USER_INPUT_STEP_TYPE = 14;
+const TOOL_STEP_TYPE = 132;
 // The harness error text leads the payload; a Go stack trace follows it.
 const MAX_ERROR_PAYLOAD_BYTES = 16_384;
 // The Go harness's rendering of a Google API error, as the agent's api_errors.py reads it.
@@ -54,6 +61,13 @@ const QUOTA_EXHAUSTED = /\breason:QUOTA_EXHAUSTED\b/;
 // history, so every later prompt to that session fails the same way.
 const INVALID_THINKING_SIGNATURE =
   /\bmessages\.\d+\.content\.\d+(?:\.thinking\.signature: Field required|: Invalid `signature` in `thinking` block)/;
+// Antigravity re-inlines every historical media item since the last checkpoint. Once accumulated
+// media crosses the 24 MiB request budget, every later prompt to this native session fails the same way.
+export const INLINE_MEDIA_BUDGET_EXCEEDED =
+  /\bmediaresolve:\s*request inline media budget exceeded\b|\brequest media exceeds limit\s+\d+/i;
+// 24 MiB base64 budget ≈ 18 MiB raw media. Rotating at 6 MiB raw (~8 MiB base64) leaves ~16 MiB
+// base64 (~12 MiB raw) of headroom for a media-heavy next turn while never disturbing text-heavy chats.
+export const ANTIGRAVITY_PROACTIVE_MEDIA_ROTATION_RAW_BYTES = 6 * 1024 * 1024;
 const RESET_TIMESTAMP = /\bquotaResetTimeStamp:([^\s\]]+)/;
 const RESET_DELAY = /\bquotaResetDelay:((?:\d+(?:\.\d+)?(?:ns|us|µs|μs|ms|h|m|s))+)(?=[\s\]])/;
 // google.rpc.RetryInfo, which plain rate limits carry instead of a quota reset.
@@ -93,7 +107,7 @@ const sessionLogError = (cause: unknown) => new AntigravitySessionLogError({ cau
 const readSteps = <A>(file: string, read: (database: NodeSqlite.DatabaseSync) => A) =>
   Effect.try({
     try: () => {
-      const database = new NodeSqlite.DatabaseSync(file, { readOnly: true });
+      const database = new NodeSqlite.DatabaseSync(antigravitySqlitePath(file), { readOnly: true });
       try {
         database.exec("PRAGMA busy_timeout = 100");
         const hasSteps =
@@ -240,6 +254,18 @@ function turnFailure(
       threadDisposition: "broken",
     };
   }
+  if (INLINE_MEDIA_BUDGET_EXCEEDED.test(text)) {
+    return {
+      failure: makeProviderFailure({
+        class: "provider_error",
+        message:
+          "Antigravity's saved conversation exceeded the 24 MiB inline media limit. Rotating to a fresh Antigravity session with this thread's text context (send a follow-up if it does not resume automatically).",
+        code: "INLINE_MEDIA_BUDGET_EXCEEDED",
+        retryable: true,
+      }),
+      threadDisposition: "broken",
+    };
+  }
   const verification = verificationErrorInfo(text);
   if (verification !== undefined) {
     return reusable(
@@ -352,3 +378,88 @@ export const watchAntigravityPromptOutcome = Effect.fn("AntigravityTurnOutcome.w
     return turnFailure(result.stopReason, step, now);
   });
 });
+
+export type AntigravitySessionHealth = "healthy" | "broken" | "rotate_when_idle";
+
+/**
+ * Inspects an Antigravity session's unlinked SQLite log before resuming.
+ * Returns `"broken"` only for authoritative post-checkpoint error steps, and
+ * `"rotate_when_idle"` when binary media accumulated since the last checkpoint
+ * approaches the 24 MiB inline media request limit.
+ */
+export const inspectAntigravitySessionHealth = Effect.fn("AntigravityTurnOutcome.inspectHealth")(
+  function* (
+    profileDirectory: string,
+    sessionId: string,
+    options?: { readonly proactiveMediaBytesThreshold?: number },
+  ): Effect.fn.Return<AntigravitySessionHealth> {
+    if (!NATIVE_SESSION_ID.test(sessionId)) return "healthy";
+    const segments = [...conversationSegments, `${sessionId}.db`];
+    const databasePath = yield* Effect.tryPromise({
+      try: async () => {
+        const root = await antigravityProfileRoot(profileDirectory);
+        if (root === undefined) return undefined;
+        if ((await antigravityManagedPath(root, conversationSegments, "directory")) === undefined) {
+          return undefined;
+        }
+        return (await antigravityManagedPath(root, segments, "file"))?.path;
+      },
+      catch: sessionLogError,
+    }).pipe(Effect.orElseSucceed(() => undefined));
+    if (databasePath === undefined) return "healthy";
+    const threshold =
+      options?.proactiveMediaBytesThreshold ?? ANTIGRAVITY_PROACTIVE_MEDIA_ROTATION_RAW_BYTES;
+    return yield* readSteps(databasePath, (database): AntigravitySessionHealth => {
+      const checkpointRow = database
+        .prepare("SELECT COALESCE(MAX(idx), -1) AS idx FROM steps WHERE step_type = ?")
+        .get(CHECKPOINT_STEP_TYPE);
+      const lastCheckpointIdx = typeof checkpointRow?.idx === "number" ? checkpointRow.idx : -1;
+      const errorRow = database
+        .prepare(
+          `SELECT substr(step_payload, 1, ?) AS payload
+           FROM steps WHERE idx > ? AND step_type = ? ORDER BY idx DESC LIMIT 1`,
+        )
+        .get(MAX_ERROR_PAYLOAD_BYTES, lastCheckpointIdx, ERROR_STEP_TYPE);
+      if (errorRow?.payload instanceof Uint8Array) {
+        const errorText = new TextDecoder().decode(errorRow.payload);
+        if (
+          INLINE_MEDIA_BUDGET_EXCEEDED.test(errorText) ||
+          INVALID_THINKING_SIGNATURE.test(errorText)
+        ) {
+          return "broken";
+        }
+      }
+      const mediaRow = database
+        .prepare(
+          `SELECT COALESCE(SUM(length(step_payload)), 0) AS total_bytes
+           FROM steps
+           WHERE idx > ?
+             AND step_type IN (?, ?)
+             AND (
+               instr(step_payload, X'89504E470D0A1A0A') > 0
+               OR instr(step_payload, X'FFD8FF') > 0
+               OR instr(step_payload, X'52494646') > 0
+               OR instr(step_payload, X'25504446') > 0
+               OR instr(step_payload, X'47494638') > 0
+               OR instr(step_payload, X'1A45DFA3') > 0
+               OR instr(step_payload, X'664C6143') > 0
+               OR instr(step_payload, X'4F676753') > 0
+               OR (
+                 length(step_payload) > 32768
+                 AND (
+                   instr(step_payload, X'617564696F2F') > 0
+                   OR instr(step_payload, X'766964656F2F') > 0
+                   OR instr(step_payload, X'62696E6172792066696C65206F66207479706520') > 0
+                 )
+               )
+             )`,
+        )
+        .get(lastCheckpointIdx, USER_INPUT_STEP_TYPE, TOOL_STEP_TYPE);
+      const totalBytes = typeof mediaRow?.total_bytes === "number" ? mediaRow.total_bytes : 0;
+      return totalBytes >= threshold ? "rotate_when_idle" : "healthy";
+    }).pipe(
+      Effect.map((health) => health ?? "healthy"),
+      Effect.orElseSucceed(() => "healthy" as const),
+    );
+  },
+);

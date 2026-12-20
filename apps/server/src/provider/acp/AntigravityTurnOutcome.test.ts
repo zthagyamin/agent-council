@@ -8,7 +8,11 @@ import * as Path from "effect/Path";
 import type * as EffectAcpSchema from "effect-acp/compat";
 import type { OrchestrationV2ProviderFailure } from "@t3tools/contracts";
 
-import { watchAntigravityPromptOutcome } from "./AntigravityTurnOutcome.ts";
+import {
+  ANTIGRAVITY_PROACTIVE_MEDIA_ROTATION_RAW_BYTES,
+  inspectAntigravitySessionHealth,
+  watchAntigravityPromptOutcome,
+} from "./AntigravityTurnOutcome.ts";
 
 const USER_INPUT = 14;
 const PLANNER_RESPONSE = 15;
@@ -93,6 +97,10 @@ const STATUS_QUOTA_ERROR = Buffer.concat([
     "RESOURCE_EXHAUSTED (code 429): Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 4m42s.",
   ),
 ]);
+// Antigravity rejects every subsequent prompt once historical inline media exceeds 24 MiB.
+const INLINE_MEDIA_BUDGET_ERROR = errorPayload(
+  "generating and executing: resolving message[298] media: mediaresolve: request inline media budget exceeded: request media exceeds limit 25165824",
+);
 // The model's reply quoting the agent's quota notice is an ordinary planner response.
 const QUOTED_NOTICE = Buffer.from(
   "Usage Limit Reached\n\nYou have reached your current quota for this period. Your limit will reset in 1 hour.",
@@ -299,6 +307,14 @@ describe("watchAntigravityPromptOutcome", () => {
         assert.equal(outcome?.failure.code, "INVALID_THINKING_SIGNATURE");
         assert.equal(outcome?.threadDisposition, "broken");
       }
+      // Exceeding the 24 MiB inline media budget poisons the native session identically.
+      const mediaOverflow = yield* turn([
+        [USER_INPUT, input],
+        [ERROR_MESSAGE, INLINE_MEDIA_BUDGET_ERROR],
+      ]);
+      assert.equal(mediaOverflow?.failure.code, "INLINE_MEDIA_BUDGET_EXCEEDED");
+      assert.equal(mediaOverflow?.failure.retryable, true);
+      assert.equal(mediaOverflow?.threadDisposition, "broken");
       // A completed tool keeps its usage, and the turn still fails.
       assert.equal(
         (yield* turn(
@@ -383,5 +399,163 @@ describe("watchAntigravityPromptOutcome", () => {
         }),
       );
     }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "inspects session health across checkpoints, prose, media pressure, and long paths",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const rootTemp = yield* fs.makeTempDirectoryScoped();
+        const CHECKPOINT = 23;
+        const TOOL_RESULT = 132;
+        const profileDirectory =
+          process.platform === "win32"
+            ? path.join(rootTemp, "p".repeat(80), "q".repeat(80), "r".repeat(60))
+            : rootTemp;
+        const conversations = path.join(profileDirectory, "antigravity-acp", "conversations");
+        yield* fs.makeDirectory(conversations, { recursive: true });
+        const sessionId = "d4c292eb-17a9-4728-a456-a82451702847";
+        const missingId = "11111111-2222-4333-8444-555555555555";
+        const peerId = "22222222-3333-4444-8555-666666666666";
+        const symlinkId = "33333333-4444-4555-8666-777777777777";
+        const dbPath = path.join(conversations, `${sessionId}.db`);
+        if (process.platform === "win32") {
+          assert.isAtLeast(dbPath.length, 265);
+        }
+        const sqlitePath =
+          process.platform === "win32" ? path.toNamespacedPath(path.resolve(dbPath)) : dbPath;
+        const peerDbPath = path.join(conversations, `${peerId}.db`);
+        const peerSqlitePath =
+          process.platform === "win32"
+            ? path.toNamespacedPath(path.resolve(peerDbPath))
+            : peerDbPath;
+        let nextIdx = 0;
+        const append = (target: string, steps: ReadonlyArray<readonly [number, Uint8Array]>) => {
+          const database = new NodeSqlite.DatabaseSync(target);
+          try {
+            database.exec(
+              "CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, step_type INTEGER, step_payload BLOB)",
+            );
+            const insert = database.prepare("INSERT INTO steps VALUES (?, ?, ?)");
+            for (const [type, payload] of steps) insert.run(nextIdx++, type, payload);
+          } finally {
+            database.close();
+          }
+        };
+
+        // Missing and symlinked logs stay healthy.
+        assert.equal(
+          yield* inspectAntigravitySessionHealth(profileDirectory, missingId),
+          "healthy",
+        );
+        append(peerSqlitePath, [[ERROR_MESSAGE, INLINE_MEDIA_BUDGET_ERROR]]);
+        const symlinkCreated = yield* fs
+          .symlink(peerDbPath, path.join(conversations, `${symlinkId}.db`))
+          .pipe(
+            Effect.as(true),
+            Effect.orElseSucceed(() => false),
+          );
+        if (symlinkCreated) {
+          assert.equal(
+            yield* inspectAntigravitySessionHealth(profileDirectory, symlinkId),
+            "healthy",
+          );
+        }
+
+        // Planner prose mentioning the error phrase never poisons the session.
+        append(sqlitePath, [[PLANNER_RESPONSE, INLINE_MEDIA_BUDGET_ERROR]]);
+        assert.equal(
+          yield* inspectAntigravitySessionHealth(profileDirectory, sessionId),
+          "healthy",
+        );
+
+        // Post-checkpoint error step marks the session broken, even on a Windows long path.
+        append(sqlitePath, [[ERROR_MESSAGE, INLINE_MEDIA_BUDGET_ERROR]]);
+        assert.equal(yield* inspectAntigravitySessionHealth(profileDirectory, sessionId), "broken");
+        const checkLong = yield* watchAntigravityPromptOutcome(profileDirectory, sessionId);
+        append(sqlitePath, [[ERROR_MESSAGE, INLINE_MEDIA_BUDGET_ERROR]]);
+        const observedLong = yield* checkLong({ stopReason: "end_turn" });
+        assert.equal(observedLong?.failure.code, "INLINE_MEDIA_BUDGET_EXCEEDED");
+        assert.equal(observedLong?.threadDisposition, "broken");
+
+        // A newer checkpoint clears prior error steps and earlier media.
+        append(sqlitePath, [[CHECKPOINT, Buffer.from("compacted")]]);
+        assert.equal(
+          yield* inspectAntigravitySessionHealth(profileDirectory, sessionId),
+          "healthy",
+        );
+
+        // Invalid thinking signature after checkpoint also marks the session broken.
+        append(sqlitePath, [[ERROR_MESSAGE, INVALID_SIGNATURE_ERROR]]);
+        assert.equal(yield* inspectAntigravitySessionHealth(profileDirectory, sessionId), "broken");
+        append(sqlitePath, [[CHECKPOINT, Buffer.from("compacted-again")]]);
+
+        assert.equal(ANTIGRAVITY_PROACTIVE_MEDIA_ROTATION_RAW_BYTES, 6 * 1024 * 1024);
+
+        // Plain text mentioning image/png without binary headers never triggers rotation.
+        const largeText = Buffer.from(`image/png ${"x".repeat(4096)}`);
+        append(sqlitePath, [[TOOL_RESULT, largeText]]);
+        assert.equal(
+          yield* inspectAntigravitySessionHealth(profileDirectory, sessionId, {
+            proactiveMediaBytesThreshold: 1024,
+          }),
+          "healthy",
+        );
+
+        // Post-checkpoint binary media meeting the threshold requests idle rotation.
+        const pngPayload = Buffer.concat([
+          Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+          Buffer.alloc(2048, 0x41),
+        ]);
+        append(sqlitePath, [[TOOL_RESULT, pngPayload]]);
+        assert.equal(
+          yield* inspectAntigravitySessionHealth(profileDirectory, sessionId, {
+            proactiveMediaBytesThreshold: 1024,
+          }),
+          "rotate_when_idle",
+        );
+        assert.equal(
+          yield* inspectAntigravitySessionHealth(profileDirectory, sessionId, {
+            proactiveMediaBytesThreshold: 1024 * 1024,
+          }),
+          "healthy",
+        );
+
+        // Additional media signatures (video/mp4 envelope, GIF89a, OggS, fLaC) trigger rotation,
+        // while small prose mentioning image/png stays healthy.
+        const mediaSamples: ReadonlyArray<readonly [string, Uint8Array]> = [
+          [
+            "video-mp4",
+            Buffer.concat([
+              Buffer.from("Reading binary file of type video/mp4 "),
+              Buffer.alloc(40_000, 0x20),
+            ]),
+          ],
+          ["gif89a", Buffer.concat([Buffer.from("GIF89a"), Buffer.alloc(2048, 0x01)])],
+          ["ogg", Buffer.concat([Buffer.from("OggS"), Buffer.alloc(2048, 0x02)])],
+          ["flac", Buffer.concat([Buffer.from("fLaC"), Buffer.alloc(2048, 0x03)])],
+        ];
+        for (const [label, payload] of mediaSamples) {
+          append(sqlitePath, [[CHECKPOINT, Buffer.from(`cp-${label}`)]]);
+          append(sqlitePath, [[TOOL_RESULT, payload]]);
+          assert.equal(
+            yield* inspectAntigravitySessionHealth(profileDirectory, sessionId, {
+              proactiveMediaBytesThreshold: 1024,
+            }),
+            "rotate_when_idle",
+            `Expected ${label} payload to request idle rotation`,
+          );
+        }
+        append(sqlitePath, [[CHECKPOINT, Buffer.from("cp-prose")]]);
+        append(sqlitePath, [[TOOL_RESULT, Buffer.from("binary file of type image/png note")]]);
+        assert.equal(
+          yield* inspectAntigravitySessionHealth(profileDirectory, sessionId, {
+            proactiveMediaBytesThreshold: 16,
+          }),
+          "healthy",
+        );
+      }).pipe(Effect.provide(NodeServices.layer)),
   );
 });

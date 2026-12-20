@@ -35,3 +35,10 @@ export async function antigravityManagedPath(
 
 export const antigravityProfileRoot = (profileDirectory: string) =>
   NodeFSP.realpath(profileDirectory).catch(() => undefined);
+
+/** SQLite on Windows rejects plain paths at or past MAX_PATH (260 chars), even when Node fs reads them. */
+export function antigravitySqlitePath(filePath: string): string {
+  return process.platform === "win32"
+    ? NodePath.toNamespacedPath(NodePath.resolve(filePath))
+    : filePath;
+}

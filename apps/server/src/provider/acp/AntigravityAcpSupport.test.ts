@@ -15,8 +15,8 @@ import type * as EffectAcpSchema from "effect-acp/compat";
 import { resolveAttachmentPath } from "../../attachmentStore.ts";
 import {
   applyAntigravityAcpModelSelection,
-  antigravityClientInfo,
   antigravityPermissionDisposition,
+  antigravityServesT3Code,
   antigravitySessionMeta,
   antigravitySessionMode,
   buildAntigravityPrompt,
@@ -60,14 +60,14 @@ function makeModelRuntime(
 
 describe("Antigravity release gates", () => {
   it.each([
-    { version: "1.5.0", ownName: false, advertisedAppend: false },
-    { version: "1.5.1", ownName: true, advertisedAppend: false },
-    { version: "1.5.7", ownName: true, advertisedAppend: true },
-    { version: undefined, ownName: false, advertisedAppend: false },
-    { version: "unknown", ownName: false, advertisedAppend: false },
+    { version: "1.5.0", servesT3Code: false, advertisedAppend: false },
+    { version: "1.5.1", servesT3Code: true, advertisedAppend: false },
+    { version: "1.5.7", servesT3Code: true, advertisedAppend: true },
+    { version: undefined, servesT3Code: true, advertisedAppend: false },
+    { version: "unknown", servesT3Code: true, advertisedAppend: false },
   ])(
-    "$version: advertised system append $advertisedAppend, own client name $ownName",
-    ({ version, ownName, advertisedAppend }) => {
+    "$version: advertised system append $advertisedAppend, serves T3 Code $servesT3Code",
+    ({ version, servesT3Code, advertisedAppend }) => {
       const initialize = {
         protocolVersion: 1,
         ...(advertisedAppend
@@ -84,7 +84,7 @@ describe("Antigravity release gates", () => {
           ? { antigravity: { systemPrompt: { append: "<pull_request_linking/>" } } }
           : undefined,
       );
-      expect(antigravityClientInfo(version).name).toBe(ownName ? "t3-code" : "zed");
+      expect(antigravityServesT3Code(version ?? "unknown")).toBe(servesT3Code);
     },
   );
 });
@@ -182,6 +182,59 @@ describe("Antigravity Auto", () => {
       }
     },
   );
+
+  it("auto-allows strictly read-only inspection commands and denies writes in advisoryReadOnly mode", () => {
+    const advisoryPolicy = {
+      runtimeMode: "approval-required" as const,
+      cwd: "D:\\Workspace\\项目文档",
+      advisoryReadOnly: true,
+    };
+    const makeReq = (
+      kind: "read" | "search" | "execute" | "edit" | "delete",
+      rawInput?: Record<string, unknown>,
+    ): EffectAcpSchema.RequestPermissionRequest => ({
+      sessionId: "session-1",
+      toolCall: { toolCallId: "call-1", title: "Ran command", kind, rawInput },
+      options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }],
+    });
+
+    expect(antigravityPermissionDisposition(advisoryPolicy, makeReq("read"))).toBe("allow");
+    expect(antigravityPermissionDisposition(advisoryPolicy, makeReq("search"))).toBe("allow");
+    expect(
+      antigravityPermissionDisposition(
+        advisoryPolicy,
+        makeReq("execute", {
+          CommandLine:
+            "Get-ChildItem -LiteralPath 'D:\\Workspace\\项目文档' -Recurse -File | Where-Object { $_.FullName -notmatch 'labels' } | Select-Object -ExpandProperty FullName",
+        }),
+      ),
+    ).toBe("allow");
+    expect(
+      antigravityPermissionDisposition(
+        advisoryPolicy,
+        makeReq("execute", {
+          CommandLine: "Set-Content -LiteralPath 'D:\\Workspace\\项目文档\\evil.txt' -Value 'x'",
+        }),
+      ),
+    ).toBe("deny");
+    expect(
+      antigravityPermissionDisposition(
+        advisoryPolicy,
+        makeReq("execute", { CommandLine: "python -c 'print(1)'" }),
+      ),
+    ).toBe("deny");
+    expect(antigravityPermissionDisposition(advisoryPolicy, makeReq("execute"))).toBe("deny");
+    expect(antigravityPermissionDisposition(advisoryPolicy, makeReq("edit"))).toBe("deny");
+    expect(antigravityPermissionDisposition(advisoryPolicy, makeReq("delete"))).toBe("deny");
+
+    // Non-advisory Supervised threads still ask the user as before.
+    expect(
+      antigravityPermissionDisposition(
+        { runtimeMode: "approval-required", cwd: "D:\\Workspace\\项目文档" },
+        makeReq("execute", { CommandLine: "Get-ChildItem -Name" }),
+      ),
+    ).toBe("ask");
+  });
 });
 
 describe("applyAntigravityAcpModelSelection", () => {

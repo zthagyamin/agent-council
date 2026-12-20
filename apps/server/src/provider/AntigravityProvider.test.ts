@@ -821,10 +821,18 @@ it.layer(layerTest)("Antigravity provider snapshots", (it) => {
           ],
         };
         const usage = yield* Ref.make(limits);
-        const harness = yield* makeHarness({ probeUsage: Ref.get(usage) });
+        const reads = yield* Ref.make(0);
+        const harness = yield* makeHarness({
+          probeUsage: Ref.update(reads, (count) => count + 1).pipe(Effect.andThen(Ref.get(usage))),
+        });
         const published = yield* harness.nextPublish((snapshot) => !!snapshot.usageLimits);
         yield* harness.initialize;
         expect((yield* published)?.usageLimits).toEqual(limits);
+        // A health check inside the refresh interval does not launch agy again.
+        yield* Ref.set(harness.probe, Effect.succeed(initializeResult));
+        yield* harness.provider.snapshot.refresh;
+        expect(yield* Ref.get(reads)).toBe(1);
+        yield* TestClock.adjust("5 minutes");
         // The second health check is the one the failed background read triggers.
         const checks = yield* Ref.make(0);
         const failedReadApplied = yield* Deferred.make<void>();
@@ -845,8 +853,14 @@ it.layer(layerTest)("Antigravity provider snapshots", (it) => {
         yield* harness.provider.snapshot.refresh;
         yield* Deferred.await(failedReadApplied);
         expect((yield* harness.provider.snapshot.getSnapshot).usageLimits).toEqual(limits);
+        // Refreshes are serialized: this one waits out the failed read's republish, so only
+        // sign-out itself can clear the published limits below.
+        yield* harness.provider.snapshot.refresh;
+        const cleared = yield* harness.nextPublish((snapshot) => !snapshot.usageLimits);
         yield* harness.provider.onSignedOut;
         expect((yield* harness.provider.snapshot.getSnapshot).usageLimits).toBeUndefined();
+        // Subscribers see the old account's limits removed too, not only getSnapshot.
+        expect((yield* cleared)?.usageLimits).toBeUndefined();
         yield* Ref.set(usage, {
           checkedAt: "2026-10-09T12:02:00.000Z",
           windows: [],
@@ -870,6 +884,7 @@ it.layer(layerTest)("Antigravity provider snapshots", (it) => {
       const harness = yield* makeHarness({ probeUsage: Ref.get(usage).pipe(Effect.flatten) });
       yield* harness.initialize;
       yield* Ref.set(harness.probe, Effect.succeed(initializeResult));
+      yield* TestClock.adjust("5 minutes");
       yield* Ref.set(
         usage,
         Deferred.succeed(readStarted, undefined).pipe(Effect.andThen(Deferred.await(readResult))),
@@ -948,6 +963,83 @@ it.layer(layerTest)("Antigravity provider snapshots", (it) => {
       yield* harness.provider.onSessionStarted(started);
       expect((yield* republished)?.usageLimits).toEqual(failed);
     }),
+  );
+
+  it.effect(
+    "snapshot.refreshUsage awaits an on-demand quota read, coalesces concurrent callers, and cools down after probeFailed",
+    () =>
+      Effect.gen(function* () {
+        const reads = yield* Ref.make(0);
+        const gate = yield* Deferred.make<ServerProviderUsageLimits>();
+        const usage = yield* Ref.make<Effect.Effect<ServerProviderUsageLimits>>(
+          Ref.update(reads, (n) => n + 1).pipe(
+            Effect.andThen(
+              Effect.succeed({
+                checkedAt: "2026-10-09T12:00:00.000Z",
+                windows: [
+                  { id: "gemini-5h", kind: "session", label: "Gemini · 5-hour", usedPercent: 10 },
+                  { id: "gemini-weekly", kind: "weekly", label: "Gemini · Weekly", usedPercent: 20 },
+                ],
+              } satisfies ServerProviderUsageLimits),
+            ),
+          ),
+        );
+        const harness = yield* makeHarness({ probeUsage: Ref.get(usage).pipe(Effect.flatten) });
+        const initialPublished = yield* harness.nextPublish((snapshot) => !!snapshot.usageLimits);
+        yield* harness.initialize;
+        yield* initialPublished;
+        expect(yield* Ref.get(reads)).toBe(1);
+
+        // Even within the 5-minute periodic throttle window, explicit snapshot.refreshUsage
+        // runs on demand, coalesces concurrent callers, and awaits the updated limits.
+        yield* TestClock.adjust("1 minute");
+        const readStarted = yield* Deferred.make<void>();
+        yield* Ref.set(
+          usage,
+          Ref.update(reads, (n) => n + 1).pipe(
+            Effect.andThen(Deferred.succeed(readStarted, undefined)),
+            Effect.andThen(Deferred.await(gate)),
+          ),
+        );
+        const freshLimits = {
+          checkedAt: "2026-10-09T12:20:00.000Z",
+          windows: [
+            { id: "gemini-5h", kind: "session", label: "Gemini · 5-hour", usedPercent: 28 },
+            { id: "gemini-weekly", kind: "weekly", label: "Gemini · Weekly", usedPercent: 68 },
+          ],
+        } satisfies ServerProviderUsageLimits;
+        const callerA = yield* harness.provider.snapshot.refreshUsage!.pipe(Effect.forkChild);
+        const callerB = yield* harness.provider.snapshot.refreshUsage!.pipe(Effect.forkChild);
+        yield* Deferred.await(readStarted);
+        expect(yield* Ref.get(reads)).toBe(2);
+        yield* Deferred.succeed(gate, freshLimits);
+        yield* Fiber.join(callerA);
+        yield* Fiber.join(callerB);
+        expect((yield* harness.provider.snapshot.getSnapshot).usageLimits).toEqual(freshLimits);
+        expect(yield* Ref.get(reads)).toBe(2);
+
+        // A failed probe cools down for 30s so rapid back-to-back dispatches do not spam agy.
+        yield* Ref.set(
+          usage,
+          Ref.update(reads, (n) => n + 1).pipe(
+            Effect.andThen(
+              Effect.succeed({
+                checkedAt: "2026-10-09T12:21:00.000Z",
+                windows: [],
+                unavailable: { reason: "probeFailed" },
+              } satisfies ServerProviderUsageLimits),
+            ),
+          ),
+        );
+        yield* harness.provider.snapshot.refreshUsage!;
+        expect(yield* Ref.get(reads)).toBe(3);
+        yield* TestClock.adjust("5 seconds");
+        yield* harness.provider.snapshot.refreshUsage!;
+        expect(yield* Ref.get(reads)).toBe(3);
+        yield* TestClock.adjust("30 seconds");
+        yield* harness.provider.snapshot.refreshUsage!;
+        expect(yield* Ref.get(reads)).toBe(4);
+      }),
   );
 });
 

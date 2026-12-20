@@ -449,6 +449,10 @@ export interface AcpAdapterV2Flavor {
       options?: { readonly retired?: boolean },
     ) => Effect.Effect<AcpPromptOutcomeFailure | undefined>
   >;
+  /** Inspects native session state before resuming so poisoned or media-saturated histories rotate cleanly. */
+  readonly inspectNativeSessionHealth?: (
+    sessionId: string,
+  ) => Effect.Effect<ProviderAdapter.ProviderNativeThreadHealth>;
   readonly requiresSignIn?: (cause: unknown) => boolean;
   /**
    * Runs before attachment paths, T3 instructions and native slash-command detection,
@@ -7648,15 +7652,33 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     ? yield* Ref.get(activeTurn)
                     : yield* activeContext;
                   // Kiro sends the tool's kind on its `tool_call` and leaves it
-                  // off the permission request for that call; take it from the
-                  // tool already seen under the same id so policy can tell a
-                  // read from a write.
-                  const knownKind = context?.tools.get(params.toolCall.toolCallId)?.kind;
+                  // off the permission request for that call; Antigravity can also
+                  // omit rawInput on permission requests after emitting it on
+                  // `tool_call`. Merge both from the tracked call so policy can
+                  // distinguish safe read-only inspection from writes.
+                  const knownTool = context?.tools.get(params.toolCall.toolCallId);
+                  const knownKind = knownTool?.kind;
+                  const knownRawInput =
+                    knownTool?.data.rawInput ??
+                    (knownTool?.command !== undefined ? { command: knownTool.command } : undefined);
+                  const resolvedToolCall =
+                    (params.toolCall.kind == null && knownKind !== undefined) ||
+                    (params.toolCall.rawInput == null && knownRawInput !== undefined)
+                      ? {
+                          ...params.toolCall,
+                          ...(params.toolCall.kind == null && knownKind !== undefined
+                            ? { kind: knownKind }
+                            : {}),
+                          ...(params.toolCall.rawInput == null && knownRawInput !== undefined
+                            ? { rawInput: knownRawInput }
+                            : {}),
+                        }
+                      : params.toolCall;
                   const disposition = dispositionFor(
                     context?.input.runtimePolicy ?? latestRuntimePolicy,
-                    params.toolCall.kind == null && knownKind !== undefined
-                      ? { ...params, toolCall: { ...params.toolCall, kind: knownKind } }
-                      : params,
+                    resolvedToolCall === params.toolCall
+                      ? params
+                      : { ...params, toolCall: resolvedToolCall },
                   );
                   if (disposition === "allow") {
                     const optionId = selectAutoApprovedPermissionOption(answerableParams);
@@ -10395,6 +10417,17 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   return session === null
                     ? undefined
                     : flavor.getModelContextWindow?.(selection, session);
+                },
+              }),
+          ...(flavor.inspectNativeSessionHealth === undefined
+            ? {}
+            : {
+                inspectNativeThreadHealth: (providerThread) => {
+                  const sessionId = providerThread.nativeThreadRef?.nativeId;
+                  if (sessionId == null) return Effect.succeed("healthy" as const);
+                  return flavor.inspectNativeSessionHealth!(sessionId).pipe(
+                    Effect.catchCause(() => Effect.succeed("healthy" as const)),
+                  );
                 },
               }),
           ...(canReportBackgroundWork

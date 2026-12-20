@@ -13,7 +13,11 @@ import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 
-import { antigravityManagedPath, antigravityProfileRoot } from "./AntigravityProfilePaths.ts";
+import {
+  antigravityManagedPath,
+  antigravityProfileRoot,
+  antigravitySqlitePath,
+} from "./AntigravityProfilePaths.ts";
 import { boundAntigravityToolText, isCutAntigravityToolText } from "./AntigravityProtocol.ts";
 
 // Field numbers from the runtime's trajectory protos (exa.cortex_pb).
@@ -510,7 +514,9 @@ export const readAntigravityChildWork = Effect.fn("readAntigravityChildWork")(fu
           )
         )?.path;
         if (databasePath === undefined) return [];
-        const database = new NodeSqlite.DatabaseSync(databasePath, { readOnly: true });
+        const database = new NodeSqlite.DatabaseSync(antigravitySqlitePath(databasePath), {
+          readOnly: true,
+        });
         try {
           record = findInvokeRecord(database, input);
         } finally {
