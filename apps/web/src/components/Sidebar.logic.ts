@@ -660,6 +660,12 @@ type ThreadStatusInput = Pick<
   | "latestRun"
   | "runtime"
 > & {
+  source?: {
+    readonly createdBy?: string;
+    readonly delivery?: { readonly role: string };
+    readonly latestUserAuthoredMessageAt?: unknown;
+  };
+  settledOverride?: SidebarThreadSummary["settledOverride"];
   lastVisitedAt?: string | null | undefined;
   pendingBackgroundTasks?: SidebarThreadSummary["pendingBackgroundTasks"] | undefined;
   blockedOnThreadWait?: boolean | undefined;
@@ -778,7 +784,11 @@ export function resolveThreadLastVisitedAt(
 
 export function hasUnseenCompletion(thread: ThreadStatusInput): boolean {
   if (!thread.latestRun?.completedAt) return false;
-  if (thread.latestRun.status === "interrupted" || thread.latestRun.status === "cancelled") {
+  if (
+    thread.latestRun.status === "failed" ||
+    thread.latestRun.status === "interrupted" ||
+    thread.latestRun.status === "cancelled"
+  ) {
     return false;
   }
   const completedAt = Date.parse(thread.latestRun.completedAt);
@@ -961,6 +971,97 @@ type SidebarThreadStatusInput = Pick<
   | "blockedOnThreadWait"
 >;
 
+export type SidebarActivityFilter = "all" | "attention" | "running";
+
+export function groupSidebarActivity<T extends SidebarThreadSummary>(
+  threads: readonly T[],
+  visits: Readonly<Record<string, string>>,
+) {
+  const groups: Record<"attention" | "running", T[]> = { attention: [], running: [] };
+  for (const thread of threads) {
+    const activity = sidebarActivity(
+      thread,
+      thread.lastVisitedAt === undefined && thread.runtime?.status === "failed"
+        ? visits[scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id))]
+        : undefined,
+    );
+    if (activity) groups[activity].push(thread);
+  }
+  return groups;
+}
+
+function isAdvisoryPeer(thread: ThreadStatusInput) {
+  const source = thread.source;
+  return (
+    source?.createdBy === "agent" &&
+    !source.latestUserAuthoredMessageAt &&
+    ["reviewer", "methods", "statistics", "research", "paper"].includes(source.delivery?.role ?? "")
+  );
+}
+export function isFinishedReview(thread: ThreadStatusInput) {
+  return (
+    isAdvisoryPeer(thread) &&
+    thread.latestRun?.status === "completed" &&
+    isLatestRunSettled(thread.latestRun, thread.runtime) &&
+    !thread.hasPendingApprovals &&
+    !thread.hasPendingUserInput &&
+    !thread.pendingSubagentRequest &&
+    !thread.pendingGuestMessageCount &&
+    !backgroundWorkHoldsCompletion(thread.pendingBackgroundTasks ?? [])
+  );
+}
+export function sidebarFailureKind(runtime: ThreadStatusInput["runtime"]) {
+  if (runtime?.lastErrorClass === "usage_limit") return "quota";
+  if (
+    /^(?:approval|permission|approval_request)[_-](?:timeout|timed_out|expired)$/i.test(
+      runtime?.lastErrorCode ?? "",
+    ) ||
+    /(?:approval|permission request) (?:has )?(?:timed out|expired)/i.test(runtime?.lastError ?? "")
+  )
+    return "approval-timeout";
+  if (
+    runtime?.lastErrorClass === "transport_error" ||
+    /^(?:ECONNRESET|ECONNREFUSED|ENOTFOUND|EPIPE)$/i.test(runtime?.lastErrorCode ?? "")
+  )
+    return "connection";
+  if (runtime?.lastErrorClass === "permission_error") return "permission";
+  return "unknown";
+}
+
+export function hasSidebarPlanReady(thread: ThreadStatusInput) {
+  return (
+    !isAdvisoryPeer(thread) &&
+    thread.hasActionableProposedPlan &&
+    !thread.hasPendingUserInput &&
+    thread.interactionMode === "plan" &&
+    isLatestRunSettled(thread.latestRun, thread.runtime)
+  );
+}
+
+export function sidebarActivity(
+  thread: ThreadStatusInput & SidebarThreadStatusInput,
+  localVisit?: string,
+) {
+  const status = resolveSidebarRowStatus(
+    thread.lastVisitedAt === undefined && localVisit !== undefined
+      ? { ...thread, lastVisitedAt: localVisit }
+      : thread,
+  );
+  switch (status) {
+    case "approval":
+    case "input":
+    case "request":
+    case "limited":
+    case "failed":
+      return "attention";
+    case "working":
+    case "preparing":
+      return thread.runtime?.status === "queued" ? null : "running";
+    default:
+      return hasSidebarPlanReady(thread) ? "attention" : null;
+  }
+}
+
 export function resolveSidebarThreadStatus(thread: SidebarThreadStatusInput): SidebarThreadStatus {
   if (thread.hasPendingApprovals || thread.pendingSubagentRequest === "approval") {
     return "approval";
@@ -999,7 +1100,9 @@ export function resolveSidebarRowStatus(
 ): SidebarThreadStatus {
   const status = resolveSidebarThreadStatus(thread);
   // A runtime failure without a failed run has nothing to date it, so it stays.
-  if (status !== "failed" || thread.latestRun?.status !== "failed") return status;
+  if (status !== "failed" && status !== "limited") return status;
+  if (thread.settledOverride === "settled") return "ready";
+  if (thread.latestRun?.status !== "failed") return status;
   return hasUnseenRunFailure(thread) ? status : "ready";
 }
 
@@ -1037,7 +1140,8 @@ export function resolveSidebarFolderDot(
     statuses.has("input") ||
     statuses.has("approval") ||
     statuses.has("request") ||
-    statuses.has("limited")
+    statuses.has("limited") ||
+    threads.some(hasSidebarPlanReady)
   ) {
     return "attention";
   }
@@ -1070,9 +1174,14 @@ export function sidebarFolderExpansionKeys(group: {
   ];
 }
 
+export function sidebarFolderRowIsWorking(thread: SidebarThreadStatusInput): boolean {
+  const status = resolveSidebarThreadStatus(thread);
+  return status === "working" || status === "preparing";
+}
+
 /**
- * Boring sidebar folders. Folders follow `groups` order and threads keep their
- * input order. A project with no threads gets a folder only when `keepEmpty` says so.
+ * Boring sidebar folders. Working rows come first within each folder, with input
+ * order preserved in each tier. Empty folders only appear when `keepEmpty` says so.
  * A thread whose project is in no group has no folder and is left out.
  */
 export function groupSidebarThreadsByProject<
@@ -1082,13 +1191,18 @@ export function groupSidebarThreadsByProject<
       readonly projectId: string;
     }>;
   },
-  TThread extends Pick<SidebarThreadSummary, "environmentId" | "projectId">,
+  TThread extends Pick<SidebarThreadSummary, "environmentId" | "projectId"> &
+    SidebarThreadStatusInput,
 >(
   groups: readonly TGroup[],
   threads: readonly TThread[],
   keepEmpty: (group: TGroup) => boolean,
 ): Array<{ group: TGroup; threads: TThread[] }> {
-  const folders = groups.map((group) => ({ group, threads: [] as TThread[] }));
+  const folders = groups.map((group) => ({
+    group,
+    working: [] as TThread[],
+    rest: [] as TThread[],
+  }));
   const folderByProject = new Map<string, (typeof folders)[number]>();
   for (const folder of folders) {
     for (const ref of folder.group.memberProjectRefs) {
@@ -1096,9 +1210,15 @@ export function groupSidebarThreadsByProject<
     }
   }
   for (const thread of threads) {
-    folderByProject.get(`${thread.environmentId}:${thread.projectId}`)?.threads.push(thread);
+    const folder = folderByProject.get(`${thread.environmentId}:${thread.projectId}`);
+    if (!folder) continue;
+    (sidebarFolderRowIsWorking(thread) ? folder.working : folder.rest).push(thread);
   }
-  return folders.filter((folder) => folder.threads.length > 0 || keepEmpty(folder.group));
+  return folders
+    .filter(
+      (folder) => folder.working.length > 0 || folder.rest.length > 0 || keepEmpty(folder.group),
+    )
+    .map(({ group, working, rest }) => ({ group, threads: working.concat(rest) }));
 }
 
 export type SidebarV2TopStatusKind =
@@ -1307,12 +1427,7 @@ export function resolveThreadStatusPill(input: {
 
   if (backgroundWorkHoldsCompletion(thread.pendingBackgroundTasks ?? [])) return waiting;
 
-  const hasPlanReadyPrompt =
-    !thread.hasPendingUserInput &&
-    thread.interactionMode === "plan" &&
-    isLatestRunSettled(thread.latestRun, thread.runtime) &&
-    thread.hasActionableProposedPlan;
-  if (hasPlanReadyPrompt) {
+  if (hasSidebarPlanReady(thread)) {
     return {
       label: msg("Plan Ready"),
       colorClass: "text-violet-600 dark:text-violet-300/90",
@@ -1321,7 +1436,7 @@ export function resolveThreadStatusPill(input: {
     };
   }
 
-  if (hasUnseenCompletion(thread)) {
+  if (isFinishedReview(thread) || hasUnseenCompletion(thread)) {
     return {
       label: msg("Completed"),
       colorClass: "text-emerald-600 dark:text-emerald-300/90",

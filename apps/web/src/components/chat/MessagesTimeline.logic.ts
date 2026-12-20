@@ -29,6 +29,7 @@ import {
   toolGroupAction,
   toolGroupSummaryKind,
   contextCompactionTokenCounts,
+  contextCompactionLabel,
   workEntriesViewedImagePaths,
   type ToolGroupSummaryKind,
   liveThoughtLine,
@@ -982,8 +983,19 @@ function timelineEntryEnd(entry: TimelineEntry): string {
   return entry.kind === "message" ? entry.message.updatedAt : entry.createdAt;
 }
 
+function audioCleanupCount(entry: TimelineEntry) {
+  const item = entry.kind === "work" ? entry.entry.structuredPayload : undefined;
+  return item?.type === "compaction" && item.status === "completed" && item.driver === "codex"
+    ? (item.audioRemovedCount ?? 0)
+    : 0;
+}
+
 function timelineEntryIsCompaction(entry: TimelineEntry): boolean {
-  return entry.kind === "work" && entry.entry.sourceActivityKind === "context-compaction";
+  return (
+    entry.kind === "work" &&
+    entry.entry.sourceActivityKind === "context-compaction" &&
+    !audioCleanupCount(entry)
+  );
 }
 
 function responseBoundaryRunId(entry: TimelineEntry): RunId | null {
@@ -1209,6 +1221,7 @@ function deriveTurnFolds(input: {
       }
       if (
         entry.id === visibleCompactionId ||
+        audioCleanupCount(entry) > 0 ||
         timelineEntryIsPersistentResourceCard(entry) ||
         input.liveSubagentEntryIds.has(entry.id) ||
         input.retainedAssistantReplyEntryIds.has(entry.id)
@@ -1825,6 +1838,7 @@ export function deriveMessagesTimelineRows(
   // continuing?" question folds into the compaction it asked for.
   const compactionRuns = new Map<RunId, OrchestrationV2IdleCompaction | undefined>();
   const compactedRunIds = new Set<RunId>();
+  const audioByRun = new Map<RunId, { last: string; count: number }>();
   const pendingResumeCompactionAgeByRunId = new Map<RunId, string>();
   const resumeCompactionAgeByEntryId = new Map<string, string>();
   for (const entry of timelineEntries) {
@@ -1835,6 +1849,15 @@ export function deriveMessagesTimelineRows(
     ) {
       compactionRuns.set(entry.message.runId, idleCompactionOf(entry.message));
     } else if (entry.kind === "work" && entry.entry.runId) {
+      const audio = audioCleanupCount(entry);
+      if (audio) {
+        const previous = audioByRun.get(entry.entry.runId);
+        audioByRun.set(entry.entry.runId, {
+          last: entry.id,
+          count: (previous?.count ?? 0) + audio,
+        });
+        continue;
+      }
       if (timelineEntryIsCompaction(entry)) {
         compactedRunIds.add(entry.entry.runId);
         const age = pendingResumeCompactionAgeByRunId.get(entry.entry.runId);
@@ -2022,6 +2045,23 @@ export function deriveMessagesTimelineRows(
         continue;
       const compaction = timelineEntry.entry.structuredPayload;
       const compactionRunId = timelineEntry.entry.runId;
+      const audio = audioCleanupCount(timelineEntry);
+      if (audio) {
+        const group = compactionRunId ? audioByRun.get(compactionRunId) : undefined;
+        if (group && group.last !== timelineEntry.id) continue;
+        nextRows.push({
+          kind: "context-compaction",
+          id: timelineEntry.id,
+          createdAt: timelineEntry.createdAt,
+          label: contextCompactionLabel(
+            { status: "completed", audioRemovedCount: group?.count ?? audio },
+            resolve,
+          ),
+          tokenCounts: null,
+          active: false,
+        });
+        continue;
+      }
       const title = compactionTitle(compactionRunId, timelineEntry.id);
       const reason = compactionRunId == null ? undefined : compactionRuns.get(compactionRunId);
       const failed = compaction?.type === "compaction" && compaction.status === "failed";

@@ -1603,9 +1603,12 @@ export function presentThreadShellFromProjection(
       latestVisibleMessage: null,
       latestUserMessageAt:
         projection.messages.findLast((message) => message.role === "user")?.updatedAt ?? null,
-      hasActionableProposedPlan: projection.plans.some(
-        (plan) => plan.kind === "proposed_plan" && plan.status === "active",
-      ),
+      hasActionableProposedPlan:
+        (!projection.thread.deliveryClaim?.advisory ||
+          projection.messages.some(
+            (message) => message.role === "user" && message.createdBy === "user",
+          )) &&
+        projection.plans.some((plan) => plan.kind === "proposed_plan" && plan.status === "active"),
       providerInstanceHistory: [
         ...new Set(
           projection.providerThreads

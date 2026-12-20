@@ -318,14 +318,9 @@ export function useThreadActionMenu(input: {
           copyThreadIdToClipboard(thread.id, { threadId: thread.id });
           return;
         case "archive": {
-          if (confirmThreadArchive) {
-            const confirmed = await settlePromise(() =>
-              api.dialogs.confirm(m(msg('Archive thread "{title}"?', { title: thread.title }))),
-            );
-            if (confirmed._tag === "Failure" || !confirmed.value) return;
-          }
           let didArchive = false;
           const result = await archiveThread(threadRef, {
+            confirm: confirmThreadArchive,
             onArchived: () => {
               didArchive = true;
             },
@@ -341,19 +336,7 @@ export function useThreadActionMenu(input: {
           return;
         }
         case "delete": {
-          if (confirmThreadDelete) {
-            const confirmed = await settlePromise(() =>
-              api.dialogs.confirm(
-                [
-                  m(msg('Delete thread "{title}"?', { title: thread.title })),
-                  m(msg("This permanently clears conversation history for this thread.")),
-                ].join("\n"),
-                { variant: "destructive" },
-              ),
-            );
-            if (confirmed._tag === "Failure" || !confirmed.value) return;
-          }
-          const deleted = await deleteThread(threadRef);
+          const deleted = await deleteThread(threadRef, { confirm: confirmThreadDelete });
           if (
             deleted._tag === "Failure" &&
             !isAtomCommandInterrupted(deleted) &&

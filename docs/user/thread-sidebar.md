@@ -4,6 +4,39 @@ Use a new thread for a separate task. Choose **New worktree** when its code chan
 need a separate branch and working directory. Threads in the same checkout share its
 branch, so T3 Code refuses a branch switch there while one of them is working.
 
+## Coordinate visible peer chats
+
+AgentCouncil defaults to visible peer chats for complex tasks with independent scopes.
+You can also ask explicitly, for example: “Open two peer
+chats: have Neon plan the API contract read-only and Sol add tests in the
+independent date utility. Bring the results back here.” The same collaboration
+route is available in every project. Routine tasks need no extra chat.
+
+The coordinator gives each peer a scope and acceptance check. Peers are ordinary
+top-level threads: you can open one directly or tell the coordinator to follow
+up in the same chat. Role selection uses the advertised model on the configured
+T3 provider, not a new provider connection. If the model is missing or multiple
+accounts qualify without a matching caller, the launch stops rather than
+silently choosing an account. Write scopes are task instructions, not filesystem
+sandboxes; the normal permission modes and worktree rules still apply.
+
+## Find a conversation or check an agent
+
+On desktop and web, **Needs you** lists approvals, questions, guest requests, ready plans,
+usage limits and outstanding failures. **Running** lists work in progress, including setup.
+Queued work stays in **All**. Counts follow the selected projects and search text and cover
+loaded threads, including those under closed folders.
+
+Search by title, message, project, model or controller name. You can combine terms such as a
+project and a model. Press the arrow keys and Enter to open a result. Escape clears the text
+first, then returns to the full list. Leaving the filter without opening another thread restores
+your place.
+
+Use **Locate current thread** next to search to reveal the conversation in its folder.
+In an execution thread, the **Controller** link returns to the coordinating conversation.
+The execution folder shows pending work and running threads even when closed. When only
+some threads are loaded, its count shows loaded / known.
+
 ## Resize or hide the sidebar
 
 On web and desktop, drag the sidebar's right edge to resize it. Continue left past its minimum
@@ -163,15 +196,28 @@ cannot drag or move threads within it. Your saved order returns when you turn it
 
 ### Group threads by project (beta)
 
-Turn on **Settings → Labs → Boring sidebar (group by project)** on web and desktop to put active
-threads in a folder for each project. Pinned projects come first. A project with no active
+Turn on **Settings → Labs → Boring sidebar (group by project)** on web and desktop to see each
+project's unarchived conversations together. The current project opens automatically. Other folders
+start closed and can still show pinned or running conversations. Pinned projects come first. A project with no
 threads has no folder unless it is pinned or you pick it in the project filter. An archived
-project's folder comes last and shows only while it has active threads. Click a folder to open or
+project's folder comes last and shows only while it has unarchived threads. Click a folder to open or
 close it. A closed folder shows how many threads it holds, and a dot when one of them
 needs you. Use the pen button on a folder, or right-click it, to start a thread in that project.
-Pinned threads stay above the folders, and Snoozed and Settled stay below them. In this mode you
-can drag a thread onto the composer to mention it, but not within the sidebar, and the Working
-section is off. Each device keeps its own choice.
+Pinned, snoozed, and settled threads stay in their project folders. Running and preparing threads
+rise within their own folder and return to normal order when work finishes. An open folder shows
+the current, pinned, and active work plus three recent conversations. Expand **More threads** to
+browse the remaining conversations, including older settled ones. Expand **Completed child
+threads** within a folder to revisit finished subagents, side chats, and settled consultations
+imported from the earlier session format. To group execution conversations under a coordinator,
+right-click that conversation and choose **Create execution folder**. Drag other conversations
+onto its **Execution threads** row or drag them back into a project folder.
+When automatic execution grouping is enabled, a newly created or delegated conversation with a
+recorded coordinator appears under that coordinator. A manual move takes priority.
+Use a conversation's grip to reorder it, move it
+between the main list and **More threads**, or place it in another sidebar folder. The row menu
+also offers folder destinations. The new placement is saved on this device. A moved conversation
+continues to use its original workspace. Drag a conversation onto the composer to mention it.
+The Working section is off in this mode.
 
 ## Settle finished work
 

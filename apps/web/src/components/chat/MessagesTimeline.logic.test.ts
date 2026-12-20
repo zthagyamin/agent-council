@@ -578,6 +578,39 @@ describe("deriveMessagesTimelineRows", () => {
     },
   );
 
+  it("groups verified audio releases but preserves actual compactions", () => {
+    const fixture = makeStreamingTimelineFixture();
+    const last = fixture.visibleTurnItems.at(-1)!;
+    if (last.item.type !== "assistant_message") throw new Error("Expected assistant fixture");
+    const message = last.item;
+    const entries = deriveTimelineEntriesFromVisibleTurnItems({
+      visibleTurnItems: [1, 2, undefined].map((audioRemovedCount, index) => ({
+        ...last,
+        item: {
+          ...message,
+          id: (last.item.id + index) as typeof last.item.id,
+          type: "compaction" as const,
+          status: "completed" as const,
+          driver: ProviderDriverKind.make("codex"),
+          ...(audioRemovedCount ? { audioRemovedCount } : {}),
+        },
+      })),
+      optimisticMessages: [],
+    });
+    const rows = deriveMessagesTimelineRows({
+      timelineEntries: entries,
+      isWorking: false,
+      runningRunId: null,
+      activeTurnStartedAt: null,
+      turnDiffSummaries: [],
+      supportsConversationRollback: false,
+    }).filter((row) => row.kind === "context-compaction");
+    expect(rows).toHaveLength(2);
+    expect(rows[0]?.label).toContain("3");
+    expect(rows[0]?.compacted).toBeFalsy();
+    expect(rows[1]?.compacted).toBe(true);
+  });
+
   it.each([false, true])(
     "gives live compaction the activity slot and restores Thinking (runless: %s)",
     (runless) => {

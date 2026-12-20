@@ -1,3 +1,4 @@
+import { useDroppable } from "@dnd-kit/core";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
 import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import type { ContextMenuSource } from "@t3tools/contracts";
@@ -42,9 +43,11 @@ export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHead
   group: SidebarProjectSnapshot;
   collapsed: boolean;
   hiddenThreads: readonly EnvironmentThreadShell[];
-  onToggle: (group: SidebarProjectSnapshot) => void;
-  onNewThread: (group: SidebarProjectSnapshot) => void;
-  onContextMenu: (
+  unloadedCount?: number;
+  dropId?: string | undefined;
+  onToggle: () => void;
+  onNewThread?: (group: SidebarProjectSnapshot) => void;
+  onContextMenu?: (
     group: SidebarProjectSnapshot,
     position: { x: number; y: number },
     source: ContextMenuSource,
@@ -53,7 +56,12 @@ export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHead
   const gt = useGT();
   const m = useMessages();
   const { group, collapsed, hiddenThreads } = props;
+  const hiddenCount = hiddenThreads.length + (props.unloadedCount ?? 0);
   const rowId = sidebarFolderRowId(group.projectKey);
+  const { isOver, setNodeRef } = useDroppable({
+    id: props.dropId ?? rowId,
+    disabled: props.dropId === undefined,
+  });
   const localLastVisitedAtById = useUiStateStore((state) => state.threadLastVisitedAtById);
   const dot = collapsed
     ? resolveSidebarFolderDot(
@@ -70,15 +78,17 @@ export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHead
     : null;
   return (
     <li
+      ref={props.dropId === undefined ? undefined : setNodeRef}
       data-testid="sidebar-project-folder"
-      className="group/project-folder relative mt-2 list-none first:mt-0"
+      className="group/project-folder relative mt-2.5 list-none first:mt-0"
     >
       <button
         type="button"
         data-sidebar-row={rowId}
         aria-expanded={!collapsed}
-        onClick={() => props.onToggle(group)}
+        onClick={props.onToggle}
         onContextMenu={(event) => {
+          if (!props.onContextMenu) return;
           event.preventDefault();
           props.onContextMenu(
             group,
@@ -86,10 +96,13 @@ export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHead
             contextMenuSourceOf(event),
           );
         }}
-        className="flex h-8 w-full cursor-pointer items-center gap-2.5 rounded-(--control-radius) px-(--sidebar-row-content-inset) text-left outline-none hover:bg-sidebar-row-hover focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+        className={cn(
+          "flex h-8 w-full cursor-pointer items-center gap-2.5 rounded-(--control-radius) px-(--sidebar-row-content-inset) text-left outline-none hover:bg-sidebar-row-hover focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+          isOver && "bg-sidebar-row-hover ring-1 ring-inset ring-primary/70",
+        )}
       >
         <ProjectFavicon project={group} className="size-4 shrink-0" />
-        <span className="min-w-0 flex-1 truncate text-sm font-medium text-sidebar-foreground/90">
+        <span className="min-w-0 flex-1 truncate text-sm font-semibold text-sidebar-foreground">
           {group.displayName}
         </span>
         {dot ? (
@@ -97,9 +110,9 @@ export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHead
             <span className="sr-only">{m(FOLDER_DOT_LABEL[dot])}</span>
           </span>
         ) : null}
-        {collapsed && hiddenThreads.length > 0 ? (
+        {collapsed && hiddenCount > 0 ? (
           <span className="shrink-0 text-xs tabular-nums text-sidebar-muted-foreground group-hover/project-folder:invisible group-has-[[data-sidebar-action-for]:focus]/project-folder:invisible pointer-coarse:invisible">
-            {hiddenThreads.length}
+            {hiddenCount}
           </span>
         ) : null}
         <ChevronDownIcon
@@ -111,28 +124,30 @@ export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHead
         />
       </button>
       {/* Sits over the count, which hides on hover or focus, and left of the chevron. */}
-      <span className="absolute inset-y-0 right-6 flex items-center opacity-0 focus-within:opacity-100 group-hover/project-folder:opacity-100 pointer-coarse:opacity-100">
-        <Tooltip>
-          <TooltipTrigger
-            render={
-              <Button
-                data-sidebar-action-for={rowId}
-                size="icon-xs"
-                variant="ghost-muted"
-                aria-label={gt("New thread in {project}", { project: group.displayName })}
-                onClick={() => props.onNewThread(group)}
-              />
-            }
-          >
-            <SquarePenIcon aria-hidden />
-          </TooltipTrigger>
-          <TooltipPopup>
-            <T>
-              New thread in <Var>{group.displayName}</Var>
-            </T>
-          </TooltipPopup>
-        </Tooltip>
-      </span>
+      {props.onNewThread ? (
+        <span className="absolute inset-y-0 right-6 flex items-center opacity-0 focus-within:opacity-100 group-hover/project-folder:opacity-100 pointer-coarse:opacity-100">
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <Button
+                  data-sidebar-action-for={rowId}
+                  size="icon-xs"
+                  variant="ghost-muted"
+                  aria-label={gt("New thread in {project}", { project: group.displayName })}
+                  onClick={() => props.onNewThread?.(group)}
+                />
+              }
+            >
+              <SquarePenIcon aria-hidden />
+            </TooltipTrigger>
+            <TooltipPopup>
+              <T>
+                New thread in <Var>{group.displayName}</Var>
+              </T>
+            </TooltipPopup>
+          </Tooltip>
+        </span>
+      ) : null}
     </li>
   );
 });

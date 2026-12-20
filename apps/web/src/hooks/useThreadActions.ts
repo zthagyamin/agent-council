@@ -64,6 +64,8 @@ import { showThreadUndoNotice } from "./showThreadUndoNotice";
 import { useAtomCommand } from "../state/use-atom-command";
 import { threadTriagePermitted, useOrchestrationCommand } from "../state/use-orchestration-command";
 import { useAtomQueryRunner } from "../state/use-atom-query-runner";
+import { executionSelection } from "./executionScope";
+import type { ExecutionIndexEntry, ExecutionScope } from "@t3tools/contracts";
 
 export class ThreadArchiveBlockedError extends Schema.TaggedError<ThreadArchiveBlockedError>()(
   "ThreadArchiveBlockedError",
@@ -394,6 +396,71 @@ export function useThreadActions() {
     return resolveThreadRouteRef(currentRouteParams);
   };
 
+  const supportsExecutionScope = (ref: ScopedThreadRef) =>
+    appAtomRegistry.get(environmentServerConfigsAtom).get(ref.environmentId)?.executionCascade ===
+    true;
+  const readExecutionRows = async (ref: ScopedThreadRef) => {
+    const response = await loadThreadFamily({
+      environmentId: ref.environmentId,
+      input: { threadId: ref.threadId, executionIndex: true },
+    });
+    if (response._tag !== "Success" || !response.value.executionIndex)
+      throw new Error(m(msg("Could not verify execution threads. No changes were made.")));
+    return response.value.executionIndex;
+  };
+  const prepareScope = (
+    target: ScopedThreadRef,
+    rows: readonly ExecutionIndexEntry[],
+    action: "thread.archive" | "thread.delete",
+  ) => {
+    const plan = executionSelection(target, rows, action);
+    if (plan.busy)
+      throw new Error(
+        m(msg("An execution thread is active. Wait for it to finish or stop it first.")),
+      );
+    return plan.scope;
+  };
+  const prepareDeletion = async (targets: readonly ScopedThreadRef[]) => {
+    const scopes = new Map<string, ExecutionScope>();
+    const indexes = new Map<EnvironmentId, readonly ExecutionIndexEntry[]>();
+    const covered = new Set<string>();
+    for (const ref of targets) {
+      if (!supportsExecutionScope(ref)) continue;
+      const denied = threadOperationFailure(ref);
+      if (denied) throw squashAtomCommandFailure(denied);
+      const rows = indexes.get(ref.environmentId) ?? (await readExecutionRows(ref));
+      indexes.set(ref.environmentId, rows);
+      const scope = prepareScope(ref, rows, "thread.delete");
+      scopes.set(scopedThreadKey(ref), scope);
+      for (const id of scope.members)
+        covered.add(scopedThreadKey(scopeThreadRef(ref.environmentId, id)));
+    }
+    return { scopes, covered };
+  };
+  // Recheck the local overrides after a dialog. The server independently verifies live ownership at commit.
+  const recheckGroup = async (
+    target: ScopedThreadRef,
+    action: "thread.archive" | "thread.delete",
+    accepted: ExecutionScope,
+  ) => {
+    const current = prepareScope(target, await readExecutionRows(target), action);
+    if (
+      current.members.length !== accepted.members.length ||
+      current.members.some((id, i) => id !== accepted.members[i])
+    )
+      throw new Error(m(msg("Could not verify execution threads. No changes were made.")));
+  };
+  const clearExecutionState = (target: ScopedThreadRef, scope: ExecutionScope | undefined) => {
+    for (const id of scope?.members ?? []) {
+      const ref = scopeThreadRef(target.environmentId, id);
+      releaseComposerDraftUploads(ref);
+      clearComposerDraftForThread(ref);
+      expireThreadUndos(ref, [...LIST_PLACEMENT_UNDO_KINDS, "archive"]);
+      clearTerminalUiState(ref);
+      clearDeletedThreadPanelState(ref);
+    }
+  };
+
   const unarchiveThread = async (target: ScopedThreadRef, opts: { navigate?: boolean } = {}) => {
     ThreadUndo.invalidate("archive", scopedThreadKey(target));
     const result = await unarchiveThreadMutation({
@@ -415,7 +482,10 @@ export function useThreadActions() {
     return result;
   };
 
-  const archiveThread = async (target: ScopedThreadRef, opts: { onArchived?: () => void } = {}) => {
+  const archiveThread = async (
+    target: ScopedThreadRef,
+    opts: { onArchived?: () => void; confirm?: boolean } = {},
+  ) => {
     const resolved = resolveThreadTarget(target);
     if (!resolved) return AsyncResult.success(undefined);
     const { thread, threadRef } = resolved;
@@ -430,21 +500,67 @@ export function useThreadActions() {
       );
     }
 
+    let executionScope: ExecutionScope | undefined;
+    if (supportsExecutionScope(target)) {
+      const denied = threadOperationFailure(target);
+      if (denied) return denied;
+      const plan = await settlePromise(async () =>
+        prepareScope(target, await readExecutionRows(target), "thread.archive"),
+      );
+      if (plan._tag !== "Success") return plan;
+      executionScope = plan.value;
+    }
+    if (opts.confirm) {
+      const api = readLocalApi();
+      if (!api)
+        return AsyncResult.failure(
+          Cause.fail(
+            new Error(m(msg("Could not verify execution threads. No changes were made."))),
+          ),
+        );
+      const count = executionScope?.members.length ?? 0;
+      const confirmed = await settlePromise(() =>
+        api.dialogs.confirm(
+          count
+            ? m(
+                msg('Archive "{title}" and {count} execution threads together?', {
+                  title: thread.title,
+                  count,
+                }),
+              )
+            : m(msg('Archive thread "{title}"?', { title: thread.title })),
+        ),
+      );
+      if (confirmed._tag === "Failure") return confirmed;
+      if (!confirmed.value) return AsyncResult.success(undefined);
+    }
+    if (opts.confirm && executionScope) {
+      const checked = await settlePromise(() =>
+        recheckGroup(target, "thread.archive", executionScope),
+      );
+      if (checked._tag !== "Success") return checked;
+    }
     const requestingRouteHref = router.state.location.href;
     const currentRouteThreadRef = getCurrentRouteThreadRef();
     const shouldNavigateToDraft =
-      currentRouteThreadRef?.threadId === threadRef.threadId &&
-      currentRouteThreadRef.environmentId === threadRef.environmentId;
+      currentRouteThreadRef?.environmentId === threadRef.environmentId &&
+      (currentRouteThreadRef.threadId === threadRef.threadId ||
+        executionScope?.members.includes(currentRouteThreadRef.threadId) === true);
     const action = ThreadUndo.begin("archive", scopedThreadKey(threadRef));
     const archiveResult = await archiveThreadMutation({
       environmentId: threadRef.environmentId,
-      input: { threadId: threadRef.threadId },
+      input: { threadId: threadRef.threadId, ...(executionScope ? { executionScope } : {}) },
     });
     if (archiveResult._tag === "Failure") {
       action.finish();
       return archiveResult;
     }
     expireThreadUndos(threadRef, LIST_PLACEMENT_UNDO_KINDS);
+    for (const id of executionScope?.members ?? [])
+      expireThreadUndos(scopeThreadRef(target.environmentId, id), [
+        ...LIST_PLACEMENT_UNDO_KINDS,
+        "archive",
+      ]);
     const wokeAt = threadWokeAt(thread, { now: new Date().toISOString() });
     if (wokeAt !== null) {
       markThreadVisited(scopedThreadKey(threadRef), wokeAt);
@@ -473,11 +589,67 @@ export function useThreadActions() {
 
   const deleteThread = async (
     target: ScopedThreadRef,
-    opts: { deletedThreadKeys?: ReadonlySet<string> } = {},
+    opts: {
+      deletedThreadKeys?: ReadonlySet<string>;
+      confirmedScope?: ExecutionScope;
+      confirm?: boolean;
+      knownTitle?: string;
+    } = {},
   ) => {
     const permissionFailure = threadOperationFailure(target);
     if (permissionFailure) return permissionFailure;
     const resolved = resolveThreadTarget(target);
+    let executionScope = opts.confirmedScope;
+    if (!executionScope && supportsExecutionScope(target)) {
+      const plan = await settlePromise(async () =>
+        prepareScope(target, await readExecutionRows(target), "thread.delete"),
+      );
+      if (plan._tag !== "Success") return plan;
+      executionScope = plan.value;
+    }
+    const count = executionScope?.members.length ?? 0;
+    if (!opts.confirmedScope && (opts.confirm || count)) {
+      const api = readLocalApi();
+      if (!api)
+        return AsyncResult.failure(
+          Cause.fail(
+            new Error(m(msg("Could not verify execution threads. No changes were made."))),
+          ),
+        );
+      const title = resolved?.thread.title ?? opts.knownTitle ?? null;
+      const confirmed = await settlePromise(() =>
+        api.dialogs.confirm(
+          [
+            title === null
+              ? m(msg('Delete thread "this thread"?'))
+              : m(msg('Delete thread "{title}"?', { title })),
+            count
+              ? m(
+                  msg(
+                    "This also permanently deletes {count} execution threads, including any archived ones.",
+                    { count },
+                  ),
+                )
+              : null,
+            count
+              ? m(msg("This permanently clears conversation history for these threads."))
+              : m(msg("This permanently clears conversation history for this thread.")),
+          ]
+            .filter(Boolean)
+            .join("\n"),
+          { variant: "destructive" },
+        ),
+      );
+      if (confirmed._tag === "Failure") return confirmed;
+      if (!confirmed.value) return AsyncResult.success(undefined);
+      const denied = threadOperationFailure(target);
+      if (denied) return denied;
+    }
+    if (executionScope && (opts.confirmedScope || opts.confirm || count)) {
+      const accepted = executionScope;
+      const checked = await settlePromise(() => recheckGroup(target, "thread.delete", accepted));
+      if (checked._tag !== "Success") return checked;
+    }
     if (!resolved) {
       let threads = readEnvironmentThreadRefs(target.environmentId).flatMap((ref) => {
         const shell = readThreadShell(ref);
@@ -495,9 +667,10 @@ export function useThreadActions() {
       }
       const result = await deleteThreadMutation({
         environmentId: target.environmentId,
-        input: { threadId: target.threadId },
+        input: { threadId: target.threadId, ...(executionScope ? { executionScope } : {}) },
       });
       if (result._tag === "Success") {
+        clearExecutionState(target, executionScope);
         for (const ref of [
           target,
           ...threads
@@ -609,18 +782,23 @@ export function useThreadActions() {
       shouldDeleteWorktree = confirmationResult.value;
     }
 
-    if (thread.runtime !== null) {
+    // A grouped delete detaches sessions in the same transaction after rechecking membership.
+    if (thread.runtime !== null && !executionScope?.members.length) {
       await stopThreadSession({
         environmentId: threadRef.environmentId,
         input: { threadId: threadRef.threadId },
       });
     }
 
-    const deletedThreadIds = deletedIds ?? new Set<ThreadId>();
+    const deletedThreadIds = new Set<ThreadId>([
+      ...(deletedIds ?? []),
+      ...(executionScope?.members ?? []),
+    ]);
     const currentRouteThreadRef = getCurrentRouteThreadRef();
     const shouldNavigateToFallback =
-      currentRouteThreadRef?.threadId === threadRef.threadId &&
-      currentRouteThreadRef.environmentId === threadRef.environmentId;
+      currentRouteThreadRef?.environmentId === threadRef.environmentId &&
+      (currentRouteThreadRef.threadId === threadRef.threadId ||
+        executionScope?.members.includes(currentRouteThreadRef.threadId) === true);
     const fallbackThreadId = getFallbackThreadIdAfterDelete({
       threads,
       deletedThreadId: threadRef.threadId,
@@ -637,12 +815,13 @@ export function useThreadActions() {
     });
     const deleteResult = await deleteThreadMutation({
       environmentId: threadRef.environmentId,
-      input: { threadId: threadRef.threadId },
+      input: { threadId: threadRef.threadId, ...(executionScope ? { executionScope } : {}) },
     }).finally(stopWatchingHistory);
     if (deleteResult._tag === "Failure") {
       return deleteResult;
     }
     expireThreadUndos(threadRef, [...LIST_PLACEMENT_UNDO_KINDS, "archive"]);
+    clearExecutionState(target, executionScope);
     refreshArchivedThreadsForEnvironment(threadRef.environmentId);
     releaseComposerDraftUploads(threadRef);
     clearComposerDraftForThread(threadRef);
@@ -1028,39 +1207,13 @@ export function useThreadActions() {
     );
   };
 
-  const confirmAndDeleteThread = async (target: ScopedThreadRef, knownTitle?: string) => {
-    const permissionFailure = threadOperationFailure(target);
-    if (permissionFailure) return permissionFailure;
-    const localApi = readLocalApi();
-    const resolved = resolveThreadTarget(target);
-
-    if (confirmThreadDelete && localApi) {
-      const title = resolved?.thread.title ?? knownTitle ?? null;
-      const confirmationResult = await settlePromise(() =>
-        localApi.dialogs.confirm(
-          [
-            title === null
-              ? m(msg('Delete thread "this thread"?'))
-              : m(msg('Delete thread "{title}"?', { title })),
-            m(msg("This permanently clears conversation history for this thread.")),
-          ].join("\n"),
-          { variant: "destructive" },
-        ),
-      );
-      if (confirmationResult._tag === "Failure") {
-        return confirmationResult;
-      }
-      if (!confirmationResult.value) {
-        return AsyncResult.success(undefined);
-      }
-    }
-
-    return deleteThread(target);
-  };
+  const confirmAndDeleteThread = (target: ScopedThreadRef, knownTitle?: string) =>
+    deleteThread(target, { confirm: confirmThreadDelete, ...(knownTitle ? { knownTitle } : {}) });
 
   return {
     archiveThread,
     unarchiveThread,
+    prepareDeletion,
     deleteThread,
     confirmAndDeleteThread,
     settleThread,

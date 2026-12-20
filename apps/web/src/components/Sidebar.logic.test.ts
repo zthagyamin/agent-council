@@ -18,6 +18,9 @@ import {
   pinOrderKeyBetween,
   resolveSidebarSweepKeys,
   resolveSidebarRowStatus,
+  sidebarActivity,
+  sidebarFailureKind,
+  isFinishedReview,
   resolveSidebarThreadStatus,
   resolveThreadStatusPill,
   resolveWindowTitleThreadStatus,
@@ -1673,6 +1676,44 @@ describe("sidebarFolderExpansionKeys", () => {
 });
 
 describe("groupSidebarThreadsByProject", () => {
+  it("promotes working rows within their folder and restores send order after completion", () => {
+    const projectId = ProjectId.make("app");
+    const ref = { environmentId: localEnvironmentId, projectId };
+    const group = { memberProjectRefs: [ref] };
+    const idle = {
+      ...ref,
+      hasPendingApprovals: false,
+      hasPendingUserInput: false,
+      runtime: null,
+    };
+    const running = {
+      ...idle,
+      runtime: {
+        status: "running" as const,
+        activeRunId: RunId.make("run"),
+        providerInstanceId: ProviderInstanceId.make("codex"),
+        providerName: "Codex",
+        lastError: null,
+        updatedAt: "2026-11-30T00:00:00Z",
+      },
+    };
+    const rows = [
+      { ...idle, id: "new" },
+      { ...running, id: "busy-1" },
+      { ...running, id: "blocked", blockedOnThreadWait: true },
+      { ...running, id: "busy-2" },
+    ];
+    const order = (entries: typeof rows) =>
+      groupSidebarThreadsByProject([group], entries, () => false)[0]!.threads.map((row) => row.id);
+    expect(order(rows)).toEqual(["busy-1", "busy-2", "new", "blocked"]);
+    expect(order(rows.map((row) => ({ ...row, runtime: null })))).toEqual([
+      "new",
+      "busy-1",
+      "blocked",
+      "busy-2",
+    ]);
+  });
+
   it("puts each thread in its project's folder and drops empty projects unless kept", () => {
     const remoteEnvironmentId = EnvironmentId.make("environment-remote");
     const t3code = ProjectId.make("t3code");
@@ -1682,6 +1723,9 @@ describe("groupSidebarThreadsByProject", () => {
       id,
       environmentId,
       projectId,
+      runtime: null,
+      hasPendingApprovals: false,
+      hasPendingUserInput: false,
     });
     const groups = [
       {
@@ -1762,6 +1806,47 @@ describe("resolveSidebarFolderDot", () => {
     expect(resolveSidebarFolderDot([idle, working])).toBe("working");
     expect(resolveSidebarFolderDot([working, unread])).toBe("unread");
     expect(resolveSidebarFolderDot([unread, limited])).toBe("attention");
+    expect(sidebarActivity(limited)).toBe("attention");
+    expect(sidebarActivity(working)).toBe("running");
+    expect(sidebarActivity({ ...idle, runtime: { ...runtime, status: "queued" } })).toBeNull();
+    expect(sidebarActivity({ ...working, blockedOnThreadWait: true })).toBeNull();
+    expect(sidebarActivity({ ...working, hasPendingApprovals: true })).toBe("attention");
+    const plan = { ...idle, interactionMode: "plan" as const, hasActionableProposedPlan: true };
+    const review = {
+      ...plan,
+      source: { delivery: { role: "reviewer" }, createdBy: "agent" as const },
+    };
+    expect(isFinishedReview(review)).toBe(true);
+    expect(sidebarActivity(review)).toBeNull();
+    expect(resolveSidebarFolderDot([review])).toBeNull();
+    expect(sidebarActivity({ ...review, hasPendingApprovals: true })).toBe("attention");
+    expect(sidebarActivity({ ...review, hasPendingUserInput: true })).toBe("attention");
+    expect(
+      sidebarActivity({
+        ...review,
+        source: { ...review.source, latestUserAuthoredMessageAt: "later" },
+      }),
+    ).toBe("attention");
+    const stopped = {
+      ...review,
+      latestRun: { ...review.latestRun, status: "interrupted" as const },
+    };
+    expect(isFinishedReview(stopped)).toBe(false);
+    expect(sidebarActivity(stopped)).toBeNull();
+    const failed = { ...limited, latestRun: { ...limited.latestRun, status: "failed" as const } };
+    expect(sidebarActivity(failed)).toBeNull();
+    expect(sidebarActivity({ ...failed, lastVisitedAt: null })).toBe("attention");
+    expect(sidebarActivity({ ...failed, hasPendingApprovals: true })).toBe("attention");
+    expect(sidebarFailureKind({ ...runtime, lastErrorClass: "transport_error" })).toBe(
+      "connection",
+    );
+    expect(sidebarFailureKind({ ...runtime, lastErrorCode: "approval_timeout" })).toBe(
+      "approval-timeout",
+    );
+    expect(sidebarFailureKind({ ...runtime, lastError: "Provider turn failed." })).toBe("unknown");
+    expect(sidebarActivity(plan)).toBe("attention");
+    expect(resolveSidebarFolderDot([plan])).toBe("attention");
+    expect(sidebarActivity(unread)).toBeNull();
   });
 });
 

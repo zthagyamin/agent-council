@@ -24,7 +24,7 @@ function deferred<T>() {
 }
 
 const state = vi.hoisted(() => ({
-  serverConfig: { shellThreadFamilies: false },
+  serverConfig: { shellThreadFamilies: false, executionCascade: false },
   familyLookupFails: false,
   scopes: new Map<string, Set<string>>(),
   threads: [] as {
@@ -92,7 +92,15 @@ vi.mock("../state/use-atom-query-runner", () => ({
     family === "threadFamily"
       ? state.familyLookupFails
         ? AsyncResult.failure(Cause.fail(new Error("Family lookup failed")))
-        : AsyncResult.success({ threads: state.familyThreads })
+        : AsyncResult.success({
+            threads: state.familyThreads,
+            executionIndex: [
+              { id: "thread", owner: null, archived: false, busy: false },
+              { id: "hidden", owner: "thread", archived: false, busy: false },
+              { id: "old", owner: "thread", archived: true, busy: false },
+              { id: "other", owner: null, archived: false, busy: false },
+            ],
+          })
       : state.sessionLookupFails
         ? AsyncResult.failure(Cause.fail(new Error("Session lookup failed")))
         : AsyncResult.success({
@@ -264,6 +272,7 @@ const operations = [
 
 beforeEach(() => {
   state.serverConfig.shellThreadFamilies = false;
+  state.serverConfig.executionCascade = false;
   state.familyLookupFails = false;
   state.familyThreads = [];
   state.scopes = new Map([
@@ -294,6 +303,56 @@ beforeEach(() => {
 });
 
 describe("thread action permissions", () => {
+  it("counts overlapping controller and child selections once, scoped to the correct environment", async () => {
+    state.serverConfig.executionCascade = true;
+    state.scopes.get(secondary)!.add(AuthOrchestrationOperateScope);
+    const { covered, scopes } = await useThreadActions().prepareDeletion([
+      target,
+      { environmentId: secondary, threadId: ThreadId.make("hidden") },
+    ]);
+    expect([...covered]).toEqual(
+      ["hidden", "old"].map((id) =>
+        scopedThreadKey({ environmentId: secondary, threadId: ThreadId.make(id) }),
+      ),
+    );
+    expect(scopes.get(scopedThreadKey(target))?.members).toEqual(["hidden", "old"]);
+    expect(
+      covered.has(scopedThreadKey({ environmentId: primary, threadId: ThreadId.make("hidden") })),
+    ).toBe(false);
+  });
+  it("discloses all hidden executions before deletion, respects cancel, and retains the confirmed ids", async () => {
+    state.serverConfig.executionCascade = true;
+    state.scopes.get(secondary)!.add(AuthOrchestrationOperateScope);
+    state.confirm.mockResolvedValueOnce(false);
+    const actions = useThreadActions();
+    await actions.confirmAndDeleteThread(target);
+    expect(state.confirm.mock.calls[0]?.[0]).toContain("2 execution");
+    expect(state.requests).toHaveLength(0);
+    await actions.confirmAndDeleteThread(target);
+    expect(state.confirm).toHaveBeenCalledTimes(2);
+    expect(state.requests).toEqual([
+      {
+        action: "delete",
+        environmentId: secondary,
+        input: {
+          threadId: "thread",
+          executionScope: { members: ["hidden", "old"], excluded: [], manual: [] },
+        },
+      },
+    ]);
+    expect(state.localEffects).toContain("clear-draft:hidden");
+  });
+  it("archives only active executions and fails closed if the family lookup fails", async () => {
+    state.serverConfig.executionCascade = true;
+    state.scopes.get(secondary)!.add(AuthOrchestrationOperateScope);
+    state.familyLookupFails = true;
+    const actions = useThreadActions();
+    expect((await actions.archiveThread(target))._tag).toBe("Failure");
+    expect(state.requests).toHaveLength(0);
+    state.familyLookupFails = false;
+    expect((await actions.archiveThread(target))._tag).toBe("Success");
+    expect(state.requests[0]?.input).toMatchObject({ executionScope: { members: ["hidden"] } });
+  });
   it.each(operations)("$name requires the target environment's grant", async ({ run }) => {
     const result = await run(useThreadActions(), target);
     expect(result._tag).toBe("Failure");
