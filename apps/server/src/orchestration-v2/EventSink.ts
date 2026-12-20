@@ -13,8 +13,13 @@ import {
   NodeId,
   type ProjectId,
   ThreadId,
+  ThreadDelivery,
 } from "@t3tools/contracts";
+import { conflictingWriters, DELIVERY_CONFLICT } from "./Delivery.ts";
 import * as ProviderCommitBatch from "./ProviderCommitBatch.ts";
+import type { ExecutionScope } from "@t3tools/contracts";
+import { executionScopeError } from "@t3tools/shared/executionLifecycle";
+import { readExecutionIndex } from "./ExecutionIndex.ts";
 import * as ThreadViewers from "./ThreadViewers.ts";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -205,6 +210,7 @@ export interface EventSinkV2Shape {
     EventSinkV2Error
   >;
   readonly commitCommand: (input: {
+    readonly executionScope?: ExecutionScope;
     readonly commandId: CommandId;
     readonly threadId: ThreadId;
     readonly commandType: string;
@@ -785,6 +791,61 @@ const layerBase: Layer.Layer<
         return { receipt: existing.value, storedEvents };
       });
 
+    const decodeClaim = Schema.decodeUnknownEffect(Schema.fromJsonString(ThreadDelivery));
+    // Only a delivery dispatch touches these rows. Check under the transaction's writer lock,
+    // including other controllers. Never acquire or hold a separate lease across model calls.
+    const deliveryConflict = Effect.fnUntraced(function* (
+      events: readonly OrchestrationV2DomainEvent[],
+    ) {
+      for (const event of events) {
+        if (
+          event.type !== "thread.metadata-updated" ||
+          !event.payload.deliveryClaim ||
+          event.payload.deliveryClaim.advisory ||
+          !events.some(
+            (e) =>
+              e.threadId === event.threadId &&
+              (e.type === "run.created" || e.type === "run-attempt.created"),
+          )
+        )
+          continue;
+        const candidate = {
+          id: event.threadId,
+          worktreePath: event.payload.worktreePath,
+          delivery: event.payload.deliveryClaim,
+        };
+        const active = yield* sql<{
+          readonly thread_id: string;
+          readonly worktree_path: string | null;
+          readonly claim: string;
+        }>`
+          SELECT t.thread_id, json_extract(t.payload_json,'$.worktreePath') AS worktree_path,
+                 json_extract(t.payload_json,'$.deliveryClaim') AS claim
+          FROM orchestration_v2_projection_threads t
+          WHERE t.project_id=${event.payload.projectId} AND t.thread_id<>${event.threadId} AND t.deleted_at IS NULL
+            AND t.thread_id IN (
+              SELECT r.thread_id FROM orchestration_v2_projection_runs r
+              WHERE r.status IN ('queued','preparing','starting','running','waiting')
+              UNION SELECT p.thread_id FROM orchestration_v2_projection_runtime_requests p WHERE p.status='pending'
+              UNION SELECT b.thread_id FROM orchestration_v2_projection_provider_threads b
+                WHERE CASE WHEN json_valid(b.payload_json) THEN json_array_length(b.payload_json,'$.pendingBackgroundTasks')>0 ELSE 0 END
+            )
+            AND CASE WHEN json_valid(t.payload_json) THEN json_type(t.payload_json,'$.deliveryClaim')='object' ELSE 0 END
+        `;
+        for (const row of active) {
+          if (
+            conflictingWriters(candidate, {
+              id: ThreadId.make(row.thread_id),
+              worktreePath: row.worktree_path,
+              delivery: yield* decodeClaim(row.claim),
+            })
+          )
+            return true;
+        }
+      }
+      return false;
+    });
+
     const commitCommandEffect = Effect.fn("orchestrationV2.EventSink.commitCommand")(function* (
       input: Parameters<EventSinkV2Shape["commitCommand"]>[0],
     ) {
@@ -803,6 +864,30 @@ const layerBase: Layer.Layer<
           if (!reserved) {
             const existing = yield* existingCommandResult(input.commandId);
             return { ...existing, committed: false as const, cancelledEffectIds: [] };
+          }
+
+          const selectionError =
+            input.executionScope &&
+            (input.commandType === "thread.archive" || input.commandType === "thread.delete")
+              ? executionScopeError(
+                  yield* readExecutionIndex(sql),
+                  input.threadId,
+                  input.commandType,
+                  input.executionScope,
+                )
+              : undefined;
+          if (selectionError || (yield* deliveryConflict(input.events))) {
+            const receipt: CommandReceiptStore.CommandReceiptV2 = {
+              commandId: input.commandId,
+              threadId: input.threadId,
+              commandType: input.commandType,
+              acceptedAt: input.acceptedAt,
+              resultSequence: yield* eventStore.latestSequence({ threadId: input.threadId }),
+              status: "rejected",
+              error: selectionError ?? DELIVERY_CONFLICT,
+            };
+            yield* commandReceipts.upsert(receipt);
+            return { receipt, storedEvents: [], committed: false as const, cancelledEffectIds: [] };
           }
 
           // Planning does not lock the source. Once deletion commits, maintenance
@@ -870,13 +955,20 @@ const layerBase: Layer.Layer<
             error: null,
           };
           yield* commandReceipts.upsert(receipt);
+          const cancellation = input.cancelUnsettledEffects;
+          const cancelIds =
+            input.commandType === "thread.delete"
+              ? new Set([
+                  input.threadId,
+                  ...input.events.filter((e) => e.type === "thread.deleted").map((e) => e.threadId),
+                ])
+              : new Set([input.threadId]);
           const cancelledEffectIds =
-            input.cancelUnsettledEffects === undefined
+            cancellation === undefined
               ? []
-              : yield* effectOutbox.cancelUnsettled({
-                  threadId: input.threadId,
-                  ...input.cancelUnsettledEffects,
-                });
+              : (yield* Effect.forEach(cancelIds, (threadId) =>
+                  effectOutbox.cancelUnsettled({ threadId, ...cancellation }),
+                )).flat();
           return { receipt, storedEvents, outcomes, committed: true as const, cancelledEffectIds };
         }),
         (result) =>

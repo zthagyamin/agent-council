@@ -4,6 +4,9 @@ import {
   MessageId,
   OrchestratorMcpFailure,
 } from "@t3tools/contracts";
+import { checkDispatchBudget } from "../../dispatchQuota.ts";
+import * as ProviderRegistry from "../../../provider/ProviderRegistry.ts";
+import * as Option from "effect/Option";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as AssetSigner from "../../../assets/AssetSigner.ts";
@@ -46,6 +49,7 @@ const uploadOwner = McpInvocationContext.McpInvocationContext.pipe(
 export const layer = McpToolAccess.toLayer(
   AttachmentToolkit,
   Effect.gen(function* () {
+    const registry = yield* Effect.serviceOption(ProviderRegistry.ProviderRegistry);
     const assetSigner = yield* AssetSigner.AssetSigner;
     const uploadOwners = new Map<string, { readonly owner: string; readonly issuedAt: number }>();
     return {
@@ -95,6 +99,11 @@ export const layer = McpToolAccess.toLayer(
                 code: "invalid_request",
                 message: "Unarchive the target thread before sending attachments.",
               });
+            yield* checkDispatchBudget(
+              Option.isSome(registry) ? yield* registry.value.getProviders : [],
+              projection.thread.modelSelection,
+              Option.getOrUndefined(registry),
+            );
             const attachments = yield* resolveAttachmentReferences(
               input.attachments,
               projection.messages.flatMap((message) => message.attachments),

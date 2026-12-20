@@ -497,8 +497,67 @@ const OrchestrationV2LastTitleRegeneration = Schema.Struct({
   completedAt: Schema.DateTimeUtc,
 });
 
+export const DeliveryKey = Schema.String.check(Schema.isPattern(/^[a-z0-9][a-z0-9_-]{0,63}$/));
+// Earlier clients used series-w01-result keys. Never infer continuity from a chat title or free text.
+export function deliveryWorkstream(input: {
+  readonly deliverable?: string | undefined;
+  readonly workstream?: string | undefined;
+}) {
+  if (!input.deliverable) return undefined;
+  return (
+    input.workstream ??
+    /^([a-z][a-z0-9_-]*?)[-_]w[0-9]{1,5}(?:[-_][a-z0-9][a-z0-9_-]*)?$/.exec(
+      input.deliverable,
+    )?.[1] ??
+    input.deliverable
+  );
+}
+export function peerModelFamily(
+  providerInstanceId: string | null | undefined,
+  model: string | null | undefined,
+): string {
+  const m = (model ?? "").trim().toLowerCase();
+  const p = (providerInstanceId ?? "").trim().toLowerCase();
+  if (m.startsWith("claude")) return "claude";
+  if (m.startsWith("gemini")) return "gemini";
+  if (/^(?:gpt|o[0-9]|codex)/.test(m)) return "codex";
+  if (p.includes("claude")) return "claude";
+  if (p.includes("antigravity") || p.includes("gemini")) return "gemini";
+  if (p.includes("codex")) return "codex";
+  return p || "unknown";
+}
+
+export const DeliverySummary = Schema.Struct({
+  workstream: Schema.optionalKey(DeliveryKey),
+  deliverable: DeliveryKey,
+  role: TrimmedNonEmptyString,
+  revision: MessageId,
+  label: TrimmedNonEmptyString,
+  isolated: Schema.optionalKey(Schema.Literal(true)),
+  blind: Schema.optionalKey(Schema.Literal(true)),
+});
+export type DeliverySummary = typeof DeliverySummary.Type;
+export const ThreadDelivery = Schema.Struct({
+  ...DeliverySummary.fields,
+  owner: ThreadId,
+  writePaths: Schema.Array(TrimmedNonEmptyString),
+  resources: Schema.Array(DeliveryKey),
+  advisory: Schema.Boolean,
+});
+export type ThreadDelivery = typeof ThreadDelivery.Type;
+
 export const OrchestrationV2AppThread = Schema.Struct({
   ...OrchestrationV2CreationFields,
+  executionArchive: Schema.optional(
+    Schema.Struct({
+      controller: ThreadId,
+      operation: CommandId,
+      members: Schema.optionalKey(Schema.Array(ThreadId)),
+    }),
+  ),
+  executionRole: Schema.optionalKey(TrimmedNonEmptyString),
+  advisory: Schema.optionalKey(Schema.Literal(true)),
+  deliveryClaim: Schema.optionalKey(ThreadDelivery),
   id: ThreadId,
   projectId: ProjectId,
   title: TrimmedNonEmptyString,
@@ -817,6 +876,8 @@ export const OrchestrationV2RunOutput = Schema.Struct({
 export type OrchestrationV2RunOutput = typeof OrchestrationV2RunOutput.Type;
 
 export const OrchestrationV2Run = Schema.Struct({
+  /** The assignment at launch. A later delivery in this conversation must not relabel this run. */
+  deliverySnapshot: Schema.optionalKey(DeliverySummary),
   id: RunId,
   threadId: ThreadId,
   ordinal: PositiveInt,
@@ -2056,6 +2117,7 @@ export const OrchestrationV2TurnItem = Schema.Union([
     ...OrchestrationV2TurnItemBaseFields,
     type: Schema.Literal("compaction"),
     driver: Schema.NullOr(ProviderDriverKind),
+    audioRemovedCount: Schema.optionalKey(PositiveInt),
     summary: Schema.optional(Schema.String),
     beforeTokenCount: Schema.optional(NonNegativeInt),
     afterTokenCount: Schema.optional(NonNegativeInt),
@@ -2409,6 +2471,9 @@ export type OrchestrationV2LatestVisibleMessageSummary =
 
 export const OrchestrationV2ThreadShell = Schema.Struct({
   ...OrchestrationV2CreationFields,
+  executionRole: Schema.optionalKey(TrimmedNonEmptyString),
+  advisory: Schema.optionalKey(Schema.Literal(true)),
+  delivery: Schema.optionalKey(DeliverySummary),
   id: ThreadId,
   projectId: ProjectId,
   title: Schema.String,
@@ -2430,6 +2495,8 @@ export const OrchestrationV2ThreadShell = Schema.Struct({
   linkOrigin: Schema.optional(OrchestrationV2LinkOrigin),
   delegatedFrom: Schema.optional(OrchestrationV2DelegatedFrom),
   workflowRun: Schema.optional(OrchestrationV2WorkflowOrigin),
+  /** The local agent that started this independent thread through MCP, when known. */
+  launchedByThreadId: Schema.optionalKey(ThreadId),
   latestRunId: Schema.NullOr(RunId),
   latestRunRequestedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
   latestRunStartedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
@@ -2564,10 +2631,19 @@ export const OrchestrationV2ThreadShellSnapshot = Schema.Struct({
 });
 export type OrchestrationV2ThreadShellSnapshot = typeof OrchestrationV2ThreadShellSnapshot.Type;
 
+export const OrchestrationV2ExecutionLink = Schema.Struct({
+  parentThreadId: ThreadId,
+  threadId: ThreadId,
+  createdAt: Schema.DateTimeUtc,
+  kind: Schema.Literals(["subagent", "launch"]),
+});
+export type OrchestrationV2ExecutionLink = typeof OrchestrationV2ExecutionLink.Type;
+
 export const OrchestrationV2ShellSnapshot = Schema.Struct({
   ...OrchestrationV2ThreadShellSnapshot.fields,
   projects: Schema.Array(OrchestrationProjectShell),
   olderSettled: Schema.optionalKey(OrchestrationV2OlderSettledThreads),
+  executionLinks: Schema.optionalKey(Schema.Array(OrchestrationV2ExecutionLink)),
 });
 export type OrchestrationV2ShellSnapshot = typeof OrchestrationV2ShellSnapshot.Type;
 
@@ -2953,6 +3029,7 @@ export const OrchestrationV2TurnItemJson = Schema.Union([
     ...OrchestrationV2TurnItemJsonBaseFields,
     type: Schema.Literal("compaction"),
     driver: Schema.NullOr(ProviderDriverKind),
+    audioRemovedCount: Schema.optionalKey(PositiveInt),
     summary: Schema.optional(Schema.String),
     beforeTokenCount: Schema.optional(NonNegativeInt),
     afterTokenCount: Schema.optional(NonNegativeInt),
@@ -3137,6 +3214,14 @@ export const OrchestrationV2ShellSnapshotJson = OrchestrationV2ShellSnapshot.map
     ...fields,
     threads: Schema.Array(OrchestrationV2ThreadShellJson),
     archivedThreads: Schema.Array(OrchestrationV2ThreadShellJson),
+    executionLinks: Schema.optionalKey(
+      Schema.Array(
+        OrchestrationV2ExecutionLink.mapFields((linkFields) => ({
+          ...linkFields,
+          createdAt: Schema.DateTimeUtcFromString,
+        })),
+      ),
+    ),
   }),
 );
 export type OrchestrationV2ShellSnapshotJson = typeof OrchestrationV2ShellSnapshotJson.Type;
@@ -3304,6 +3389,20 @@ export const OrchestrationV2DomainEventJson = Schema.Union([
 ]);
 export type OrchestrationV2DomainEventJson = typeof OrchestrationV2DomainEventJson.Type;
 
+export const ExecutionIndexEntry = Schema.Struct({
+  id: ThreadId,
+  owner: Schema.NullOr(ThreadId),
+  archived: Schema.Boolean,
+  busy: Schema.Boolean,
+});
+export type ExecutionIndexEntry = typeof ExecutionIndexEntry.Type;
+export const ExecutionScope = Schema.Struct({
+  members: Schema.Array(ThreadId).check(Schema.isMaxLength(4096)),
+  manual: Schema.Array(ThreadId).check(Schema.isMaxLength(4096)),
+  excluded: Schema.Array(ThreadId).check(Schema.isMaxLength(4096)),
+});
+export type ExecutionScope = typeof ExecutionScope.Type;
+
 export const OrchestrationV2Command = Schema.Union([
   Schema.Struct({
     type: Schema.Literal("thread.stop"),
@@ -3367,6 +3466,7 @@ export const OrchestrationV2Command = Schema.Union([
     type: Schema.Literal("thread.archive"),
     commandId: CommandId,
     threadId: ThreadId,
+    executionScope: Schema.optionalKey(ExecutionScope),
   }),
   Schema.Struct({
     type: Schema.Literal("thread.guest-share.close"),
@@ -3388,6 +3488,7 @@ export const OrchestrationV2Command = Schema.Union([
     type: Schema.Literal("thread.delete"),
     commandId: CommandId,
     threadId: ThreadId,
+    executionScope: Schema.optionalKey(ExecutionScope),
     /** Delete only a thread with no runs and no messages; otherwise succeed without a change. */
     onlyIfUnused: Schema.optional(Schema.Boolean),
   }),
@@ -4239,6 +4340,7 @@ export type OrchestrationV2SubscribeShellInput = typeof OrchestrationV2Subscribe
 
 export const OrchestrationV2GetThreadFamilyInput = Schema.Struct({
   threadId: ThreadId,
+  executionIndex: Schema.optionalKey(Schema.Literal(true)),
 });
 export type OrchestrationV2GetThreadFamilyInput = typeof OrchestrationV2GetThreadFamilyInput.Type;
 
@@ -4248,6 +4350,7 @@ export type OrchestrationV2GetThreadFamilyInput = typeof OrchestrationV2GetThrea
  * a deleted one still names its root.
  */
 export const OrchestrationV2ThreadFamily = Schema.Struct({
+  executionIndex: Schema.optionalKey(Schema.Array(ExecutionIndexEntry)),
   snapshotSequence: NonNegativeInt,
   threads: Schema.Array(OrchestrationV2ThreadShell),
 });

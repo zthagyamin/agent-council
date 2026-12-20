@@ -315,6 +315,79 @@ it.effect.each([
   }).pipe(Effect.provide(layerTest));
 });
 
+it.effect("notifies a waiting coordinator of a live approval only on the selected run", () =>
+  Effect.gen(function* () {
+    const projectId = ProjectId.make("p"),
+      threadId = ThreadId.make("t"),
+      runId = RunId.make("run");
+    let pending = false;
+    const layer = ThreadManagementService.layer.pipe(
+      Layer.provide(Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({})),
+      Layer.provide(
+        Layer.mock(Orchestrator.OrchestratorV2)({
+          getThreadEventSequence: () => Effect.succeed(0),
+          streamStoredEventsFrom: (input) =>
+            input?.eventType === "runtime-request.updated"
+              ? Stream.fromEffect(
+                  Effect.sync(() => {
+                    pending = true;
+                    return {
+                      sequence: 1,
+                      event: { type: "runtime-request.updated", threadId },
+                    } as unknown as OrchestrationV2StoredEvent;
+                  }),
+                )
+              : Stream.never,
+          getThreadRecords: () =>
+            Effect.sync(() => {
+              const req = {
+                id: "request",
+                status: "pending",
+                nodeId: "node",
+                kind: "command",
+                createdAt: DateTime.makeUnsafe(1),
+                responseCapability: { type: "live" },
+              };
+              return {
+                thread: { id: threadId, projectId, deletedAt: null },
+                runs: [{ id: runId, status: "running" }],
+                nodes: [
+                  { id: "node", runId },
+                  { id: "old", runId: "old" },
+                ],
+                runtimeRequests: [
+                  { ...req, id: "wrong", nodeId: "old" },
+                  { ...req, id: "gone", status: "expired" },
+                  { ...req, id: "offline", responseCapability: { type: "not_resumable" } },
+                  ...(pending ? [req] : []),
+                ],
+              } as unknown as OrchestrationV2ThreadProjection;
+            }),
+        }),
+      ),
+      Layer.provide(ServerSettings.layerTest()),
+      Layer.provide(layerReceiptsTest),
+    );
+    const service = yield* ThreadManagementService.ThreadManagementService.pipe(
+      Effect.provide(layer),
+    );
+    for (const _first of [true, false]) {
+      expect(
+        yield* service.waitForThread({
+          projectId,
+          threadId,
+          runId,
+          timeoutMs: 60000,
+          returnOnApproval: true,
+        }),
+      ).toMatchObject({
+        timedOut: false,
+        pendingApproval: { requestId: "request", kind: "command", runId },
+      });
+      expect(pending).toBe(true);
+    }
+  }),
+);
 it.effect("waitForThread follows a restart continuation instead of the cut run", () =>
   Effect.gen(function* () {
     const projectId = ProjectId.make("project:thread-management:wait-restart");

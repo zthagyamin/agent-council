@@ -1,12 +1,15 @@
 // @effect-diagnostics nodeBuiltinImport:off - a directory junction needs no privilege on Windows.
 import * as NodeFSP from "node:fs/promises";
+import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import * as ProviderRegistry from "../../../provider/ProviderRegistry.ts";
 import { expect, it } from "@effect/vitest";
 import {
   EnvironmentId,
+  RunId,
   GitCommandError,
   ProjectId,
   ProviderInstanceId,
+  ProviderThreadId,
   ProviderDriverKind,
   type ServerProvider,
   type Project as ProjectRecord,
@@ -14,6 +17,7 @@ import {
   type ProjectScript,
   type RuntimeMode,
   type OrchestrationV2ThreadShell,
+  type OrchestrationV2ConversationMessage,
   ThreadId,
 } from "@t3tools/contracts";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
@@ -51,12 +55,18 @@ import * as ProjectHandlers from "./handlers.ts";
 import { ProjectToolkit } from "./tools.ts";
 
 const clientLaunchHarness = (input: {
+  readonly controller?: OrchestrationV2ThreadShell;
+  readonly peers?: Partial<ThreadManagement.ThreadManagementService["Service"]>;
   readonly runtimeModeCeiling: RuntimeMode;
   readonly defaultRuntimeMode?: RuntimeMode;
   readonly newWorktreesStartFromOrigin?: boolean;
   readonly defaultThreadEnvMode?: "local" | "worktree";
   readonly fallbackModel?: ModelSelection;
   readonly providers?: readonly ServerProvider[];
+  readonly refreshUsage?: (
+    instanceId: ProviderInstanceId,
+  ) => Effect.Effect<readonly ServerProvider[]>;
+  readonly settingsOverrides?: Parameters<typeof ServerSettings.layerTest>[0];
   /** Where Settings saves a project's model; the legacy project field stays null. */
   readonly overrideModel?: ModelSelection;
   readonly overrideScripts?: readonly ProjectScript[];
@@ -78,10 +88,12 @@ const clientLaunchHarness = (input: {
   };
   const layerDependencies = Layer.mergeAll(
     Layer.mock(ProviderRegistry.ProviderRegistry)({
-      getProviders: Effect.succeed(input.providers ?? []),
-      refreshWorkspaceSnapshot: () => Effect.succeed(input.providers ?? []),
-    }),
+      getProviders: Effect.sync(() => input.providers ?? []),
+      refreshWorkspaceSnapshot: () => Effect.sync(() => input.providers ?? []),
+      ...(input.refreshUsage ? { refreshUsage: input.refreshUsage } : {}),
+    } as unknown as Partial<ProviderRegistry.ProviderRegistry["Service"]>),
     ServerSettings.layerTest({
+      ...input.settingsOverrides,
       fallbackModelSelection: input.fallbackModel ?? null,
       ...(input.defaultRuntimeMode === undefined
         ? {}
@@ -109,19 +121,38 @@ const clientLaunchHarness = (input: {
     Layer.succeed(McpInvocationContext.McpInvocationContext, {
       environmentId: EnvironmentId.make("environment"),
       requestNamespace: "client:session-1",
-      thread: undefined,
-      client: {
-        sessionId: "session-1",
-        label: "Claude Code",
-        access: input.runtimeModeCeiling,
-        hostedAppUrl: input.hostedAppUrl,
-      },
+      thread: input.controller
+        ? {
+            threadId: input.controller.id,
+            providerSessionId: "session-1",
+            providerInstanceId: input.controller.providerInstanceId,
+          }
+        : undefined,
+      client: input.controller
+        ? undefined
+        : {
+            sessionId: "session-1",
+            label: "Claude Code",
+            access: input.runtimeModeCeiling,
+            hostedAppUrl: input.hostedAppUrl,
+          },
       issuedAt: 0,
       capabilities: new Set(["orchestration" as const]),
     }),
     Layer.mock(ThreadManagement.ThreadManagementService)({
+      getMessagesById: (threadId) => {
+        const message = input.launched.find((row) => row.threadId === threadId)?.initialMessage;
+        return Effect.succeed(
+          new Map(
+            message?.messageId
+              ? [[message.messageId, { text: message.text } as OrchestrationV2ConversationMessage]]
+              : [],
+          ),
+        );
+      },
       // A thread exists once a launch started it.
       getThreadShell: (threadId) => {
+        if (input.controller?.id === threadId) return Effect.succeed(input.controller);
         const launch = input.launched.find((candidate) => candidate.threadId === threadId);
         return Effect.succeed(
           launch === undefined
@@ -134,6 +165,7 @@ const clientLaunchHarness = (input: {
               } as unknown as OrchestrationV2ThreadShell),
         );
       },
+      ...input.peers,
     }),
     Layer.mock(ThreadLaunch.ThreadLaunchService)({
       checkWorktreeBase: input.checkWorktreeBase ?? (() => Effect.void),
@@ -380,6 +412,808 @@ it.effect("a launch steps an inherited mode down to the provider's, and refuses 
     const offered = yield* launchPi("approval-required");
     expect(offered.launched[0]?.runtimeMode).toBe("approval-required");
   }),
+);
+
+it.effect("routes peer roles to advertised models without falling back to a project default", () =>
+  Effect.gen(function* () {
+    const launched: Array<ThreadLaunch.ThreadLaunchInput> = [];
+    const stamp = "2026-01-01T00:00:00Z";
+    yield* TestClock.setTime(Date.parse(stamp));
+    const limits = (weekly: number, session: number, checkedAt = stamp) => ({
+      checkedAt,
+      windows: [
+        { id: "gemini-weekly", kind: "weekly" as const, label: "Weekly", usedPercent: weekly },
+        { id: "gemini-5h", kind: "session" as const, label: "Session", usedPercent: session },
+        { id: "3p-5h", kind: "session" as const, label: "Claude", usedPercent: 100 },
+      ],
+    });
+    const routes = [
+      ["planning", "antigravity", "gemini-4-neon"],
+      ["backend", "codex", "gpt-6.3-astra"],
+      ["engineering", "codex", "gpt-6.2-sol"],
+      ["implementation", "antigravity", "gemini-4-hydrogen"],
+      ["architecture", "antigravity", "gemini-4-carbon"],
+      ["research", "antigravity", "gemini-4-neon"],
+      ["product", "claudeAgent", "claude-opus-5-5"],
+      ["methods", "antigravity", "gemini-4-carbon"],
+      ["statistics", "codex", "gpt-6.3-astra"],
+      ["paper", "claudeAgent", "claude-opus-5-5"],
+    ] as const;
+    const providers: ServerProvider[] = ["codex", "claudeAgent", "antigravity"].map((driver) => ({
+      instanceId: ProviderInstanceId.make(driver),
+      driver: ProviderDriverKind.make(driver),
+      enabled: true,
+      installed: true,
+      status: "ready",
+      version: null,
+      auth: {
+        status: "authenticated",
+        type: driver === "codex" ? "chatgpt" : driver === "claudeAgent" ? "pro" : "oauth-personal",
+      },
+      checkedAt: "2026-01-01T00:00:00Z",
+      ...(driver === "antigravity" ? { usageLimits: limits(15, 10) } : {}),
+      models: routes
+        .filter((route) => route[1] === driver)
+        .map(([, , model]) => ({
+          slug: model,
+          name: model,
+          isCustom: false,
+          capabilities: null,
+        })),
+      slashCommands: [],
+      skills: [],
+    }));
+    const { projectId, dependencies } = clientLaunchHarness({
+      launched,
+      providers,
+      runtimeModeCeiling: "approval-required",
+      settingsOverrides: {
+        providerInstances: {
+          [ProviderInstanceId.make("codex")]: { driver: "codex", enabled: true },
+          [ProviderInstanceId.make("codex-second")]: { driver: "codex", enabled: true },
+          [ProviderInstanceId.make("claudeAgent")]: { driver: "claudeAgent", enabled: true },
+          [ProviderInstanceId.make("antigravity")]: { driver: "antigravity", enabled: true },
+        },
+      },
+    });
+    const toolkit = yield* ProjectToolkit.pipe(
+      Effect.provide(
+        McpToolAccess.HandlersLayer.layer(ProjectHandlers.layer).pipe(Layer.provide(dependencies)),
+      ),
+    );
+    const dispatch = (
+      role: (typeof routes)[number][0],
+      key: string,
+      modelSelection?: ModelSelection,
+    ) =>
+      toolkit
+        .handle("t3_thread_launch", {
+          projectId,
+          title: role,
+          ...(modelSelection ? { modelSelection } : {}),
+          clientRequestId: key,
+          collaboration: { role, scope: "src/example.ts", acceptance: "example test passes" },
+          message: "Implement the assigned task.",
+        })
+        .pipe(
+          Stream.unwrap,
+          Stream.runCollect,
+          Effect.map((rows) => rows.at(-1)?.result),
+          Effect.provide(dependencies),
+        );
+    for (const [role, instanceId, model] of routes) {
+      expect(yield* dispatch(role, role)).toMatchObject({ modelSelection: { instanceId, model } });
+      expect(launched.at(-1)?.initialMessage?.text).toContain("example test passes");
+      expect(launched.at(-1)?.initialMessage?.text).toContain("src/example.ts");
+      expect(launched.at(-1)?.runtimeMode).toBe("approval-required");
+      if (["research", "methods", "statistics", "paper"].includes(role)) {
+        expect(launched.at(-1)?.interactionMode).toBe("plan");
+        expect(launched.at(-1)?.initialMessage?.text).toContain("Read only.");
+      }
+    }
+    const gemini = providers[2]!;
+    const codex = providers[0]!;
+    const newer = { instanceId: codex.instanceId, model: "gpt-6.4-astra" };
+    providers[0] = { ...codex, models: [{ ...codex.models[0]!, slug: newer.model }] };
+    expect(yield* dispatch("backend", "updated-auto")).toMatchObject({ modelSelection: newer });
+    expect(yield* dispatch("backend", "updated-explicit", newer)).toMatchObject({
+      modelSelection: newer,
+    });
+    expect(yield* dispatch("engineering", "wrong-tier", newer)).toMatchObject({
+      code: "invalid_request",
+    });
+    providers[0] = codex;
+    for (const [index, reading] of [
+      limits(95, 1),
+      limits(98, 1),
+      limits(100, 0),
+      limits(0, 100),
+      limits(0, 0, "2025-12-01T00:00:00Z"),
+      { ...limits(0, 0), windows: limits(0, 0).windows.slice(1) },
+      { ...limits(0, 0), windows: limits(0, 0).windows.map((w) => ({ ...w, resetsAt: stamp })) },
+    ].entries()) {
+      providers[2] = { ...gemini, usageLimits: reading };
+      expect(yield* dispatch("methods", "block-" + index)).toMatchObject({
+        code: "model_unavailable",
+      });
+    }
+    providers[2] = { ...gemini, usageLimits: undefined };
+    expect(yield* dispatch("methods", "unknown")).toMatchObject({ code: "model_unavailable" });
+    providers[0] = {
+      ...codex,
+      usageLimits: {
+        checkedAt: stamp,
+        windows: [{ id: "secondary", kind: "weekly", label: "Weekly", usedPercent: 25 }],
+      },
+    };
+    providers[2] = { ...gemini, usageLimits: limits(97.46, 1) };
+    expect(yield* dispatch("implementation", "budget-sol")).toMatchObject({
+      collaboration: { budgetFallback: "gemini" },
+      modelSelection: { instanceId: "codex", model: "gpt-6.2-sol" },
+    });
+    expect(yield* dispatch("planning", "budget-astra")).toMatchObject({
+      modelSelection: { instanceId: "codex", model: "gpt-6.3-astra" },
+    });
+    providers[0] = codex;
+    providers[1] = {
+      ...providers[1]!,
+      usageLimits: {
+        checkedAt: stamp,
+        windows: [{ id: "seven_day", kind: "weekly", label: "Weekly", usedPercent: 65 }],
+      },
+    };
+    expect(yield* dispatch("research", "budget-opus")).toMatchObject({
+      modelSelection: { instanceId: "claudeAgent", model: "claude-opus-5-5" },
+    });
+    expect(yield* dispatch("implementation", "no-paid-fallback")).toMatchObject({
+      code: "model_unavailable",
+    });
+    providers[2] = gemini;
+    expect(yield* dispatch("implementation", "restored")).toMatchObject({
+      modelSelection: { instanceId: "antigravity", model: "gemini-4-hydrogen" },
+    });
+    providers[0] = codex;
+    const previous = launched.find((row) => row.title === "architecture")?.threadId;
+    expect(yield* dispatch("research", "planning")).toMatchObject({ code: "invalid_request" });
+    providers.pop();
+    expect(yield* dispatch("architecture", "architecture")).toMatchObject({ threadId: previous });
+    expect(yield* dispatch("planning", "missing")).toMatchObject({ code: "model_unavailable" });
+    expect(yield* dispatch("backend", "architecture")).toMatchObject({ code: "invalid_request" });
+    providers.push({ ...providers[0]!, instanceId: ProviderInstanceId.make("codex-second") });
+    expect(yield* dispatch("engineering", "ambiguous")).toMatchObject({ code: "invalid_request" });
+    providers.length = 0;
+    expect(yield* dispatch("engineering", "offline")).toMatchObject({ code: "model_unavailable" });
+    expect(launched).toHaveLength(routes.length + 7);
+  }),
+);
+
+it.effect(
+  "refreshes stale Antigravity quota readings on demand for Gemini peer launches without probing on non-Gemini roles",
+  () =>
+    Effect.gen(function* () {
+      const launched: Array<ThreadLaunch.ThreadLaunchInput> = [];
+      const staleStamp = "2026-01-01T00:00:00Z";
+      const currentStamp = "2026-01-01T00:20:00Z";
+      yield* TestClock.setTime(Date.parse(currentStamp));
+      let refreshCalls = 0;
+      const makeWindows = () => [
+        { id: "gemini-weekly", kind: "weekly" as const, label: "Weekly", usedPercent: 68 },
+        { id: "gemini-5h", kind: "session" as const, label: "Session", usedPercent: 28 },
+      ];
+      const providers: ServerProvider[] = [
+        {
+          instanceId: ProviderInstanceId.make("codex"),
+          driver: ProviderDriverKind.make("codex"),
+          enabled: true,
+          installed: true,
+          status: "ready",
+          version: null,
+          auth: { status: "authenticated", type: "chatgpt" },
+          checkedAt: currentStamp,
+          models: [
+            { slug: "gpt-6.3-astra", name: "gpt-6.3-astra", isCustom: false, capabilities: null },
+          ],
+          slashCommands: [],
+          skills: [],
+        },
+        {
+          instanceId: ProviderInstanceId.make("antigravity"),
+          driver: ProviderDriverKind.make("antigravity"),
+          enabled: true,
+          installed: true,
+          status: "ready",
+          version: null,
+          auth: { status: "authenticated", type: "oauth-personal" },
+          checkedAt: staleStamp,
+          usageLimits: { checkedAt: staleStamp, windows: makeWindows() },
+          models: [
+            {
+              slug: "gemini-4-carbon",
+              name: "gemini-4-carbon",
+              isCustom: false,
+              capabilities: null,
+            },
+          ],
+          slashCommands: [],
+          skills: [],
+        },
+      ];
+      const { projectId, dependencies } = clientLaunchHarness({
+        launched,
+        providers,
+        refreshUsage: (instanceId) =>
+          Effect.sync(() => {
+            refreshCalls += 1;
+            expect(instanceId).toBe("antigravity");
+            providers[1] = {
+              ...providers[1]!,
+              checkedAt: currentStamp,
+              usageLimits: { checkedAt: currentStamp, windows: makeWindows() },
+            };
+            return [...providers];
+          }),
+        runtimeModeCeiling: "approval-required",
+        settingsOverrides: {
+          providerInstances: {
+            [ProviderInstanceId.make("codex")]: { driver: "codex", enabled: true },
+            [ProviderInstanceId.make("antigravity")]: { driver: "antigravity", enabled: true },
+          },
+        },
+      });
+      const toolkit = yield* ProjectToolkit.pipe(
+        Effect.provide(
+          McpToolAccess.HandlersLayer.layer(ProjectHandlers.layer).pipe(Layer.provide(dependencies)),
+        ),
+      );
+      const launchRole = (role: "statistics" | "methods" | "architecture", key: string) =>
+        toolkit
+          .handle("t3_thread_launch", {
+            projectId,
+            title: key,
+            clientRequestId: key,
+            collaboration: { role, scope: "read-only proof check", acceptance: "counterexamples" },
+            message: "Check the bound.",
+          })
+          .pipe(
+            Stream.unwrap,
+            Stream.runCollect,
+            Effect.map((rows) => rows.at(-1)?.result),
+            Effect.provide(dependencies),
+          );
+
+      // Non-Gemini role does not probe Antigravity even when Antigravity's reading is stale.
+      expect(yield* launchRole("statistics", "stats-1")).toMatchObject({
+        modelSelection: { instanceId: "codex", model: "gpt-6.3-astra" },
+      });
+      expect(refreshCalls).toBe(0);
+
+      // Independent Gemini Carbon `methods` check refreshes stale reading on demand and launches.
+      expect(yield* launchRole("methods", "methods-1")).toMatchObject({
+        modelSelection: { instanceId: "antigravity", model: "gemini-4-carbon" },
+      });
+      expect(refreshCalls).toBe(1);
+
+      // Subsequent Gemini launch reuses the freshly updated reading without probing again.
+      expect(yield* launchRole("architecture", "arch-1")).toMatchObject({
+        modelSelection: { instanceId: "antigravity", model: "gemini-4-carbon" },
+      });
+      expect(refreshCalls).toBe(1);
+    }),
+);
+
+it.effect(
+  "reviews with a different family, respects quota groups and replays the same decision",
+  () =>
+    Effect.gen(function* () {
+      const launched: Array<ThreadLaunch.ThreadLaunchInput> = [];
+      const stamp = "2026-01-01T00:00:00Z";
+      yield* TestClock.setTime(Date.parse(stamp));
+      const provider = (
+        driver: string,
+        model: string,
+        authType: string,
+        usedPercent: number,
+      ): ServerProvider => ({
+        instanceId: ProviderInstanceId.make(driver),
+        driver: ProviderDriverKind.make(driver),
+        enabled: true,
+        installed: true,
+        status: "ready",
+        version: null,
+        auth: { status: "authenticated", type: authType },
+        checkedAt: stamp,
+        models: [{ slug: model, name: model, isCustom: false, capabilities: null }],
+        slashCommands: [],
+        skills: [],
+        usageLimits: {
+          checkedAt: stamp,
+          windows: [
+            {
+              id: driver === "antigravity" ? "gemini-weekly" : "seven_day",
+              kind: "weekly",
+              label: "Weekly",
+              usedPercent,
+            },
+            {
+              id: driver === "antigravity" ? "gemini-5h" : "seven_day",
+              kind: "session",
+              label: "Session",
+              usedPercent: 10,
+            },
+            {
+              id: driver === "antigravity" ? "3p-5h" : "seven_day_sonnet",
+              kind: "weekly",
+              label: "Unrelated",
+              usedPercent: 100,
+            },
+          ],
+        },
+      });
+      const opus = provider("claudeAgent", "claude-opus-5-5", "Claude Pro", 95);
+      const neon = provider("antigravity", "gemini-4-neon", "oauth-personal", 10);
+      const providers = [opus, neon];
+      const { projectId, dependencies } = clientLaunchHarness({
+        launched,
+        providers,
+        runtimeModeCeiling: "full-access",
+        defaultRuntimeMode: "full-access",
+        settingsOverrides: {
+          providerInstances: {
+            [opus.instanceId]: { driver: "claudeAgent", enabled: true },
+            [neon.instanceId]: { driver: "antigravity", enabled: true },
+          },
+        },
+      });
+      const toolkit = yield* ProjectToolkit.pipe(
+        Effect.provide(
+          McpToolAccess.HandlersLayer.layer(ProjectHandlers.layer).pipe(
+            Layer.provide(dependencies),
+          ),
+        ),
+      );
+      const review = (
+        key: string,
+        reviewOf?: "gemini" | "codex" | "claude",
+        selection?: ModelSelection,
+      ) =>
+        toolkit
+          .handle("t3_thread_launch", {
+            projectId,
+            title: "Review",
+            clientRequestId: key,
+            message: "Find regressions.",
+            collaboration: {
+              role: "reviewer",
+              ...(reviewOf ? { reviewOf } : {}),
+              scope: "src",
+              acceptance: "reproduction",
+            },
+            ...(selection ? { modelSelection: selection } : {}),
+          })
+          .pipe(
+            Stream.unwrap,
+            Stream.runCollect,
+            Effect.map((rows) => rows.at(-1)?.result),
+            Effect.provide(dependencies),
+          );
+      expect(yield* review("missing")).toMatchObject({ code: "invalid_request" });
+      const claude = { instanceId: opus.instanceId, model: "claude-opus-5-5" };
+      expect(yield* review("same", "claude", claude)).toMatchObject({ code: "invalid_request" });
+      expect(yield* review("first", "codex")).toMatchObject({
+        modelSelection: { instanceId: neon.instanceId },
+        collaboration: { role: "reviewer", quota: "available" },
+      });
+      expect(launched[0]).toMatchObject({
+        runtimeMode: "approval-required",
+        interactionMode: "plan",
+      });
+      expect(yield* review("low", "gemini")).toMatchObject({
+        modelSelection: claude,
+        collaboration: { quota: "low" },
+      });
+      providers[1] = provider("antigravity", "gemini-4-neon", "oauth-personal", 100);
+      expect(
+        yield* review("blocked-explicit", "codex", {
+          instanceId: neon.instanceId,
+          model: "gemini-4-neon",
+        }),
+      ).toMatchObject({ code: "model_unavailable" });
+      expect(yield* review("first", "codex")).toMatchObject({
+        modelSelection: { instanceId: neon.instanceId },
+        collaboration: { quota: "replay" },
+      });
+      expect(yield* review("first", "claude")).toMatchObject({ code: "invalid_request" });
+      expect(yield* review("spent", "claude")).toMatchObject({ code: "model_unavailable" });
+      yield* TestClock.adjust("16 minutes");
+      expect(yield* review("stale", "gemini")).toMatchObject({
+        collaboration: { quota: "unknown" },
+      });
+      providers[0] = { ...opus, auth: { status: "authenticated", type: "apiKey" } };
+      expect(yield* review("paid", "gemini")).toMatchObject({ code: "model_unavailable" });
+      providers[0] = { ...opus, auth: { ...opus.auth, endpoint: "https://custom.example" } };
+      expect(yield* review("proxy", "gemini")).toMatchObject({ code: "model_unavailable" });
+      expect(launched).toHaveLength(4);
+    }),
+);
+
+it.effect(
+  "reuses a completed peer for a new assignment and rolls over only the pressured session",
+  () =>
+    Effect.gen(function* () {
+      const launched: Array<ThreadLaunch.ThreadLaunchInput> = [];
+      const sent: Array<ThreadManagement.ThreadManagementSendInput> = [];
+      const instanceId = ProviderInstanceId.make("codex");
+      const projectId = ProjectId.make("project:client-target");
+      const controller = {
+        id: ThreadId.make("main"),
+        projectId,
+        providerInstanceId: instanceId,
+        runtimeMode: "approval-required",
+        interactionMode: "default",
+        activeRunId: RunId.make("main-active"),
+        archivedAt: null,
+        deletedAt: null,
+        branch: null,
+        worktreePath: null,
+      } as OrchestrationV2ThreadShell;
+      const lock = yield* KeyedLock.make<ThreadId>();
+      let compactions = 0;
+      let perRun = 2;
+      let missingRun = false;
+      let failed = false;
+      let priorSession = false;
+      let audioOnly = false;
+      let used = 500;
+      let busy = false;
+      let other = false;
+      let seatModel: ModelSelection | undefined;
+      const { dependencies } = clientLaunchHarness({
+        launched,
+        controller,
+        runtimeModeCeiling: "approval-required",
+        providers: [
+          {
+            instanceId,
+            driver: ProviderDriverKind.make("codex"),
+            installed: true,
+            enabled: true,
+            version: null,
+            status: "ready",
+            auth: { status: "authenticated", type: "chatgpt" },
+            checkedAt: "2026-01-01T00:00:00Z",
+            skills: [],
+            slashCommands: [],
+            models: [{ slug: "gpt-6.3-astra", name: "Astra", isCustom: false, capabilities: null }],
+          },
+        ],
+        peers: {
+          withPeerLaunchLock: lock.withLock,
+          receiptThreadId: (id) =>
+            Effect.succeed(sent.find((row) => row.commandId === id)?.threadId),
+          listActiveShellIndex: () =>
+            Effect.succeed(
+              launched.map((row) => ({
+                id: row.threadId!,
+                projectId,
+                launchedByThreadId: other ? ThreadId.make("someone") : controller.id,
+                lineage: {
+                  parentThreadId: null,
+                  rootThreadId: row.threadId!,
+                  relationshipToParent: null,
+                },
+                mayBeLive: busy,
+                hasRemoteTasks: false,
+                settledAt: null,
+                settledOverride: null,
+                snoozedUntil: null,
+                pinnedAt: null,
+                pinOrderKey: null,
+              })),
+            ),
+          getThreadShell: (id) => {
+            if (id === controller.id) return Effect.succeed(controller);
+            const launch = launched.find((row) => row.threadId === id);
+            return Effect.succeed(
+              launch
+                ? ({
+                    ...controller,
+                    id,
+                    executionRole: "backend",
+                    modelSelection: seatModel ?? launch.modelSelection,
+                    launchedByThreadId: controller.id,
+                    activeRunId: busy ? RunId.make("busy") : null,
+                    latestRunId: RunId.make("first"),
+                    createdBy: "agent",
+                    creationSource: "mcp",
+                    title: launch.title,
+                    activeProviderThreadId: ProviderThreadId.make("native-1"),
+                    lineage: { parentThreadId: null, rootThreadId: id, relationshipToParent: null },
+                    status: busy ? "running" : "completed",
+                    pendingRuntimeRequest: null,
+                    latestUserAuthoredMessageAt: null,
+                    settledOverride: null,
+                    pendingBackgroundTasks: [],
+                    snoozedUntil: null,
+                  } as OrchestrationV2ThreadShell)
+                : null,
+            );
+          },
+          getMessagesById: (id, ids) => {
+            const first = launched.find((row) => row.threadId === id)?.initialMessage;
+            const text = sent.find((row) => row.messageId === ids[0])?.text ?? first?.text;
+            return Effect.succeed(
+              new Map([
+                [
+                  ids[0]!,
+                  {
+                    text,
+                    role: "user",
+                    threadId: id,
+                    senderThreadId: controller.id,
+                    runId: RunId.make("second"),
+                    createdBy: "agent",
+                    creationSource: "mcp",
+                  } as OrchestrationV2ConversationMessage,
+                ],
+              ]),
+            );
+          },
+          getThreadRecords: (() =>
+            Effect.succeed({
+              runs: [
+                {
+                  id: RunId.make("second"),
+                  status: "completed",
+                  userMessageId: sent[0]?.messageId,
+                  modelSelection: { instanceId, model: "gpt-6.3-astra" },
+                },
+              ],
+              providerThreads: [
+                {
+                  id: "native-1",
+                  providerInstanceId: instanceId,
+                  status: "idle",
+                  contextUsage: {
+                    usedTokens: used,
+                    autoCompactThreshold: 1000,
+                    maxTokens: 2000,
+                    totalProcessedTokens: 100000,
+                  },
+                },
+              ],
+              turnItems: Array.from({ length: compactions }, (_, i) => ({
+                id: String(i),
+                runId: missingRun ? null : RunId.make("run-" + Math.floor(i / perRun)),
+                type: "compaction",
+                status: failed ? "failed" : "completed",
+                driver: "codex",
+                ...(audioOnly ? { audioRemovedCount: 1 } : {}),
+                providerThreadId: priorSession ? "retired" : "native-1",
+              })),
+            })) as unknown as ThreadManagement.ThreadManagementService["Service"]["getThreadRecords"],
+          sendToThread: (input) => {
+            sent.push(input);
+            return Effect.succeed({
+              run: { id: RunId.make("second"), status: "starting" },
+              delivery: "started",
+            } as ThreadManagement.ThreadManagementSendResult);
+          },
+        },
+      });
+      const toolkit = yield* ProjectToolkit.pipe(
+        Effect.provide(
+          McpToolAccess.HandlersLayer.layer(ProjectHandlers.layer).pipe(
+            Layer.provide(dependencies),
+          ),
+        ),
+      );
+      const dispatch = (key: string, task = key, fresh = false) =>
+        toolkit
+          .handle("t3_thread_launch", {
+            projectId,
+            title: "backend work",
+            message: task,
+            clientRequestId: key,
+            collaboration: {
+              role: "backend",
+              scope: "src/" + task,
+              acceptance: "tests pass",
+              ...(task === "eighth" ? { handoff: "Parser fixed. Verify exports." } : {}),
+              ...(fresh ? { fresh: true } : {}),
+            },
+          })
+          .pipe(
+            Stream.unwrap,
+            Stream.runCollect,
+            Effect.map((rows) => rows.at(-1)?.result),
+            Effect.provide(dependencies),
+          );
+      yield* dispatch("first");
+      const id = launched[0]!.threadId!;
+      expect(yield* dispatch("second")).toMatchObject({
+        threadId: id,
+        runId: "second",
+        collaboration: { session: "reused" },
+      });
+      expect(sent[0]).toMatchObject({ threadId: id, mode: "queue", senderThreadId: controller.id });
+      expect(sent[0]?.text).toContain("src/second");
+      compactions = 1;
+      used = 900;
+      expect(yield* dispatch("third")).toMatchObject({
+        threadId: id,
+        collaboration: { session: "reused" },
+      });
+      busy = true;
+      expect(yield* dispatch("busy")).toMatchObject({ code: "invalid_request" });
+      busy = false;
+      compactions = 2;
+      expect(yield* dispatch("two")).toMatchObject({
+        threadId: id,
+        collaboration: { session: "reused" },
+      });
+      compactions = 4;
+      expect(yield* dispatch("four")).toMatchObject({
+        threadId: id,
+        collaboration: { session: "reused" },
+      });
+      compactions = 5;
+      expect(yield* dispatch("five")).toMatchObject({
+        threadId: id,
+        collaboration: { session: "reused", contextCheck: { completed: 5, usagePercent: 90 } },
+      });
+      expect(sent.at(-1)?.text).toContain("Verify the current scope");
+      expect(yield* dispatch("five")).toMatchObject({
+        threadId: id,
+        collaboration: { session: "replay" },
+      });
+      compactions = 7;
+      missingRun = true;
+      expect(yield* dispatch("seven")).toMatchObject({
+        threadId: id,
+        collaboration: { session: "reused", contextCheck: { completed: 7 } },
+      });
+      missingRun = false;
+      compactions = 8;
+      expect(yield* dispatch("eighth")).toMatchObject({
+        collaboration: { session: "reset", reason: "repeated_compaction" },
+      });
+      expect(launched).toHaveLength(1);
+      expect(sent.at(-1)?.text).toContain("Parser fixed. Verify exports.");
+      expect(yield* dispatch("second")).toMatchObject({
+        threadId: id,
+        runId: "second",
+        collaboration: { session: "replay" },
+      });
+      expect(yield* dispatch("second", "changed")).toMatchObject({ code: "invalid_request" });
+      compactions = 3;
+      perRun = 3;
+      used = 100;
+      audioOnly = true;
+      expect(yield* dispatch("audio-release")).toMatchObject({
+        collaboration: { session: "reused" },
+      });
+      audioOnly = false;
+      expect(yield* dispatch("burst")).toMatchObject({
+        collaboration: { session: "reset", reason: "compaction_burst" },
+      });
+      const current = launched.at(-1)!.threadId;
+      priorSession = true;
+      compactions = 3;
+      expect(yield* dispatch("old-compactions")).toMatchObject({
+        threadId: current,
+        collaboration: { session: "reused" },
+      });
+      priorSession = false;
+      failed = true;
+      compactions = 1;
+      expect(yield* dispatch("failed-compaction")).toMatchObject({
+        collaboration: { session: "reset", reason: "compaction_failed" },
+      });
+      compactions = 0;
+      used = 100;
+      expect(yield* dispatch("isolated", "isolated", true)).toMatchObject({
+        collaboration: { session: "reset" },
+      });
+      other = true;
+      expect(yield* dispatch("not-mine")).toMatchObject({ collaboration: { session: "new" } });
+      expect(sent).toHaveLength(12);
+      expect(sent.at(-1)).toMatchObject({ freshContext: true });
+      expect(launched).toHaveLength(2);
+      other = false;
+      const experiment = (key: string, writePaths: readonly string[]) =>
+        toolkit
+          .handle("t3_thread_launch", {
+            projectId,
+            title: "scorer",
+            message: "Implement the approved scorer.",
+            clientRequestId: key,
+            collaboration: {
+              role: "experiment",
+              deliverable: "scorer",
+              writePaths,
+              scope: "src",
+              acceptance: "exact fixture",
+            },
+          })
+          .pipe(
+            Stream.unwrap,
+            Stream.runCollect,
+            Effect.map((rows) => rows.at(-1)?.result),
+            Effect.provide(dependencies),
+          );
+      expect(yield* experiment("traversal", ["src/../other"])).toMatchObject({
+        code: "invalid_request",
+      });
+      expect(yield* experiment("valid", ["src/example.ts"])).toMatchObject({
+        modelSelection: { instanceId: "codex", model: "gpt-6.3-astra" },
+        collaboration: { role: "experiment", deliverable: "scorer", session: "new" },
+      });
+      expect(launched.at(-1)?.initialMessage?.text).toContain("Deliverable: scorer");
+      expect(launched.at(-1)?.initialMessage?.text).not.toContain("Read only.");
+      expect(launched.at(-1)?.interactionMode).toBe("default");
+      expect(launched).toHaveLength(3);
+      const advise = (
+        role: "statistics" | "experiment",
+        opts: { fresh?: boolean; handoff?: string; writePaths?: string[] },
+      ) =>
+        toolkit
+          .handle("t3_thread_launch", {
+            projectId,
+            title: "Review",
+            message: "Check blinded data.",
+            clientRequestId: "review-" + launched.length,
+            collaboration: {
+              role,
+              scope: "anonymous table",
+              deliverable: "scorer",
+              blind: true,
+              acceptance: "check denominator",
+              ...opts,
+            },
+          })
+          .pipe(
+            Stream.unwrap,
+            Stream.runCollect,
+            Effect.map((rows) => rows.at(-1)?.result),
+            Effect.provide(dependencies),
+          );
+      expect(
+        yield* advise("statistics", { fresh: true, handoff: "previous opinion" }),
+      ).toMatchObject({ code: "invalid_request" });
+      expect(yield* advise("statistics", {})).toMatchObject({ code: "invalid_request" });
+      expect(yield* advise("statistics", { fresh: true, writePaths: ["src"] })).toMatchObject({
+        code: "invalid_request",
+      });
+      expect(yield* advise("experiment", { fresh: true, writePaths: ["src"] })).toMatchObject({
+        code: "invalid_request",
+      });
+      expect(yield* advise("statistics", { fresh: true })).toMatchObject({
+        collaboration: { session: "fresh", role: "statistics" },
+      });
+      expect(launched.at(-1)?.interactionMode).toBe("plan");
+      expect(launched.at(-1)?.initialMessage?.text).toContain("Blind review");
+      expect(launched).toHaveLength(4);
+      seatModel = { instanceId, model: "gpt-6.2-astra" };
+      expect(yield* dispatch("upgrade")).toMatchObject({
+        collaboration: { session: "reset", resetReason: "model_changed" },
+      });
+      expect(sent.at(-1)).toMatchObject({
+        modelSelection: { model: "gpt-6.3-astra" },
+        freshContext: true,
+      });
+      seatModel = {
+        instanceId,
+        model: "gpt-6.3-astra",
+        options: [{ id: "reasoning_effort", value: "high" }],
+      };
+      expect(yield* dispatch("options")).toMatchObject({ collaboration: { session: "reused" } });
+      expect(sent.at(-1)).toMatchObject({ modelSelection: seatModel, freshContext: false });
+      busy = true;
+      expect(yield* dispatch("parallel", "parallel", true)).toMatchObject({
+        collaboration: { session: "ephemeral_parallel" },
+      });
+      expect(launched).toHaveLength(5);
+    }),
 );
 
 it.effect("a launch with a model its provider does not advertise creates no thread", () =>

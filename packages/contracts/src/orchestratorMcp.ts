@@ -37,6 +37,8 @@ import { hasOnlyPairedSurrogates } from "./threadMetadataMcp.ts";
 import { LastThreadTitleRegeneration, ThreadTitleRegeneration } from "./threadTitle.ts";
 import {
   OrchestrationV2Actor,
+  DeliveryKey,
+  DeliverySummary,
   OrchestrationV2CreationSource,
   OrchestrationV2DelegatedFrom,
   OrchestrationV2RunStatus,
@@ -168,7 +170,36 @@ export const OrchestratorMcpTerminalDelegatedTaskStatus = Schema.Literals([
 export type OrchestratorMcpTerminalDelegatedTaskStatus =
   typeof OrchestratorMcpTerminalDelegatedTaskStatus.Type;
 
+export const OrchestratorMcpDeliveryFields = {
+  workstream: Schema.optional(
+    DeliveryKey.annotate({
+      description:
+        "Topic or ongoing responsibility key, e.g. csv-export. Same workstream continues warm context; switching workstream on an idle role seat cleanly resets context in place without spawning a duplicate thread. Requires deliverable.",
+    }),
+  ),
+  deliverable: Schema.optional(
+    DeliveryKey.annotate({
+      description:
+        "Current outcome key, e.g. export-validation. Keep for rework; change for a new output.",
+    }),
+  ),
+  writePaths: Schema.optional(
+    Schema.Array(TrimmedNonEmptyString.check(Schema.isMaxLength(256)))
+      .check(Schema.isMinLength(1), Schema.isMaxLength(24))
+      .annotate({
+        description:
+          "Exclusive project-relative files or directories. Use /, no globs. Requires deliverable. Omit for advice.",
+      }),
+  ),
+  resources: Schema.optional(
+    Schema.Array(DeliveryKey).check(Schema.isMinLength(1), Schema.isMaxLength(12)).annotate({
+      description:
+        "Exclusive shared resource keys across checkouts, e.g. scoring-db. No secrets. Requires deliverable.",
+    }),
+  ),
+};
 export const OrchestratorMcpDelegateTaskInput = Schema.Struct({
+  ...OrchestratorMcpDeliveryFields,
   task: OrchestratorMcpPrompt,
   // Some providers send the whole target object as JSON text.
   target: Schema.optional(
@@ -176,6 +207,18 @@ export const OrchestratorMcpDelegateTaskInput = Schema.Struct({
   ),
   title: Schema.optional(OrchestratorMcpTitle),
   role: Schema.optional(OrchestratorMcpTaskRole),
+  context: Schema.optional(
+    Schema.Literals(["continue", "reset"]).annotate({
+      description:
+        "Default 'continue' keeps warm context for the same workstream; 'reset' starts a clean zero-history context inside the same idle role seat without creating a new thread.",
+    }),
+  ),
+  fresh: Schema.optional(
+    Schema.Boolean.annotate({
+      description:
+        "On an idle role seat, resets context in place inside the same seat. Only creates a separate temporary thread when the seat is busy and needs parallel work.",
+    }),
+  ),
   isolation: Schema.optional(
     Schema.Literals(["shared", "worktree"]).annotate({
       description:
@@ -215,6 +258,12 @@ const OrchestratorMcpExecutedModel = Schema.NullOr(Schema.String).annotate({
 });
 
 export const OrchestratorMcpDelegateTaskResult = Schema.Struct({
+  workstream: Schema.optionalKey(DeliveryKey),
+  deliverable: Schema.optionalKey(DeliveryKey),
+  revision: Schema.optionalKey(MessageId),
+  session: Schema.optional(
+    Schema.Literals(["new", "fresh", "reused", "reset", "rotated", "ephemeral_parallel", "replay"]),
+  ),
   taskId: NodeId,
   /** Null for a task that runs in a linked environment; see `remoteChild`. */
   childThreadId: Schema.NullOr(ThreadId),
@@ -396,6 +445,8 @@ export const OrchestratorMcpThreadBackgroundTask = Schema.Struct({
 export type OrchestratorMcpThreadBackgroundTask = typeof OrchestratorMcpThreadBackgroundTask.Type;
 
 export const OrchestratorMcpThreadListItem = Schema.Struct({
+  executionRole: Schema.optional(TrimmedNonEmptyString),
+  delivery: Schema.optionalKey(DeliverySummary),
   threadId: ThreadId,
   projectId: ProjectId,
   title: Schema.String,
@@ -406,6 +457,8 @@ export const OrchestratorMcpThreadListItem = Schema.Struct({
   latestRunId: Schema.NullOr(RunId),
   providerInstanceId: ProviderInstanceId,
   model: Schema.String,
+  options: Schema.optional(Schema.Array(ProviderOptionSelection)),
+  worktreePath: Schema.optional(Schema.NullOr(Schema.String)),
   runtimeMode: RuntimeMode,
   interactionMode: ProviderInteractionMode,
   linkedPullRequest: Schema.NullOr(ThreadLinkedPullRequest),
@@ -444,6 +497,12 @@ export const OrchestratorMcpThreadListResult = Schema.Struct({
 export type OrchestratorMcpThreadListResult = typeof OrchestratorMcpThreadListResult.Type;
 
 export const OrchestratorMcpThreadReadInput = Schema.Struct({
+  expectedRevision: Schema.optional(
+    MessageId.annotate({
+      description:
+        "For acceptance, pass the delivery revision from launch or latest steer. Refuse outdated results.",
+    }),
+  ),
   environmentId: OrchestratorMcpEnvironmentTarget,
   threadId: ThreadId,
   itemId: Schema.optional(TurnItemId),
@@ -460,6 +519,7 @@ export const OrchestratorMcpThreadReadInput = Schema.Struct({
 export type OrchestratorMcpThreadReadInput = typeof OrchestratorMcpThreadReadInput.Type;
 
 export const OrchestratorMcpThreadDetail = Schema.Struct({
+  delivery: Schema.optionalKey(DeliverySummary),
   threadId: ThreadId,
   projectId: ProjectId,
   title: Schema.String,
@@ -506,6 +566,7 @@ export const OrchestratorMcpThreadDetail = Schema.Struct({
 export type OrchestratorMcpThreadDetail = typeof OrchestratorMcpThreadDetail.Type;
 
 export const OrchestratorMcpThreadRun = Schema.Struct({
+  delivery: Schema.optionalKey(DeliverySummary),
   runId: RunId,
   ordinal: PositiveInt,
   status: OrchestrationV2RunStatus,
@@ -551,6 +612,12 @@ export const OrchestratorMcpThreadReadResult = Schema.Struct({
 export type OrchestratorMcpThreadReadResult = typeof OrchestratorMcpThreadReadResult.Type;
 
 export const OrchestratorMcpThreadSendInput = Schema.Struct({
+  expectedRevision: Schema.optional(
+    MessageId.annotate({
+      description:
+        "For a clarification, require the current assignment revision. The returned messageId is its next revision.",
+    }),
+  ),
   environmentId: OrchestratorMcpEnvironmentTarget,
   threadId: ThreadId,
   message: OrchestratorMcpPrompt,
@@ -603,6 +670,16 @@ export const OrchestratorMcpThreadWaitInput = Schema.Struct({
 export type OrchestratorMcpThreadWaitInput = typeof OrchestratorMcpThreadWaitInput.Type;
 
 export const OrchestratorMcpThreadWaitResult = Schema.Struct({
+  pendingApproval: Schema.optionalKey(
+    Schema.Struct({
+      requestId: RuntimeRequestId,
+      kind: ProviderRequestKind,
+      runId: RunId,
+    }).annotate({
+      description:
+        "The selected run is blocked on a live approval. Surface it to the user. No approval rights are granted.",
+    }),
+  ),
   threadId: ThreadId,
   runId: Schema.NullOr(RunId),
   status: OrchestratorMcpThreadStatus,

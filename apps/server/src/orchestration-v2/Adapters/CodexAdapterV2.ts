@@ -118,6 +118,8 @@ import { getCodexServiceTierOptionValue } from "../../codexModelOptions.ts";
 import { ServerConfig } from "../../config.ts";
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import { buildCodexAdditionalContext } from "../../provider/CodexDeveloperInstructions.ts";
+import { readAudioCleanup } from "../../provider/CodexAudioCleanup.ts";
+import { isReadOnlyInspectionCommand } from "../../provider/readOnlyInspectionCommand.ts";
 import {
   describeMcpElicitation,
   toMcpElicitationResponse,
@@ -173,6 +175,41 @@ const CODEX_PROVIDER = ProviderDriverKind.make("codex");
 const CODEX_CAPACITY_MAX_RETRIES = 5;
 // How long Stop waits for Codex to end the turn before the user is offered Force stop.
 const CODEX_STOP_CONFIRM_TIMEOUT_MS = 10_000;
+const advisoryTools = new Set([
+  "t3_thread_peek",
+  "t3_thread_read",
+  "t3_thread_list",
+  "t3_thread_search",
+  "t3_project_read",
+  "t3_project_list",
+  "t3_thread_wait",
+  "orchestrator_capabilities",
+]);
+export function advisoryMcpAllowed(p: {
+  mode?: string;
+  serverName: string;
+  _meta?: unknown;
+  requestedSchema?: unknown;
+}) {
+  const meta = p._meta as Record<string, unknown> | undefined;
+  const form = p.requestedSchema as { properties?: unknown; required?: unknown } | undefined;
+  return (
+    p.mode === "form" &&
+    p.serverName === "t3-code" &&
+    meta?.codex_approval_kind === "mcp_tool_call" &&
+    typeof meta.tool_name === "string" &&
+    advisoryTools.has(meta.tool_name) &&
+    !!form &&
+    typeof form === "object" &&
+    !Array.isArray(form) &&
+    (form.properties === undefined ||
+      (!!form.properties &&
+        typeof form.properties === "object" &&
+        !Array.isArray(form.properties) &&
+        Object.keys(form.properties).length === 0)) &&
+    (form.required === undefined || (Array.isArray(form.required) && form.required.length === 0))
+  );
+}
 export const CODEX_DRIVER_KIND = CODEX_PROVIDER;
 export const CODEX_DEFAULT_INSTANCE_ID = defaultInstanceIdForDriver(CODEX_DRIVER_KIND);
 
@@ -910,6 +947,26 @@ function codexCyberAccess(
   return descriptor?.type === "select" ? { defaultProgram: descriptor.currentValue } : undefined;
 }
 
+export function codexAdvisoryCommandApprovalDecision(
+  runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy,
+  payload: Pick<
+    CodexSchema.CommandExecutionRequestApprovalParams,
+    "command" | "networkApprovalContext" | "proposedNetworkPolicyAmendments"
+  >,
+): "accept" | "decline" | undefined {
+  if (runtimePolicy.advisoryReadOnly !== true) {
+    return undefined;
+  }
+  if (
+    payload.networkApprovalContext == null &&
+    (payload.proposedNetworkPolicyAmendments ?? []).length === 0 &&
+    isReadOnlyInspectionCommand(payload.command)
+  ) {
+    return "accept";
+  }
+  return "decline";
+}
+
 export const buildCodexTurnStartParams = Effect.fn("CodexAdapterV2.buildCodexTurnStartParams")(
   function* (input: {
     readonly nativeThreadId: string;
@@ -928,14 +985,22 @@ export const buildCodexTurnStartParams = Effect.fn("CodexAdapterV2.buildCodexTur
     /** The user's `model_reasoning_summary` from the Codex config, when set. */
     readonly configuredReasoningSummary?: CodexSchema.V2TurnStartParams__ReasoningSummary;
   }) {
+    const platform = yield* HostProcess.Platform;
     const runtimeModeDefaults = codexRuntimeModeTurnDefaults(input.runtimePolicy.runtimeMode);
+    const advisoryWindowsReadOnly =
+      input.runtimePolicy.advisoryReadOnly === true && platform === "win32";
     const approvalPolicy =
       input.runtimePolicy.approvalPolicy === undefined
         ? runtimeModeDefaults.approvalPolicy
         : yield* decodeTurnApprovalPolicy(input.runtimePolicy.approvalPolicy);
     const baseSandboxPolicy =
       input.runtimePolicy.sandboxPolicy === undefined
-        ? runtimeModeDefaults.sandboxPolicy
+        ? advisoryWindowsReadOnly
+          ? ({
+              type: "externalSandbox",
+              networkAccess: "restricted",
+            } satisfies CodexSchema.V2TurnStartParams__SandboxPolicy)
+          : runtimeModeDefaults.sandboxPolicy
         : yield* decodeTurnSandboxPolicy(input.runtimePolicy.sandboxPolicy);
     const extraRoots = input.runtimePolicy.workspace?.extraRoots ?? [];
     const sandboxPolicy =
@@ -2072,6 +2137,7 @@ export const createCodexAdapterV2 = Effect.fn("CodexAdapterV2.createCodexAdapter
 
   return yield* makeCodexAdapterV2({
     instanceId,
+    codexAudioHome: homeLayout.sharedHomePath,
     settings,
     environment: yield* mergeProviderInstanceEnvironment(environment, hostEnvironment),
     clientFactory,
@@ -2086,6 +2152,7 @@ export const createCodexAdapterV2 = Effect.fn("CodexAdapterV2.createCodexAdapter
 });
 
 export interface CodexAdapterV2Options {
+  readonly codexAudioHome?: string;
   readonly instanceId: ProviderInstanceId;
   readonly settings: CodexSettings;
   readonly environment: NodeJS.ProcessEnv;
@@ -5706,6 +5773,19 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           );
           if (status === "running") context.runningCompactionItemIds.add(nativeItemId);
           else context.runningCompactionItemIds.delete(nativeItemId);
+          const home = adapterOptions.codexAudioHome;
+          const nativeId = context.providerThread.nativeThreadRef?.nativeId;
+          const audioRemovedCount =
+            status === "completed" &&
+            home &&
+            nativeId &&
+            DateTime.toEpochMillis(updatedAt) - DateTime.toEpochMillis(startedAt) <= 2000
+              ? (yield* Effect.promise(() => readAudioCleanup(home, nativeId)))?.match(
+                  context.nativeTurnId,
+                  DateTime.toEpochMillis(startedAt),
+                  DateTime.toEpochMillis(updatedAt),
+                )
+              : undefined;
           yield* emitProviderEvent({
             type: "turn_item.updated",
             driver: CODEX_PROVIDER,
@@ -5724,9 +5804,11 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               ordinal,
               type: "compaction",
               driver: CODEX_PROVIDER,
+              ...(audioRemovedCount ? { audioRemovedCount } : {}),
               status,
-              title:
-                status === "running"
+              title: audioRemovedCount
+                ? "Earlier audio clips released"
+                : status === "running"
                   ? "Compacting context"
                   : status === "completed"
                     ? "Context compacted"
@@ -5738,6 +5820,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               updatedAt,
             },
           });
+          return audioRemovedCount;
         });
 
         // Unloading an idle thread kills its terminals without completing
@@ -5930,10 +6013,6 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
 
         yield* client.handleServerNotification("item/completed", (payload) =>
           Effect.gen(function* () {
-            if (payload.item.type === "contextCompaction")
-              yield* Ref.update(threadsAwaitingContextRestore, (current) =>
-                new Set(current).add(payload.threadId),
-              );
             if (
               (payload.item.type === "subAgentActivity" ||
                 payload.item.type === "collabAgentToolCall") &&
@@ -5951,6 +6030,10 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             }
             const resolved = yield* resolveItemEventContext(payload.turnId);
             if (resolved === undefined) {
+              if (payload.item.type === "contextCompaction")
+                yield* Ref.update(threadsAwaitingContextRestore, (current) =>
+                  new Set(current).add(payload.threadId),
+                );
               return;
             }
             const { context, settled } = resolved;
@@ -5961,12 +6044,16 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             }
 
             if (payload.item.type === "contextCompaction") {
-              yield* emitCompactionItem(
+              const audio = yield* emitCompactionItem(
                 context,
                 payload.item.id,
                 "completed",
                 DateTime.makeUnsafe(payload.completedAtMs),
               );
+              if (!audio)
+                yield* Ref.update(threadsAwaitingContextRestore, (current) =>
+                  new Set(current).add(payload.threadId),
+                );
               return;
             }
 
@@ -6319,6 +6406,20 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 decision: "accept",
               } satisfies CodexSchema.CommandExecutionRequestApprovalResponse;
             }
+            const advisoryCommandDecision = codexAdvisoryCommandApprovalDecision(
+              context.input.runtimePolicy,
+              payload,
+            );
+            if (advisoryCommandDecision !== undefined) {
+              return {
+                decision: advisoryCommandDecision,
+              } satisfies CodexSchema.CommandExecutionRequestApprovalResponse;
+            }
+            if (context.input.runtimePolicy.advisoryReadOnly === true) {
+              return {
+                decision: "decline",
+              } satisfies CodexSchema.FileChangeRequestApprovalResponse;
+            }
             const allowance = sessionAllowance(payload.threadId, context);
             if (allowance.has("command")) {
               return {
@@ -6388,6 +6489,11 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 `No active Codex turn context for file change approval turn ${payload.turnId}.`,
                 payload,
               );
+            }
+            if (context.input.runtimePolicy.advisoryReadOnly === true) {
+              return {
+                decision: "decline",
+              } satisfies CodexSchema.FileChangeRequestApprovalResponse;
             }
             const allowance = sessionAllowance(payload.threadId, context);
             if (allowance.has("file-change")) {
@@ -6461,6 +6567,13 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 `No active Codex turn context for permissions approval turn ${payload.turnId}.`,
                 payload,
               );
+            }
+
+            if (context.input.runtimePolicy.advisoryReadOnly === true) {
+              return permissionsResponseFromDecision({
+                decision: "decline",
+                permissions: payload.permissions,
+              });
             }
 
             const requestKind = providerRequestKindFromPermissions(payload.permissions);
@@ -6541,6 +6654,8 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               } satisfies CodexSchema.McpServerElicitationRequestResponse;
             }
 
+            if (context.input.runtimePolicy.advisoryReadOnly)
+              return advisoryMcpAllowed(payload) ? acceptance : { action: "cancel" as const };
             if (context.input.runtimePolicy.runtimeMode === "full-access") {
               return acceptance;
             }

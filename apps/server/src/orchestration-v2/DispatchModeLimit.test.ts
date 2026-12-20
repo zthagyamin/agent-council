@@ -61,6 +61,29 @@ const createThread = (threadId: ThreadId) =>
   });
 
 it.layer(layerTest)("DispatchModeLimit", (it) => {
+  it.effect("rejects a peer reuse if the target changed after selection", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const threadId = ThreadId.make("thread:peer-preflight");
+      yield* createThread(threadId);
+      const expectedPeer = yield* orchestrator.getThreadShell(threadId);
+      assert.isNotNull(expectedPeer);
+      yield* orchestrator.dispatch(sendMessage(threadId, "other-work"));
+      const result = yield* orchestrator
+        .dispatch(sendMessage(threadId, "reuse"))
+        .pipe(
+          Effect.provideService(DispatchModeLimit, { ...supervised, expectedPeer: expectedPeer! }),
+          Effect.result,
+        );
+      assert.equal(result._tag, "Failure");
+      const records = yield* orchestrator.getThreadRecords(threadId, ["messages"]);
+      assert.deepEqual(
+        records.messages.map((message) => message.text),
+        ["other-work"],
+      );
+    }),
+  );
+
   it.effect("refuses a limited command on a thread its user raised, and records nothing", () =>
     Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;

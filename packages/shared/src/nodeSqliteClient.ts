@@ -1,3 +1,5 @@
+// @effect-diagnostics-next-line nodeBuiltinImport:off - Win32 extended-length path normalization needs node:path resolve and toNamespacedPath.
+import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
 import * as NodeUtil from "node:util";
 import * as NodeWorkerThreads from "node:worker_threads";
@@ -781,6 +783,26 @@ const startCheckpointWorker = Effect.fnUntraced(function* (filename: string) {
   };
 });
 
+// SQLite on Windows rejects plain file paths near/past MAX_PATH (260 chars, including -wal/-shm sidecars).
+const WINDOWS_EXTENDED_PATH_THRESHOLD = 240;
+
+export function sqliteFilenameForPlatform(filename: string): string {
+  if (process.platform !== "win32" || filename === ":memory:" || filename === "") {
+    return filename;
+  }
+  if (
+    filename.startsWith("\\\\?\\") ||
+    filename.startsWith("\\\\.\\") ||
+    filename.startsWith("file:")
+  ) {
+    return filename;
+  }
+  const resolved = NodePath.resolve(filename);
+  return resolved.length >= WINDOWS_EXTENDED_PATH_THRESHOLD
+    ? NodePath.toNamespacedPath(resolved)
+    : filename;
+}
+
 const make = Effect.fn("makeWithDatabase")(function* (
   options: SqliteClientConfig,
 ): Effect.fn.Return<Client.SqlClient, SqlError, Scope.Scope | Reactivity.Reactivity> {
@@ -788,12 +810,13 @@ const make = Effect.fn("makeWithDatabase")(function* (
 
   const compiler = Statement.makeCompilerSqlite();
   const isFileDatabase = options.filename !== ":memory:" && options.filename !== "";
+  const filename = sqliteFilenameForPlatform(options.filename);
 
   const makeConnection = Effect.gen(function* () {
     const scope = yield* Effect.scope;
     const db = yield* Effect.try({
       try: () =>
-        new NodeSqlite.DatabaseSync(options.filename, {
+        new NodeSqlite.DatabaseSync(filename, {
           readOnly: options.readonly ?? false,
           allowExtension: false,
         }),
@@ -931,7 +954,7 @@ const make = Effect.fn("makeWithDatabase")(function* (
   let checkpointAfterWrite: (() => void) | undefined;
   const writerConnection: Effect.Effect<Connection, SqlError> = writerWorker
     ? yield* makeWorkerConnection({
-        filename: options.filename,
+        filename,
         role: "writer",
         readOnly: options.readonly ?? false,
         onReply: () => checkpointAfterWrite?.(),
@@ -941,7 +964,7 @@ const make = Effect.fn("makeWithDatabase")(function* (
   const opened = yield* writerConnection;
   // Started after the writer, so it stops first and the writer's close can checkpoint.
   if (writerWorker && options.readonly !== true) {
-    checkpointAfterWrite = yield* startCheckpointWorker(options.filename);
+    checkpointAfterWrite = yield* startCheckpointWorker(filename);
     if (checkpointAfterWrite !== undefined) {
       yield* opened.executeUnprepared(
         `PRAGMA wal_autocheckpoint = ${WRITER_BACKSTOP_FRAMES}`,
@@ -955,7 +978,7 @@ const make = Effect.fn("makeWithDatabase")(function* (
     options.readerWorker && isFileDatabase
       ? yield* Effect.forEach(Array.from({ length: READER_POOL_SIZE }), () =>
           Effect.map(
-            Effect.all([makeReader(options.filename, readerPool), Semaphore.make(1)]),
+            Effect.all([makeReader(filename, readerPool), Semaphore.make(1)]),
             ([acquire, lock]) => ({
               acquire,
               lock,

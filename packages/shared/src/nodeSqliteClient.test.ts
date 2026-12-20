@@ -1048,3 +1048,43 @@ it.effect("keeps writes moving while an outside reader pins the WAL, then trims 
     }).pipe(Effect.provide(SqliteClient.layer({ filename, writerWorker: true })));
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
+
+it("normalizes long Windows SQLite filenames to extended-length paths", () => {
+  assert.strictEqual(SqliteClient.sqliteFilenameForPlatform(":memory:"), ":memory:");
+  assert.strictEqual(SqliteClient.sqliteFilenameForPlatform(""), "");
+  assert.strictEqual(SqliteClient.sqliteFilenameForPlatform("file:memdb?mode=memory"), "file:memdb?mode=memory");
+  assert.strictEqual(SqliteClient.sqliteFilenameForPlatform("C:\\short\\db.sqlite"), "C:\\short\\db.sqlite");
+  const alreadyExtended = `\\\\?\\C:\\${"a".repeat(260)}\\db.sqlite`;
+  assert.strictEqual(SqliteClient.sqliteFilenameForPlatform(alreadyExtended), alreadyExtended);
+  if (process.platform === "win32") {
+    const longPath = `C:\\${"a".repeat(120)}\\${"b".repeat(120)}\\state.sqlite`;
+    assert.isAtLeast(longPath.length, 240);
+    assert.strictEqual(SqliteClient.sqliteFilenameForPlatform(longPath), `\\\\?\\${longPath}`);
+  }
+});
+
+it.effect("opens, writes in WAL mode, and reads back a SQLite database past Windows MAX_PATH", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-sqlite-long-" });
+    let nested = root;
+    while (path.join(nested, "deep.sqlite").length < 270) {
+      nested = path.join(nested, "segment-0123456789abcdef0123456789abcdef");
+    }
+    yield* fs.makeDirectory(nested, { recursive: true });
+    const filename = path.join(nested, "deep.sqlite");
+    assert.isAtLeast(filename.length, 270);
+    yield* Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql.unsafe("PRAGMA journal_mode = WAL");
+      yield* sql.unsafe("CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL)");
+      yield* sql.unsafe("INSERT INTO notes (body) VALUES (?)", ["hello-long-path"]);
+    }).pipe(Effect.provide(SqliteClient.layer({ filename })));
+    const rows = yield* Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      return yield* sql.unsafe<{ readonly body: string }>("SELECT body FROM notes");
+    }).pipe(Effect.provide(SqliteClient.layer({ filename, readonly: true })));
+    assert.deepStrictEqual(rows, [{ body: "hello-long-path" }]);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);

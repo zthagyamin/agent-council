@@ -1153,12 +1153,13 @@ describe("environment shell cold start", () => {
   const CACHED_SEQUENCE = 7;
   const HTTP_SEQUENCE = 9;
   // What `session()` advertises: server 1.0.0, no omissions, no migration.
-  const CURRENT_ORIGIN = {
+  const LEGACY_ORIGIN = {
     serverVersion: "1.0.0",
     databaseMigration: null,
     omitIdleSubagents: false,
     omitOlderSettled: false,
   };
+  const CURRENT_ORIGIN = { ...LEGACY_ORIGIN, readModelVersion: 1 };
   const RECENT_ORIGIN = { ...CURRENT_ORIGIN, snapshotAt: NOW - HOUR };
 
   // A server that names its shell flags in the descriptor, and the matching live config.
@@ -1328,6 +1329,11 @@ describe("environment shell cold start", () => {
   it.effect.each([
     { label: "a recent matching origin", origin: RECENT_ORIGIN, resumes: true },
     { label: "no origin", origin: undefined, resumes: false },
+    {
+      label: "a legacy read model",
+      origin: { ...LEGACY_ORIGIN, snapshotAt: NOW - HOUR },
+      resumes: false,
+    },
     {
       label: "other omissions",
       origin: { ...RECENT_ORIGIN, omitIdleSubagents: true },

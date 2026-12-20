@@ -9,6 +9,11 @@ import {
 } from "./CodexDeveloperInstructions.ts";
 
 describe("buildCodexAdditionalContext", () => {
+  it("avoids feeding entire long recordings back through model context", () => {
+    const value = buildCodexAdditionalContext({ model: "codex" }).t3_code_audio?.value;
+    NodeAssert.match(value ?? "", /local transcription/);
+    NodeAssert.match(value ?? "", /short clips/);
+  });
   describe.each([
     { model: "custom-model", modelName: "Custom 🦊 Model", reasoningEffort: "xhigh" },
   ])("with runtime $model", (runtime) => {

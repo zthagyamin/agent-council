@@ -5861,6 +5861,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
     const openPlanTurn = Effect.fn("openPlanTurn")(function* (
       runtimeMode: "auto" | "full-access",
       approvalPolicy?: "never",
+      advisory = false,
     ) {
       const harness = yield* makeWakeHarness;
       const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
@@ -5880,7 +5881,34 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       });
       yield* harness.runtime.startTurn({
         ...input,
-        appThread: { ...input.appThread, runtimeMode, interactionMode: "plan" },
+        ...(advisory
+          ? {
+              message: {
+                ...input.message,
+                createdBy: "agent" as const,
+                creationSource: "mcp" as const,
+              },
+            }
+          : {}),
+        appThread: {
+          ...input.appThread,
+          runtimeMode,
+          interactionMode: "plan",
+          ...(advisory
+            ? {
+                deliveryClaim: {
+                  owner: ThreadId.make("owner"),
+                  role: "reviewer",
+                  label: "Review",
+                  deliverable: "review",
+                  revision: MessageId.make("review"),
+                  advisory: true,
+                  writePaths: [],
+                  resources: [],
+                },
+              }
+            : {}),
+        },
       });
       assert.equal(harness.getOpenedOptions()?.permissionMode, "plan");
       const canUseTool = harness.getOpenedOptions()?.canUseTool;
@@ -6043,6 +6071,36 @@ describe("ClaudeAdapterV2 background wake turns", () => {
             ),
           ),
         ),
+    );
+
+    it.effect("keeps an advisory review read-only without publishing an implementation plan", () =>
+      Effect.gen(function* () {
+        const turn = yield* openPlanTurn("auto", undefined, true);
+        const result = yield* Effect.promise(() =>
+          turn.canUseTool(
+            "ExitPlanMode",
+            { plan: "review findings" },
+            {
+              signal: new AbortController().signal,
+              toolUseID: "review-plan",
+              requestId: "review-plan",
+            },
+          ),
+        );
+        assert.equal(result?.behavior, "deny");
+        if (result?.behavior === "deny") assert.include(result.message, "final answer");
+        assert.equal(yield* Queue.size(turn.planReceipts), 0);
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            NodeServices.layer,
+            NodeCrypto.layer,
+          ),
+        ),
+      ),
     );
 
     it.effect("still captures ExitPlanMode when Plan approvals are never allowed", () =>

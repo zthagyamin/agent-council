@@ -45,6 +45,7 @@ import type { WsRpcProtocolClient } from "../rpc/protocol.ts";
 import { v2Now, v2Projection, v2ThreadId } from "../state/orchestrationV2TestFixtures.ts";
 import {
   archiveThread,
+  deleteThread,
   interruptThreadTurn,
   promoteQueuedRun,
   revertThreadCheckpoint,
@@ -166,6 +167,29 @@ describe("V2 environment commands", () => {
       expect(commands).toEqual([
         { type: "queued-run.start", commandId: "send-selected", threadId, runId: "selected" },
         { type: "queue.resume", commandId: "resume-queue", threadId },
+      ]);
+    }).pipe(Effect.provide(layerTestRandom)),
+  );
+
+  it.effect("sends the confirmed execution scope intact in one command per controller", () =>
+    Effect.gen(function* () {
+      const commands: OrchestrationV2Command[] = [];
+      const supervisor = yield* makeSupervisor({ commands, projects: [] });
+      const threadId = ThreadId.make("owner");
+      const executionScope = {
+        members: [ThreadId.make("a"), ThreadId.make("b")],
+        manual: [ThreadId.make("a")],
+        excluded: [ThreadId.make("skip")],
+      };
+      yield* archiveThread({ commandId: CommandId.make("archive"), threadId, executionScope }).pipe(
+        Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+      );
+      yield* deleteThread({ commandId: CommandId.make("delete"), threadId, executionScope }).pipe(
+        Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+      );
+      expect(commands).toEqual([
+        { type: "thread.archive", threadId, executionScope, commandId: "archive" },
+        { type: "thread.delete", threadId, executionScope, commandId: "delete" },
       ]);
     }).pipe(Effect.provide(layerTestRandom)),
   );

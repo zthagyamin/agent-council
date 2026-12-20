@@ -2,6 +2,7 @@ import {
   CommandId,
   MessageId,
   type ModelSelection,
+  resolveProjectProviderInstanceEnabled,
   ThreadId,
   OrchestratorMcpFailure,
   type OrchestrationV2ThreadLaunchWorkspaceStrategy,
@@ -29,6 +30,7 @@ import * as ManagedProjectFolders from "../../../project/ManagedProjectFolders.t
 import * as Repositories from "../../../sourceControl/SourceControlRepositoryService.ts";
 import * as GitVcsDriver from "../../../vcs/GitVcsDriver.ts";
 import * as ServerSettings from "../../../serverSettings.ts";
+import { checkDispatchBudget } from "../../dispatchQuota.ts";
 import * as ProviderRegistry from "../../../provider/ProviderRegistry.ts";
 import * as DateTime from "effect/DateTime";
 import { resolveNewThreadModelSelection } from "@t3tools/shared/usageLimits";
@@ -39,11 +41,25 @@ import {
 import { resolveProjectScripts } from "@t3tools/shared/projectScripts";
 import { parseT3ProjectFile } from "@t3tools/shared/t3ProjectFile";
 import { resolveRuntimeMode } from "../../delegatedTaskModes.ts";
+import { deliveryRequest, parallelDeliveryKey } from "../../deliveryRequest.ts";
+import {
+  DeliveryIntent,
+  PeerExecutionIntent,
+  DELIVERY_CONFLICT,
+} from "../../../orchestration-v2/Delivery.ts";
+import { userFacingDispatchErrorMessage } from "../../../orchestration-v2/UserFacingErrors.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import * as OrchestrationMcp from "../../OrchestratorMcpService.ts";
 import { newCommandId, readCaller, resolveProjectId, unavailable } from "../../threadAccess.ts";
 import { ProjectToolkit } from "./tools.ts";
+import {
+  advisoryRole,
+  peerBrief,
+  type PeerDecision,
+  selectPeerModel,
+} from "./peerCollaboration.ts";
+import { continuePeer, localPeer, replayPeerSend, serializePeerLaunch } from "./peerSessions.ts";
 
 const isAboveCeilingError = Schema.is(OrchestratorRuntimeModeAboveCeilingError);
 
@@ -225,6 +241,25 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
         const scope = yield* McpInvocationContext.McpInvocationContext;
         const context = yield* readCaller();
         const { caller } = context;
+        const assignment = input.collaboration;
+        const advisory = assignment !== undefined && advisoryRole(assignment.role);
+        if (
+          advisory &&
+          ((input.runtimeMode && input.runtimeMode !== "approval-required") ||
+            (input.interactionMode && input.interactionMode !== "plan"))
+        )
+          return yield* new OrchestratorMcpFailure({
+            code: "invalid_request",
+            message:
+              "Advisory roles require approval-required and plan modes. Omit modes to use these limits.",
+          });
+        if (assignment && (!input.message?.trim() || !input.clientRequestId || input.delegatedFrom))
+          return yield* new OrchestratorMcpFailure({
+            code: "invalid_request",
+            message:
+              "A visible peer needs message and clientRequestId and cannot use delegatedFrom.",
+          });
+        const firstMessage = assignment ? peerBrief(assignment, input.message!) : input.message;
         // A retry with the same key replays the first launch: the ids derive
         // from the caller and the key, and the launch service replays a
         // command it already accepted.
@@ -279,6 +314,44 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
                 ),
               )).projectId
             : yield* resolveProjectId(context, input.projectId);
+        const peerRequest =
+          assignment && firstMessage && localPeer(context) && !linkOrigin && !input.scratch
+            ? {
+                context,
+                assignment,
+                attachments,
+                text: firstMessage,
+                projectId,
+                commandId,
+                messageId,
+              }
+            : undefined;
+        const peerIntent = peerRequest
+          ? {
+              owner: peerRequest.context.caller.id,
+              role: peerRequest.assignment.role,
+              advisory,
+              commandId,
+            }
+          : undefined;
+        let delivery = assignment
+          ? yield* deliveryRequest(
+              assignment,
+              linkOrigin || input.scratch ? undefined : caller?.id,
+              commandId,
+              input.title,
+              advisory,
+            )
+          : undefined;
+        if ((delivery || assignment?.blind) && !peerRequest)
+          return yield* new OrchestratorMcpFailure({
+            code: "invalid_request",
+            message: "Deliverables require a local controller in a project.",
+          });
+        if (peerRequest) {
+          const previous = yield* replayPeerSend(peerRequest, input.modelSelection);
+          if (previous) return previous;
+        }
         // A retry of an accepted launch replays it: it keeps the model it started
         // with and skips the checks only a new launch needs, which the project
         // may no longer pass, such as a base branch deleted since.
@@ -289,6 +362,24 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
         const launchedModel =
           launched === null || launched.deletedAt !== null ? undefined : launched.modelSelection;
         const replaying = launchedModel !== undefined;
+        let decision: typeof PeerDecision.Type | undefined;
+        if (assignment && launchedModel) {
+          // Several roles share a model. Check the actual accepted brief, including pre-upgrade launches.
+          const original = yield* context.threads
+            .getMessagesById(threadId, [messageId])
+            .pipe(Effect.mapError(unavailable));
+          if (
+            original.get(messageId)?.text !== firstMessage ||
+            (input.modelSelection &&
+              (input.modelSelection.instanceId !== launchedModel.instanceId ||
+                input.modelSelection.model !== launchedModel.model))
+          )
+            return yield* new OrchestratorMcpFailure({
+              code: "invalid_request",
+              message: "A peer launch retry must use the original assignment, message and model.",
+            });
+          decision = { role: assignment.role, quota: "replay", session: "replay" };
+        }
         if (launched !== null && replaying && launched.projectId !== projectId)
           return yield* new OrchestratorMcpFailure({
             code: "invalid_request",
@@ -323,9 +414,36 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
                 ),
               }
             : input.workspaceStrategy;
-        let validatedModelSelection = input.modelSelection;
-        if (!replaying && input.modelSelection !== undefined) {
-          const requestedSelection = input.modelSelection;
+        let validatedModelSelection =
+          replaying && assignment ? launchedModel : input.modelSelection;
+        if (!replaying && assignment) {
+          const providers = yield* (yield* ProviderRegistry.ProviderRegistry).getProviders;
+          const settings = yield* (yield* ServerSettings.ServerSettingsService).getSettings.pipe(
+            Effect.mapError(unavailable),
+          );
+          const choice = yield* selectPeerModel(
+            assignment,
+            OrchestrationMcp.withWorkspaceModels(
+              providers,
+              workspaceStrategy?.type === "existing_worktree"
+                ? workspaceStrategy.worktreePath
+                : project?.workspaceRoot,
+            ).filter((provider) =>
+              resolveProjectProviderInstanceEnabled(settings, projectId, provider.instanceId),
+            ),
+            input.modelSelection,
+            caller?.modelSelection,
+          );
+          validatedModelSelection = choice.selection;
+          decision = {
+            role: assignment.role,
+            quota: choice.quota,
+            ...(choice.budgetFallback ? { budgetFallback: choice.budgetFallback } : {}),
+            session: assignment.blind ? "fresh" : "new",
+          };
+        }
+        if (!replaying && validatedModelSelection !== undefined) {
+          const requestedSelection = validatedModelSelection;
           const { instanceId, model } = requestedSelection;
           const registry = yield* ProviderRegistry.ProviderRegistry;
           // The thread runs in this folder, whose own provider config can add models.
@@ -440,21 +558,70 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
             message:
               "Pass modelSelection: the project has no default model. orchestrator_capabilities lists providers and models.",
           });
-        let startedRuntimeMode =
-          projectDefaults !== undefined && input.runtimeMode === undefined
+        let startedRuntimeMode = advisory
+          ? ("approval-required" as const)
+          : projectDefaults !== undefined && input.runtimeMode === undefined
             ? yield* resolveRuntimeMode(runtimeMode, projectDefaults.defaultRuntimeMode).pipe(
                 Effect.orElseSucceed(() => runtimeMode),
               )
             : runtimeMode;
         if (!replaying) {
           const providers = yield* (yield* ProviderRegistry.ProviderRegistry).getProviders;
-          startedRuntimeMode = yield* resolveRuntimeMode(startedRuntimeMode, input.runtimeMode, {
-            modelSelection,
-            supportedRuntimeModes: providers.find(
-              (provider) => provider.instanceId === modelSelection.instanceId,
-            )?.supportedRuntimeModes,
-          });
+          yield* checkDispatchBudget(providers, modelSelection);
+          startedRuntimeMode = yield* resolveRuntimeMode(
+            startedRuntimeMode,
+            advisory ? "approval-required" : input.runtimeMode,
+            {
+              modelSelection,
+              supportedRuntimeModes: providers.find(
+                (provider) => provider.instanceId === modelSelection.instanceId,
+              )?.supportedRuntimeModes,
+            },
+          );
         }
+        if (
+          peerRequest &&
+          decision &&
+          !replaying &&
+          !peerRequest.assignment.blind &&
+          strategy?.type !== "worktree"
+        ) {
+          const continuation = yield* continuePeer(peerRequest, {
+            modelSelection,
+            runtimeMode: startedRuntimeMode,
+            interactionMode: advisory ? "plan" : interactionMode,
+            worktreePath: strategy?.type === "existing_worktree" ? strategy.worktreePath : null,
+            quota: decision.quota,
+            ...(decision.budgetFallback ? { budgetFallback: decision.budgetFallback } : {}),
+            outputSchema: input.outputSchema,
+          }).pipe(
+            Effect.provideService(PeerExecutionIntent, peerIntent),
+            Effect.provideService(DeliveryIntent, delivery),
+          );
+          if (continuation?.result) return continuation.result;
+          if (continuation?.teamSeats)
+            decision = { ...decision, teamSeats: continuation.teamSeats };
+          if (continuation?.parallel) {
+            decision = { ...decision, session: "ephemeral_parallel" };
+            const claim =
+              delivery ??
+              (yield* deliveryRequest(
+                { ...peerRequest.assignment, deliverable: parallelDeliveryKey(commandId) },
+                peerRequest.context.caller.id,
+                commandId,
+                input.title,
+                advisory,
+              ));
+            if (claim) delivery = { ...claim, isolated: true };
+          }
+        }
+        if (decision && delivery)
+          decision = {
+            ...decision,
+            deliverable: delivery.deliverable,
+            workstream: delivery.workstream,
+            revision: messageId,
+          };
         const result = yield* ThreadMessageIntake.launchThread({
           commandId,
           threadId,
@@ -464,7 +631,7 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
           ...(input.generateTitle === true ? {} : { titleRenamed: true }),
           modelSelection,
           runtimeMode: startedRuntimeMode,
-          interactionMode,
+          interactionMode: advisory ? "plan" : interactionMode,
           workspaceStrategy: strategy ?? { type: "root" },
           ...(input.message === undefined && attachments.length === 0
             ? {}
@@ -472,7 +639,7 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
                 initialMessage: {
                   messageId,
                   ...(caller === undefined ? {} : { senderThreadId: caller.id }),
-                  text: input.message ?? "",
+                  text: firstMessage ?? "",
                   attachments,
                   ...(input.outputSchema === undefined ? {} : { outputSchema: input.outputSchema }),
                 },
@@ -487,7 +654,14 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
             ? {}
             : { workflowRun: input.workflowRun }),
         }).pipe(
+          Effect.provideService(PeerExecutionIntent, peerIntent),
+          Effect.provideService(DeliveryIntent, delivery),
           Effect.mapError((error) => {
+            if (delivery && userFacingDispatchErrorMessage(error)?.includes(DELIVERY_CONFLICT))
+              return new OrchestratorMcpFailure({
+                code: "invalid_request",
+                message: DELIVERY_CONFLICT,
+              });
             if (error._tag === "AttachmentClaimError") {
               return new OrchestratorMcpFailure({
                 code: "orchestration_error",
@@ -516,11 +690,12 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
           threadId: thread.id,
           link: McpInvocationContext.threadLinkFor(scope, thread.id, thread.title),
           projectId: thread.projectId,
-          modelSelection: thread.modelSelection,
+          modelSelection: run?.modelSelection ?? thread.modelSelection,
+          ...(decision ? { collaboration: decision } : {}),
           runId: run?.id ?? null,
           status: run?.status ?? null,
         };
-      }),
+      }).pipe(serializePeerLaunch(input.collaboration !== undefined)),
     // The launched thread carries the caller's link, if it has one.
     "stamped",
   ),

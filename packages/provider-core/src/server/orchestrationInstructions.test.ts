@@ -4,10 +4,52 @@ import {
   T3_CODE_DEVICE_TOOL_INSTRUCTIONS,
   T3_CODE_DEVICE_TOOL_INSTRUCTIONS_WITH_TOOL_SEARCH,
   T3_CODE_ORCHESTRATION_INSTRUCTIONS,
+  T3_CODE_ORCHESTRATION_SECTIONS,
   t3AcpPromptWithInstructions,
   t3OrchestrationPrompt,
   t3OrchestrationSystemPrompt,
 } from "./orchestrationInstructions.ts";
+
+it("keeps each instruction section below 4000 UTF-8 bytes and model tiers version independent", () => {
+  for (const section of T3_CODE_ORCHESTRATION_SECTIONS) {
+    assert.isBelow(new TextEncoder().encode(section).length, 4000);
+    assert.notMatch(section, /Codex \d+\.\d+/);
+  }
+});
+it("keeps delivery and acceptance policy on the MCP-enabled system and first ACP prompts", () => {
+  const state = { interactionMode: "default", hasT3Mcp: true, hasDeviceTools: false } as const;
+  for (const prompt of [
+    t3OrchestrationSystemPrompt(true, false),
+    t3AcpPromptWithInstructions({ prompt: "Continue", state }),
+    t3OrchestrationPrompt({
+      prompt: "Continue",
+      hasT3Mcp: true,
+      hasDeviceTools: false,
+      orchestrationDelivered: false,
+      deviceInstructionsDelivered: false,
+    }),
+  ]) {
+    assert.ok(prompt);
+    for (const rule of [
+      "A side question leaves active work unchanged",
+      "owner per deliverable",
+      "Keep workstream stable",
+      "series-w01-replay",
+      "writePaths",
+      "expectedRevision",
+      "experiment = Codex",
+      "blind:true",
+      "t3_thread_peek",
+      'context:"reset"',
+      "Codex Astra",
+    ])
+      assert.include(prompt, rule);
+  }
+  assert.notInclude(
+    t3AcpPromptWithInstructions({ prompt: "Hello", state: { ...state, hasT3Mcp: false } }),
+    "expectedRevision",
+  );
+});
 
 describe("T3 device instructions", () => {
   it("route device work through device_open and give Claude the line that loads the tools", () => {

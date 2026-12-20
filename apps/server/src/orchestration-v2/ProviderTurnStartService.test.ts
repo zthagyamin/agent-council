@@ -182,7 +182,9 @@ function startWithMissingWorktree(
         Layer.mock(ContextHandoffService.ContextHandoffServiceV2)({}),
         Layer.mock(EventSink.EventSinkV2)({ writeIfRunCurrent }),
         IdAllocator.layer,
-        Layer.mock(TurnItemPositionStore.TurnItemPositionStoreV2)({}),
+        Layer.mock(TurnItemPositionStore.TurnItemPositionStoreV2)({
+          allocate: () => Effect.succeed(1),
+        }),
         Layer.succeed(FileSystem.FileSystem, {
           exists: () => Effect.succeed(worktreeExists),
           realPath: (target: string) =>
@@ -497,6 +499,8 @@ function makeLocalCommandHarness(input: {
   readonly ensureThreadFailure?: unknown;
   readonly historyReadFailureAfterFallback?: unknown;
   readonly resumeFailure?: ProviderAdapter.ProviderAdapterV2Error;
+  readonly nativeThreadHealth?: ProviderAdapter.ProviderNativeThreadHealth;
+  readonly pendingBackgroundWorkForThread?: boolean;
   readonly interruptOpen?: boolean;
   readonly interruptRunBeforeOpenFailure?: boolean;
   readonly writeFailure?: unknown;
@@ -1155,19 +1159,41 @@ function makeLocalCommandHarness(input: {
     updatedAt: now,
     lastError: null,
   };
+  const resumeThread = vi.fn(() =>
+    Effect.fail(
+      input.resumeFailure ??
+        new ProviderAdapter.ProviderAdapterEventStreamError({
+          driver: providerThread.driver,
+          providerSessionId,
+          cause: "native thread is gone",
+        }),
+    ),
+  );
   const resumeFallbackSession = {
     driver: providerThread.driver,
     providerSession,
-    resumeThread: () =>
-      Effect.fail(
-        input.resumeFailure ??
-          new ProviderAdapter.ProviderAdapterEventStreamError({
-            driver: providerThread.driver,
-            providerSessionId,
-            cause: "native thread is gone",
-          }),
-      ),
+    resumeThread,
     ensureThread: fallbackEnsureThread,
+  };
+  const healthManagedSession = {
+    driver: providerThread.driver,
+    providerSession,
+    inspectNativeThreadHealth: () => Effect.succeed(input.nativeThreadHealth ?? "healthy"),
+    hasPendingBackgroundWorkForThread: () =>
+      Effect.succeed(input.pendingBackgroundWorkForThread ?? false),
+    resumeThread: vi.fn(() => Effect.succeed(projection.providerThreads[0])),
+    ensureThread: vi.fn((ensureInput: ProviderAdapter.ProviderAdapterV2EnsureThreadInput) =>
+      Effect.succeed({
+        ...providerThread,
+        nativeThreadRef: ensureInput.forceNewNativeThread
+          ? {
+              driver: providerThread.driver,
+              nativeId: "fresh-rotated-native",
+              strength: "strong" as const,
+            }
+          : providerThread.nativeThreadRef,
+      }),
+    ),
   };
   const startTurn = vi.fn((_turn: ProviderAdapter.ProviderAdapterV2TurnInput) => Effect.void);
   const sideChatThread = {
@@ -1196,34 +1222,36 @@ function makeLocalCommandHarness(input: {
   const open = vi.fn(() =>
     input.sideChat !== undefined
       ? Effect.succeed(sideChatSession as never)
-      : input.interruptOpen === true
-        ? Effect.interrupt
-        : "historyReadFailureAfterFallback" in input || "resumeFailure" in input
-          ? Effect.succeed(resumeFallbackSession as never)
-          : "ensureThreadFailure" in input
-            ? Effect.succeed({ driver: providerThread.driver, ensureThread } as never)
-            : "openFailure" in input
-              ? Effect.sync(() => {
-                  if (input.interruptRunBeforeOpenFailure === true) interruptRun();
-                }).pipe(
-                  Effect.andThen(
-                    Effect.fail(
-                      new ProviderSessionManager.ProviderSessionOpenError({
-                        instanceId: newInstanceId,
-                        providerSessionId,
-                        cause: input.openFailure,
-                      }),
+      : input.nativeThreadHealth !== undefined
+        ? Effect.succeed(healthManagedSession as never)
+        : input.interruptOpen === true
+          ? Effect.interrupt
+          : "historyReadFailureAfterFallback" in input || "resumeFailure" in input
+            ? Effect.succeed(resumeFallbackSession as never)
+            : "ensureThreadFailure" in input
+              ? Effect.succeed({ driver: providerThread.driver, ensureThread } as never)
+              : "openFailure" in input
+                ? Effect.sync(() => {
+                    if (input.interruptRunBeforeOpenFailure === true) interruptRun();
+                  }).pipe(
+                    Effect.andThen(
+                      Effect.fail(
+                        new ProviderSessionManager.ProviderSessionOpenError({
+                          instanceId: newInstanceId,
+                          providerSessionId,
+                          cause: input.openFailure,
+                        }),
+                      ),
                     ),
-                  ),
-                )
-              : input.failReadsAfterRunning === true || input.previousTurn !== undefined
-                ? Effect.succeed({
-                    driver: providerThread.driver,
-                    providerSession,
-                    ensureThread: () => Effect.succeed(providerThread),
-                    resumeThread: () => Effect.succeed(projection.providerThreads[0]),
-                  } as never)
-                : Effect.die("A local command must not open a native session."),
+                  )
+                : input.failReadsAfterRunning === true || input.previousTurn !== undefined
+                  ? Effect.succeed({
+                      driver: providerThread.driver,
+                      providerSession,
+                      ensureThread: () => Effect.succeed(providerThread),
+                      resumeThread: () => Effect.succeed(projection.providerThreads[0]),
+                    } as never)
+                  : Effect.die("A local command must not open a native session."),
   );
   const startRootRun = vi.fn<
     (
@@ -1253,15 +1281,15 @@ function makeLocalCommandHarness(input: {
       : Effect.void,
   );
   const tryHandlePromptCommand = vi.fn(() =>
-    input.logoutFailure === undefined
-      ? Effect.succeed(true)
-      : Effect.fail(
+    input.logoutFailure !== undefined
+      ? Effect.fail(
           new ProviderSetupError({
             instanceId: oldInstanceId,
             operation: "logout",
             detail: input.logoutFailure,
           }),
-        ),
+        )
+      : Effect.succeed(input.nativeThreadHealth === undefined),
   );
   const writeIfRunCurrent = vi.fn<EventSink.EventSinkV2["Service"]["writeIfRunCurrent"]>(
     ({ events: incoming, activeAttemptId, expectedStatus }) =>
@@ -1304,15 +1332,20 @@ function makeLocalCommandHarness(input: {
   const prepareProviderHandoff = vi.fn<
     ContextHandoffService.ContextHandoffServiceV2["Service"]["prepareProviderHandoff"]
   >((handoff) =>
-    input.sideChat?.nativeForkFrom === undefined
+    input.sideChat?.nativeForkFrom === undefined && input.nativeThreadHealth === undefined
       ? Effect.die("history read must fail first")
       : Effect.succeed({
           ...handoff,
-          id: ContextHandoffId.make("side-chat-fork-context"),
+          id: ContextHandoffId.make(
+            input.nativeThreadHealth !== undefined
+              ? "recovered-health-context"
+              : "side-chat-fork-context",
+          ),
           createdByProviderInstanceId: handoff.toProviderInstanceId,
           status: "ready",
           summaryMessageId: null,
-          summaryText: "PARENT_HISTORY",
+          summaryText:
+            input.nativeThreadHealth !== undefined ? "RECOVERED_HISTORY" : "PARENT_HISTORY",
           updatedAt: handoff.createdAt,
         }),
   );
@@ -1370,7 +1403,9 @@ function makeLocalCommandHarness(input: {
             }),
         }),
         IdAllocator.layer,
-        Layer.mock(TurnItemPositionStore.TurnItemPositionStoreV2)({}),
+        Layer.mock(TurnItemPositionStore.TurnItemPositionStoreV2)({
+          allocate: () => Effect.succeed(1),
+        }),
         Layer.mock(ProjectSetupScriptRunner.ProjectSetupScriptRunner)({
           runForThread: input.runSetup ?? (() => Effect.succeed({ status: "no-script" })),
         }),
@@ -1465,6 +1500,7 @@ function makeLocalCommandHarness(input: {
     createWorktree,
     open,
     fallbackEnsureThread,
+    healthManagedSession,
     writeIfRunCurrent,
     startRootRun,
     startTurn,
@@ -1812,7 +1848,9 @@ effectIt.effect("preserves a replacement committed before exhausted start settle
           McpAppModelContext.layerEmpty,
           PreviewAgentActivity.layer,
           Layer.mock(CheckpointService.CheckpointServiceV2)({ captureBaseline: () => Effect.void }),
-          Layer.mock(TurnItemPositionStore.TurnItemPositionStoreV2)({}),
+          Layer.mock(TurnItemPositionStore.TurnItemPositionStoreV2)({
+            allocate: () => Effect.succeed(1),
+          }),
           Layer.mock(EventSink.EventSinkV2)({
             consumeProviderEvents: (source, process, after) =>
               source.pipe(
@@ -3591,4 +3629,69 @@ effectIt.effect("rejects citation expansion before opening a provider session", 
     ]);
     expect(harness.projection().messages[0]?.text).toBe(text);
   }),
+);
+
+effectIt.effect(
+  "rotates an idle poisoned native thread into a fresh session with recovered context",
+  () =>
+    Effect.gen(function* () {
+      const harness = makeLocalCommandHarness({
+        text: "继续",
+        nativeThreadHealth: "broken",
+        previousTurn: { runStatus: "completed", turnStatus: "completed" },
+      });
+
+      yield* harness.start;
+
+      expect(harness.healthManagedSession.resumeThread).not.toHaveBeenCalled();
+      expect(harness.healthManagedSession.ensureThread).toHaveBeenCalledWith(
+        expect.objectContaining({
+          forceNewNativeThread: true,
+          existingProviderThread: expect.objectContaining({ nativeThreadRef: null }),
+        }),
+      );
+      expect(harness.startRootRun).toHaveBeenCalledOnce();
+      expect(harness.projection().contextHandoffs).toHaveLength(1);
+    }),
+);
+
+effectIt.effect(
+  "rotates proactively on media saturation only when idle and not running a slash command",
+  () =>
+    Effect.gen(function* () {
+      const idleHarness = makeLocalCommandHarness({
+        text: "继续",
+        nativeThreadHealth: "rotate_when_idle",
+        pendingBackgroundWorkForThread: false,
+        previousTurn: { runStatus: "completed", turnStatus: "completed" },
+      });
+      yield* idleHarness.start;
+      expect(idleHarness.healthManagedSession.resumeThread).not.toHaveBeenCalled();
+      expect(idleHarness.healthManagedSession.ensureThread).toHaveBeenCalledWith(
+        expect.objectContaining({ forceNewNativeThread: true }),
+      );
+      expect(idleHarness.projection().contextHandoffs).toHaveLength(1);
+
+      const busyHarness = makeLocalCommandHarness({
+        text: "继续",
+        nativeThreadHealth: "rotate_when_idle",
+        pendingBackgroundWorkForThread: true,
+        previousTurn: { runStatus: "completed", turnStatus: "completed" },
+      });
+      yield* busyHarness.start;
+      expect(busyHarness.healthManagedSession.resumeThread).toHaveBeenCalledOnce();
+      expect(busyHarness.healthManagedSession.ensureThread).not.toHaveBeenCalled();
+      expect(busyHarness.projection().runs.at(-1)?.status).not.toBe("failed");
+
+      const slashHarness = makeLocalCommandHarness({
+        text: "/compact",
+        previousMessages: ["Earlier message"],
+        nativeThreadHealth: "rotate_when_idle",
+        pendingBackgroundWorkForThread: false,
+        previousTurn: { runStatus: "completed", turnStatus: "completed" },
+      });
+      yield* slashHarness.start;
+      expect(slashHarness.healthManagedSession.resumeThread).toHaveBeenCalledOnce();
+      expect(slashHarness.healthManagedSession.ensureThread).not.toHaveBeenCalled();
+    }),
 );

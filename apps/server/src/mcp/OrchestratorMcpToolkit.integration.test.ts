@@ -30,6 +30,7 @@ import { McpSchema, McpServer } from "effect/ai";
 
 import { CodexOrchestratorReplayHarness } from "../orchestration-v2/Adapters/CodexAdapterV2.testkit.ts";
 import * as CommandReceiptStore from "../orchestration-v2/CommandReceiptStore.ts";
+import { idleDelegation, matchesDelegation } from "../orchestration-v2/DelegationSession.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
@@ -50,13 +51,19 @@ import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts
 import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as RemoteDelegation from "../peer/RemoteDelegation.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
+import { continuationPlan } from "../orchestration-v2/DelegationSession.ts";
+import * as ThreadSearch from "../orchestration-v2/ThreadSearch.ts";
 import * as McpHttpServer from "./McpHttpServer.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
 import * as PeerForwarding from "../peer/PeerForwarding.ts";
 import * as PeerLinkRequests from "../peer/PeerLinkRequests.ts";
 import * as PeerLinks from "../peer/PeerLinks.ts";
 
-const layerOrchestratorToolkit = McpHttpServer.layerOrchestratorToolkit.pipe(
+const layerOrchestratorToolkit = Layer.merge(
+  McpHttpServer.layerOrchestratorToolkit,
+  McpHttpServer.layerThreadToolkit,
+).pipe(
+  Layer.provide(Layer.mock(ThreadSearch.ThreadSearch)({})),
   Layer.provide(Layer.mock(ThreadLaunchService.ThreadLaunchService)({})),
   Layer.provide(Layer.mock(GitVcsDriver.GitVcsDriver)({})),
 );
@@ -100,13 +107,23 @@ const delegatedTaskStatusTranscriptFile = new URL(
 );
 
 const readDelegatedTaskStatusTranscript = Effect.fn("readDelegatedTaskStatusTranscript")(
-  function* (followupResult: string) {
+  function* (followupResult: string, recurring = false) {
     const fs = yield* FileSystem.FileSystem;
     const text = yield* fs.readFileString(NodeURL.fileURLToPath(delegatedTaskStatusTranscriptFile));
     // The recording names the parent, then the child, after the fixture's titles; this test's differ.
     const threadNames = ["MCP replay parent", delegatedPrompt];
+    const keyedPrefix = JSON.stringify(
+      'Act as the test sub-agent for this task.\nDeliverable: api-contract\nWorkstream: api-tests\nThis assignment supersedes prior write scopes. Keep a short handoff with verified state, paths and next checks.\nWrite only within ["tests/api"].\nReturn evidence, remaining checks and any decision needed. Do not expand scope.\n\n',
+    ).slice(1, -1);
     const transcript = yield* decodeProviderReplayNdjson(
       text
+        .replace(delegatedPrompt, recurring ? keyedPrefix + delegatedPrompt : delegatedPrompt)
+        .replace(
+          cancellationPrompt,
+          recurring
+            ? keyedPrefix.replace("api-contract", "api-recheck") + cancellationPrompt
+            : cancellationPrompt,
+        )
         .replaceAll(queuedFollowupResult, followupResult)
         .replace(
           /"name":"Replay fixture: delegated_task_status"/g,
@@ -207,13 +224,15 @@ const layerUnusedScheduledTaskStub = Layer.succeed(
 describe("orchestrator MCP toolkit", () => {
   it.live.each([
     { label: "distinct", result: queuedFollowupResult, latestSummary: queuedFollowupResult },
+    { label: "recurring", result: queuedFollowupResult, latestSummary: queuedFollowupResult },
     { label: "identical", result: delegatedResult, latestSummary: null },
     { label: "emoji", result: "😀", latestSummary: "😀" },
     { label: "long", result: longFollowupResult, latestSummary: longFollowupResult },
-  ])("reports $label child results", ({ result, latestSummary }) =>
+  ])("reports $label child results", ({ label, result, latestSummary }) =>
     Effect.gen(function* () {
       const cwd = yield* checkpointWorkspace("delegated-task-status");
-      const rawTranscript = yield* readDelegatedTaskStatusTranscript(result);
+      const recurring = label === "recurring";
+      const rawTranscript = yield* readDelegatedTaskStatusTranscript(result, recurring);
       const transcript = yield* CodexOrchestratorReplayHarness.decodeTranscript(
         materializeReplayTranscriptWorkspace(rawTranscript, cwd),
       );
@@ -231,6 +250,7 @@ describe("orchestrator MCP toolkit", () => {
         readonly threadId: ThreadId;
         readonly fields: ReadonlyArray<string>;
       }> = [];
+      let blind = false;
       const layerOrchestration = Layer.merge(
         layerOrchestrator,
         Layer.effect(
@@ -239,6 +259,23 @@ describe("orchestrator MCP toolkit", () => {
             const service = yield* ThreadManagementService.ThreadManagementService;
             return ThreadManagementService.ThreadManagementService.of({
               ...service,
+              getThreadShell: (id) =>
+                service.getThreadShell(id).pipe(
+                  Effect.map((shell) =>
+                    blind && shell && id === parentThreadId
+                      ? {
+                          ...shell,
+                          delivery: {
+                            role: "paper",
+                            label: "Review",
+                            deliverable: "blind",
+                            revision: MessageId.make("blind"),
+                            blind: true as const,
+                          },
+                        }
+                      : shell,
+                  ),
+                ),
               getThreadRecords: (threadId, fields, filter) =>
                 Effect.sync(() => threadRecordReads.push({ threadId, fields })).pipe(
                   Effect.andThen(service.getThreadRecords(threadId, fields, filter)),
@@ -364,6 +401,15 @@ describe("orchestrator MCP toolkit", () => {
         const delegationStartSequence = yield* orchestrator.getThreadEventSequence(parentThreadId);
         const delegatedCall = yield* invoke("delegate_task", {
           task: delegatedPrompt,
+          ...(recurring
+            ? {
+                role: "test",
+                title: delegatedPrompt,
+                deliverable: "api-contract",
+                workstream: "api-tests",
+                writePaths: ["tests/api"],
+              }
+            : {}),
           target: {
             providerInstanceId: codexInstanceId,
             model: codexModel,
@@ -396,6 +442,25 @@ describe("orchestrator MCP toolkit", () => {
               }),
             ),
           );
+        if (recurring) {
+          blind = true;
+          for (const [name, args] of [
+            ["t3_thread_read", { threadId: delegatedStart.childThreadId }],
+            ["t3_thread_peek", { threadId: delegatedStart.childThreadId }],
+            ["t3_thread_list", {}],
+            ["t3_thread_search", { query: "review" }],
+          ] as const) {
+            const denied = yield* invoke(name, args);
+            expect(denied.isError, name).toBe(true);
+            expect(JSON.stringify(denied.content), name).toContain("capability_denied");
+          }
+          blind = false;
+          const before = yield* orchestrator.getThreadEventSequence(parentThreadId);
+          const peek = yield* invoke("t3_thread_peek", { threadId: delegatedStart.childThreadId });
+          expect(peek.isError).not.toBe(true);
+          expect(JSON.stringify(peek.structuredContent)).toContain(delegatedResult);
+          expect(yield* orchestrator.getThreadEventSequence(parentThreadId)).toBe(before);
+        }
         const delegatedStatusCall = yield* invoke("task_status", {
           taskId: delegatedStart.taskId,
         });
@@ -419,17 +484,160 @@ describe("orchestrator MCP toolkit", () => {
         );
         expect(delegatedChild.thread.lineage.relationshipToParent).toBe("subagent");
         expect(isProviderNativeSubagentThread(delegatedChild.thread)).toBe(false);
+        if (recurring) {
+          const shell = yield* orchestrator.getThreadShell(delegatedChild.thread.id);
+          expect(shell?.executionRole).toBe("test");
+          expect(shell?.delivery?.deliverable).toBe("api-contract");
+          const read = yield* invoke("t3_thread_read", {
+            threadId: delegated.childThreadId,
+            limit: 1,
+          });
+          expect(read.structuredContent).toMatchObject({
+            thread: { delivery: { deliverable: "api-contract", role: "test" } },
+          });
+          const child = shell!;
+          const parent = (yield* orchestrator.getThreadProjection(parentThreadId)).thread;
+          expect(idleDelegation(child)).toBe(true);
+          const brief = { workstream: "api-tests", deliverable: "next" };
+          for (const patch of [
+            { context: "reset" as const },
+            { fresh: true },
+            { workstream: "scoring" },
+          ])
+            expect(
+              continuationPlan(child, { ...brief, ...patch }, child.modelSelection).resetReason,
+            ).toBeTruthy();
+          expect(
+            continuationPlan(child, brief, { ...child.modelSelection, model: "gpt-7-astra" })
+              .resetReason,
+          ).toBe("model_changed");
+          expect(
+            continuationPlan(child, brief, child.modelSelection, "compaction_failed").resetReason,
+          ).toBe("compaction_failed");
+          expect(
+            continuationPlan(child, brief, { ...child.modelSelection, options: [] }).resetReason,
+          ).toBeUndefined();
+          expect(idleDelegation({ ...child, settledOverride: "settled" })).toBe(false);
+          expect(idleDelegation({ ...child, latestUserAuthoredMessageAt: child.updatedAt })).toBe(
+            false,
+          );
+          expect(idleDelegation({ ...child, status: "cancelled" })).toBe(false);
+          expect(matchesDelegation(child, parent, "test", child)).toBe(true);
+          expect(matchesDelegation(child, parent, "review", child)).toBe(false);
+          expect(
+            matchesDelegation(child, { ...parent, id: ThreadId.make("unrelated") }, "test", child),
+          ).toBe(false);
+          expect(matchesDelegation(child, { ...parent, worktreePath: null }, "test", child)).toBe(
+            false,
+          );
+          expect(
+            matchesDelegation(child, parent, "test", {
+              ...child,
+              runtimeMode: "approval-required",
+            }),
+          ).toBe(false);
+          expect(
+            matchesDelegation(child, parent, "test", {
+              ...child,
+              modelSelection: {
+                ...child.modelSelection,
+                instanceId: ProviderInstanceId.make("other"),
+              },
+            }),
+          ).toBe(true);
+          expect(
+            yield* orchestrator.listActiveShellIndex({
+              owner: parentThreadId,
+              projectId,
+              prefix: "",
+              backgroundRole: "review",
+            }),
+          ).toHaveLength(0);
+        }
         const followupStartSequence = yield* orchestrator.getThreadEventSequence(
           localChild(delegated.childThreadId),
         );
-        const runningFollowupCall = yield* invoke("t3_thread_send", {
-          threadId: localChild(delegated.childThreadId),
-          message: cancellationPrompt,
-          clientRequestId: "delegated-child-replay-running-1",
+        const runningFollowup = yield* Effect.gen(function* () {
+          if (!recurring) {
+            const sent = yield* invoke("t3_thread_send", {
+              threadId: localChild(delegated.childThreadId),
+              message: cancellationPrompt,
+              clientRequestId: "delegated-child-replay-running-1",
+            });
+            return yield* decodeThreadSendResult(sent.structuredContent).pipe(Effect.orDie);
+          }
+          const args = {
+            role: "test",
+            deliverable: "api-recheck",
+            workstream: "api-tests",
+            writePaths: ["tests/api"],
+            task: cancellationPrompt,
+            title: "Second check",
+            clientRequestId: "delegate-reuse-2",
+            target: { providerInstanceId: codexInstanceId, model: codexModel },
+            mode: "async",
+          };
+          const start = yield* invoke("delegate_task", args);
+          const next = yield* decodeDelegateTaskResult(start.structuredContent).pipe(Effect.orDie);
+          expect(next.session).toBe("reused");
+          expect(next.childThreadId).toBe(delegated.childThreadId);
+          expect(next.taskId).not.toBe(delegated.taskId);
+          expect(next.childRunId).not.toBe(delegated.childRunId);
+          expect(next.deliverable).toBe("api-recheck");
+          expect(next.workstream).toBe("api-tests");
+          const past = yield* invoke("task_status", { taskId: delegated.taskId });
+          expect(past.structuredContent).toMatchObject({
+            deliverable: "api-contract",
+            revision: delegated.revision,
+            childRunId: delegated.childRunId,
+          });
+          expect(next.revision).toBeTruthy();
+          expect(next.revision).not.toBe(delegated.revision);
+          const current = yield* invoke("t3_thread_read", {
+            threadId: next.childThreadId,
+            expectedRevision: next.revision,
+            limit: 1,
+          });
+          expect(current.structuredContent).toMatchObject({
+            thread: { delivery: { label: "Second check", revision: next.revision } },
+            recentRuns: [
+              { delivery: { deliverable: "api-recheck", workstream: "api-tests" } },
+              { delivery: { deliverable: "api-contract", workstream: "api-tests" } },
+            ],
+          });
+          const staleSend = yield* invoke("t3_thread_send", {
+            threadId: next.childThreadId,
+            message: "outdated change",
+            expectedRevision: delegated.revision,
+            clientRequestId: "stale-1",
+          });
+          expect(staleSend.isError).toBe(true);
+          expect(JSON.stringify(staleSend.content)).toContain("revision");
+          const outdated = yield* invoke("t3_thread_read", {
+            threadId: delegated.childThreadId,
+            expectedRevision: delegatedChild.thread.deliveryClaim!.revision,
+            limit: 1,
+          });
+          expect(outdated.isError).toBe(true);
+          expect(JSON.stringify(outdated.content)).toContain("revision");
+          const retry = yield* invoke("delegate_task", args);
+          expect(retry.structuredContent).toMatchObject({
+            session: "replay",
+            childThreadId: next.childThreadId,
+            taskId: next.taskId,
+            childRunId: next.childRunId,
+          });
+          const busy = yield* invoke("delegate_task", {
+            ...args,
+            clientRequestId: "concurrent-test",
+          });
+          expect(busy.isError).toBe(true);
+          expect(JSON.stringify(busy.content)).toContain("role is busy");
+          const mismatch = yield* invoke("delegate_task", { ...args, deliverable: "other-work" });
+          expect(mismatch.isError).toBe(true);
+          expect(JSON.stringify(mismatch.content)).toContain("original");
+          return { runId: next.childRunId!, taskId: next.taskId };
         });
-        const runningFollowup = yield* decodeThreadSendResult(
-          runningFollowupCall.structuredContent,
-        ).pipe(Effect.orDie);
         yield* orchestrator
           .streamStoredEventsFrom({
             threadId: localChild(delegated.childThreadId),
@@ -473,6 +681,12 @@ describe("orchestrator MCP toolkit", () => {
           (task) => task.childThreadId === delegated.childThreadId && task.id !== delegated.taskId,
         );
         expect(followupTasks).toHaveLength(2);
+        if (recurring)
+          expect(followupTasks[0]).toMatchObject({
+            title: "Second check",
+            completionWake: "always",
+            runId: (yield* orchestrator.getThreadShell(parentThreadId))?.activeRunId,
+          });
         expect(followupTasks.every((task) => task.result === null)).toBe(true);
         expect(followupTasks.map((task) => task.id)).toEqual([
           runningFollowup.taskId,

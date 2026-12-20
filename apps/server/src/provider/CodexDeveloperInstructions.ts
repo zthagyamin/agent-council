@@ -53,6 +53,11 @@ export function buildCodexAdditionalContext(
         { kind: "application" as const, value: section },
       ]),
     ),
+    t3_code_audio: {
+      kind: "application",
+      value:
+        "Long recordings: use an existing timestamped transcript or local transcription first. Keep audio and base64 out of tool text. For verification, listen only to short clips around uncertain timestamps (typically 10–20 seconds). Track checked timestamps and findings so you can resume without replay. Do not stream a long recording into context in consecutive chunks. Honor explicit listening requirements and disclose any coverage gaps.",
+    },
     t3_code_runtime: {
       kind: "application",
       value: buildRuntimeInstructions({ harness: "Codex", ...runtime }),

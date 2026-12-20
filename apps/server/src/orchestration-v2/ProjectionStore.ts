@@ -1,7 +1,9 @@
+import { executionLaunchOwner } from "./ExecutionIndex.ts";
 import type { ProjectThreadAwarenessV2Input } from "@t3tools/shared/agentAwareness";
 import { applyOrchestrationV2ThreadVisit, pendingGuestMessageCount } from "@t3tools/contracts";
 import { applyThreadPullRequestLinkUpdate } from "../sourceControl/threadPullRequests.ts";
 import { projectTurnItemForWire } from "./WireProjection.ts";
+import { deliverySummary } from "./Delivery.ts";
 import * as Stream from "effect/Stream";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { makeThreadFind } from "./ThreadFind.ts";
@@ -504,6 +506,14 @@ export interface ShellSnapshotOptions {
   readonly threadIds?: ReadonlyArray<ThreadId>;
 }
 
+export interface PeerIndexFilter {
+  readonly projectId: ProjectId;
+  readonly owner: ThreadId;
+  readonly prefix: string;
+  readonly backgroundRole?: string;
+  readonly deliverable?: string;
+}
+
 /** What a shell subscriber's trims read from an active thread, without building its shell. */
 export interface ActiveShellIndexEntry extends Pick<
   OrchestrationV2ThreadShell,
@@ -515,11 +525,16 @@ export interface ActiveShellIndexEntry extends Pick<
   | "pinnedAt"
   | "pinOrderKey"
   | "snoozedUntil"
+  | "launchedByThreadId"
 > {
+  /** Needed only for rows that can supply an execution link. */
+  readonly createdAt?: DateTime.Utc;
   /** False only when no run, request, work item, or watch can make the shell live. */
   readonly mayBeLive: boolean;
   /** Whether it delegated a task to a linked environment, whose clients nest that task under it. */
   readonly hasRemoteTasks: boolean;
+  /** Whether a linked environment delegated this task here. */
+  readonly isDelegatedTask?: boolean;
 }
 
 /** What thread listings filter and order an active thread by, without building its shell. */
@@ -638,11 +653,10 @@ export interface ProjectionStoreV2Shape {
   >;
   /** Threads that are not deleted, archived ones included. */
   readonly countThreads: () => Effect.Effect<number, ProjectionStoreV2Error>;
-  /** Every active thread, in shell order. */
-  readonly listActiveShellIndex: () => Effect.Effect<
-    ReadonlyArray<ActiveShellIndexEntry>,
-    ProjectionStoreV2Error
-  >;
+  /** Active threads in shell order, optionally restricted to matching local peer launches. */
+  readonly listActiveShellIndex: (
+    peer?: PeerIndexFilter,
+  ) => Effect.Effect<ReadonlyArray<ActiveShellIndexEntry>, ProjectionStoreV2Error>;
   /** Every active thread, or one project's. */
   readonly listActiveThreads: (
     projectId?: ProjectId,
@@ -1261,9 +1275,11 @@ export type AgentAwarenessThread = ProjectThreadAwarenessV2Input["thread"] &
   >;
 
 type ShellThreadRow = {
+  readonly execution_header: string | null;
   readonly fork_run_ids_json: string | null;
   readonly thread_id: string;
   readonly payload_json: string;
+  readonly launched_by_thread_id: string | null;
   readonly forked_from_run_source_thread_id: string | null;
   readonly worktree_path: string | null;
   readonly latest_run_id: string | null;
@@ -1870,6 +1886,55 @@ const linkCardStillAsks = (
   latestUserAuthoredMessageAt === null ||
   !DateTime.isGreaterThan(latestUserAuthoredMessageAt, item.startedAt ?? item.updatedAt);
 
+function executionRoleFields(
+  thread: OrchestrationV2AppThread,
+  owner: ThreadId | undefined,
+  header: string | null | undefined,
+) {
+  if (
+    thread.createdBy !== "agent" ||
+    thread.creationSource !== "mcp" ||
+    thread.linkOrigin ||
+    thread.delegatedFrom
+  )
+    return {};
+  if (thread.executionRole || thread.deliveryClaim)
+    return {
+      executionRole: thread.executionRole ?? thread.deliveryClaim!.role,
+      ...(thread.advisory || thread.deliveryClaim?.advisory ? { advisory: true as const } : {}),
+      ...(thread.deliveryClaim
+        ? {
+            delivery: deliverySummary(thread.deliveryClaim),
+          }
+        : {}),
+    };
+  if (
+    thread.lineage.relationshipToParent === "subagent" &&
+    thread.id.startsWith("thread:delegated-task:")
+  ) {
+    const legacy =
+      /^Act as the (implementation|research|review|design|test) sub-agent for this task\./.exec(
+        header ?? "",
+      );
+    return legacy ? { executionRole: legacy[1]! } : {};
+  }
+  if (!owner || !thread.id.startsWith("mcp:launch:")) return {};
+  const role =
+    /^Assigned peer: (experiment|methods|statistics|paper|planning|backend|engineering|implementation|architecture|product|research|reviewer)\. Do not create or delegate other threads\./.exec(
+      header ?? "",
+    );
+  return role ? { executionRole: role[1]! } : {};
+}
+
+function confirmedLaunchOwner(threadId: ThreadId, sender: unknown): ThreadId | undefined {
+  return typeof sender === "string" &&
+    sender !== "" &&
+    sender.trim() === sender &&
+    sender !== threadId
+    ? ThreadId.make(sender)
+    : undefined;
+}
+
 export function threadShellFromProjection(
   projection: OrchestrationV2ThreadProjection,
 ): OrchestrationV2ThreadShell {
@@ -1945,9 +2010,42 @@ export function threadShellFromProjection(
     runs,
     pullRequests: projection.thread.pullRequests,
   });
+  const launchedByThreadId =
+    projection.thread.id.startsWith("mcp:") &&
+    projection.thread.createdBy === "agent" &&
+    projection.thread.creationSource === "mcp" &&
+    projection.thread.lineage.parentThreadId === null
+      ? confirmedLaunchOwner(
+          projection.thread.id,
+          projection.messages.find(
+            (message) =>
+              String(message.id) === projection.thread.id &&
+              message.threadId === projection.thread.id &&
+              message.role === "user" &&
+              message.createdBy === "agent" &&
+              message.creationSource === "mcp",
+          )?.senderThreadId,
+        )
+      : undefined;
   return {
     createdBy: projection.thread.createdBy,
     creationSource: projection.thread.creationSource,
+    ...executionRoleFields(
+      projection.thread,
+      launchedByThreadId,
+      launchedByThreadId || projection.thread.id.startsWith("thread:delegated-task:")
+        ? projection.messages.find(
+            (message) =>
+              message.role === "user" &&
+              message.createdBy === "agent" &&
+              message.creationSource === "mcp" &&
+              String(message.id) ===
+                (launchedByThreadId
+                  ? projection.thread.id
+                  : "message:" + projection.thread.id.slice(7)),
+          )?.text
+        : undefined,
+    ),
     id: projection.thread.id,
     projectId: projection.thread.projectId,
     title: projection.thread.title,
@@ -1980,6 +2078,7 @@ export function threadShellFromProjection(
     ...(projection.thread.delegatedFrom === undefined
       ? {}
       : { delegatedFrom: projection.thread.delegatedFrom }),
+    ...(launchedByThreadId === undefined ? {} : { launchedByThreadId }),
     ...(projection.thread.workflowRun === undefined
       ? {}
       : { workflowRun: projection.thread.workflowRun }),
@@ -2011,9 +2110,10 @@ export function threadShellFromProjection(
     latestVisibleMessage: null,
     latestUserMessageAt: latestUserMessage?.updatedAt ?? null,
     latestUserAuthoredMessageAt,
-    hasActionableProposedPlan: projection.plans.some(
-      (plan) => plan.kind === "proposed_plan" && plan.status === "active",
-    ),
+    hasActionableProposedPlan:
+      (!(projection.thread.advisory || projection.thread.deliveryClaim?.advisory) ||
+        latestUserAuthoredMessageAt !== null) &&
+      projection.plans.some((plan) => plan.kind === "proposed_plan" && plan.status === "active"),
     pendingBackgroundTasks: [...pendingBackgroundTasks],
     providerInstanceHistory: providerInstanceHistoryForShell({
       threadId: projection.thread.id,
@@ -2124,6 +2224,8 @@ function isActivityRunForShell(
 }
 
 type ShellThreadState = {
+  readonly executionHeader: string | null;
+  readonly launchedByThreadId: ThreadId | undefined;
   readonly thread: OrchestrationV2ThreadProjection["thread"];
   readonly latestRunId: RunId | null;
   readonly latestRunStatus: OrchestrationV2ShellThreadStatus;
@@ -2301,6 +2403,14 @@ function shellFromState(input: {
     ...(input.state.thread.delegatedFrom === undefined
       ? {}
       : { delegatedFrom: input.state.thread.delegatedFrom }),
+    ...(input.state.launchedByThreadId === undefined
+      ? {}
+      : { launchedByThreadId: input.state.launchedByThreadId }),
+    ...executionRoleFields(
+      input.state.thread,
+      input.state.launchedByThreadId,
+      input.state.executionHeader,
+    ),
     ...(input.state.thread.workflowRun === undefined
       ? {}
       : { workflowRun: input.state.thread.workflowRun }),
@@ -2324,7 +2434,10 @@ function shellFromState(input: {
     latestVisibleMessage: null,
     latestUserMessageAt: input.state.latestUserMessageAt,
     latestUserAuthoredMessageAt: input.state.latestUserAuthoredMessageAt,
-    hasActionableProposedPlan: input.state.hasActionableProposedPlan,
+    hasActionableProposedPlan:
+      input.state.hasActionableProposedPlan &&
+      (!(input.state.thread.advisory || input.state.thread.deliveryClaim?.advisory) ||
+        input.state.latestUserAuthoredMessageAt !== null),
     pendingBackgroundTasks: input.state.pendingBackgroundTasks,
     providerInstanceHistory: input.state.providerInstanceHistory,
     goal: input.state.goal,
@@ -8462,6 +8575,9 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       )`;
     };
 
+    // Keyed and unkeyed t3_thread_launch use an MCP command ID for both the thread and its initial
+    // message. The message primary-key lookup cannot mistake a later agent message for the launch.
+    const shellLaunchOwner = executionLaunchOwner(sql);
     const selectShellThreadRows = (
       threadId?: ThreadId,
       {
@@ -8483,6 +8599,15 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             SELECT
               t.thread_id,
               t.payload_json,
+              ${shellLaunchOwner} AS launched_by_thread_id,
+              CASE WHEN t.thread_id GLOB 'mcp:launch:*' OR t.thread_id GLOB 'thread:delegated-task:*' THEN (
+                SELECT CASE WHEN json_valid(m.payload_json) AND m.role='user' THEN
+                  CASE WHEN json_extract(m.payload_json,'$.createdBy')='agent' AND json_extract(m.payload_json,'$.creationSource')='mcp'
+                    THEN substr(json_extract(m.payload_json,'$.text'),1,112) END END
+                FROM orchestration_v2_projection_messages m
+                WHERE m.thread_id=t.thread_id AND m.message_id=CASE WHEN t.thread_id GLOB 'mcp:launch:*'
+                  THEN t.thread_id ELSE 'message:' || substr(t.thread_id,8) END
+              ) END AS execution_header,
               t.fork_run_ids_json,
               CASE
                 WHEN json_extract(t.payload_json, '$.forkedFrom.type') = 'run'
@@ -9326,6 +9451,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
               ? null
               : new Set(yield* decodeForkRunIds(row.fork_run_ids_json)),
           itemCountByRunId: itemCountsByThreadId.get(ThreadId.make(row.thread_id)) ?? new Map(),
+          launchedByThreadId: confirmedLaunchOwner(thread.id, row.launched_by_thread_id),
+          executionHeader: row.execution_header,
         } satisfies ShellThreadState;
       });
 
@@ -9611,10 +9738,37 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
     const PENDING_ITEMS_INDEX = sql.literal(
       "INDEXED BY orchestration_v2_projection_turn_items_shell_pending_idx",
     );
-    const listActiveShellIndex = Effect.fn("ProjectionStore.listActiveShellIndex")(function* () {
+    const listActiveShellIndex = Effect.fn("ProjectionStore.listActiveShellIndex")(function* (
+      peer?: PeerIndexFilter,
+    ) {
+      // Match only the original launch by its message primary key. No titles or transcript pages.
+      const peerFilter = !peer
+        ? sql``
+        : peer.backgroundRole !== undefined
+          ? sql`
+          AND t.project_id = ${peer.projectId} AND t.thread_id GLOB 'thread:delegated-task:*'
+          AND ${indexedField("$.lineage.relationshipToParent")}='subagent'
+          AND ${indexedField("$.lineage.parentThreadId")}=${peer.owner}
+          AND ${indexedField("$.executionRole")}=${peer.backgroundRole}
+          AND ${indexedField("$.deliveryClaim.isolated")} IS NOT 1
+        `
+          : sql`
+        AND t.project_id = ${peer.projectId}
+        AND t.thread_id GLOB 'mcp:launch:*'
+        AND ${shellLaunchOwner} = ${peer.owner}
+        AND ${indexedField("$.deliveryClaim.isolated")} IS NOT 1 AND (${indexedField("$.executionRole")} IS NOT NULL OR EXISTS (
+          SELECT 1 FROM orchestration_v2_projection_messages original
+          WHERE original.message_id = t.thread_id AND original.thread_id = t.thread_id
+            AND CASE WHEN json_valid(original.payload_json) THEN
+              instr(json_extract(original.payload_json, '$.text'),'Isolated assignment. Do not reuse this context.')=0 AND substr(json_extract(original.payload_json, '$.text'), 1, length(${peer.prefix})) = ${peer.prefix}
+            ELSE 0 END
+        ))
+      `;
       const rows = yield* sql<{
         readonly thread_id: string;
         readonly project_id: string;
+        readonly execution_created_at: string | null;
+        readonly launched_by_thread_id: string | null;
         readonly relationship_to_parent: string | null;
         readonly parent_thread_id: string | null;
         readonly root_thread_id: string;
@@ -9626,10 +9780,17 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         readonly snoozed_until: string | null;
         readonly may_be_live: number;
         readonly has_remote_tasks: number;
+        readonly is_delegated_task: number | null;
       }>`
         SELECT
           t.thread_id,
           t.project_id,
+          CASE WHEN ${indexedField("$.lineage.relationshipToParent")} = 'subagent'
+            OR t.thread_id GLOB 'mcp:*' THEN t.created_at END AS execution_created_at,
+          ${shellLaunchOwner} AS launched_by_thread_id,
+          CASE WHEN t.thread_id GLOB 'mcp:*' AND json_valid(t.payload_json)
+            THEN json_type(t.payload_json, '$.delegatedFrom') = 'object'
+            ELSE 0 END AS is_delegated_task,
           ${indexedField("$.lineage.relationshipToParent")} AS relationship_to_parent,
           ${indexedField("$.lineage.parentThreadId")} AS parent_thread_id,
           ${indexedField("$.lineage.rootThreadId")} AS root_thread_id,
@@ -9689,23 +9850,33 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         FROM orchestration_v2_projection_threads t
         WHERE t.deleted_at IS NULL
           AND t.archived_at IS NULL
+          ${peerFilter}
         ORDER BY t.updated_at ASC, t.thread_id ASC
       `;
-      return rows.map((row): ActiveShellIndexEntry => ({
-        id: ThreadId.make(row.thread_id),
-        projectId: ProjectId.make(row.project_id),
-        lineage: shellIndexLineage(row),
-        settledOverride:
-          row.settled_override === "settled" || row.settled_override === "active"
-            ? row.settled_override
-            : null,
-        settledAt: row.settled_at === null ? null : DateTime.makeUnsafe(row.settled_at),
-        pinnedAt: row.pinned_at === null ? null : DateTime.makeUnsafe(row.pinned_at),
-        pinOrderKey: row.pin_order_key,
-        snoozedUntil: row.snoozed_until === null ? null : DateTime.makeUnsafe(row.snoozed_until),
-        mayBeLive: row.may_be_live === 1,
-        hasRemoteTasks: row.has_remote_tasks === 1,
-      }));
+      return rows.map((row): ActiveShellIndexEntry => {
+        const id = ThreadId.make(row.thread_id);
+        const launchedByThreadId = confirmedLaunchOwner(id, row.launched_by_thread_id);
+        return {
+          id,
+          projectId: ProjectId.make(row.project_id),
+          ...(row.execution_created_at === null
+            ? {}
+            : { createdAt: DateTime.makeUnsafe(row.execution_created_at) }),
+          ...(launchedByThreadId === undefined ? {} : { launchedByThreadId }),
+          lineage: shellIndexLineage(row),
+          settledOverride:
+            row.settled_override === "settled" || row.settled_override === "active"
+              ? row.settled_override
+              : null,
+          settledAt: row.settled_at === null ? null : DateTime.makeUnsafe(row.settled_at),
+          pinnedAt: row.pinned_at === null ? null : DateTime.makeUnsafe(row.pinned_at),
+          pinOrderKey: row.pin_order_key,
+          snoozedUntil: row.snoozed_until === null ? null : DateTime.makeUnsafe(row.snoozed_until),
+          mayBeLive: row.may_be_live === 1,
+          hasRemoteTasks: row.has_remote_tasks === 1,
+          isDelegatedTask: row.is_delegated_task === 1,
+        };
+      });
     }, Effect.mapError(shellSnapshotReadError));
 
     const listActiveThreads = Effect.fn("ProjectionStore.listActiveThreads")(function* (

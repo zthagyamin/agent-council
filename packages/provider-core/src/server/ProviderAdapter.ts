@@ -69,6 +69,11 @@ export const ProviderAdapterV2RuntimePolicy = Schema.Struct({
   approvalPolicy: Schema.optional(Schema.Unknown),
   sandboxPolicy: Schema.optional(Schema.Unknown),
   /**
+   * Agent-launched read-only advisory peer: auto-allows verified read-only inspection commands
+   * and auto-denies mutating or elevated actions instead of prompting the user.
+   */
+  advisoryReadOnly: Schema.optional(Schema.Boolean),
+  /**
    * The administrator's ceiling, when a managed policy sets one. `runtimeMode` is already under
    * it; adapters use it to refuse native mode choices a user makes beside T3 Code's own.
    */
@@ -762,6 +767,8 @@ export type ProviderAdapterV2SubagentOutcome = {
   readonly result: OrchestrationV2Subagent["result"];
 };
 
+export type ProviderNativeThreadHealth = "healthy" | "broken" | "rotate_when_idle";
+
 export interface ProviderAdapterV2SessionRuntime {
   readonly instanceId: ProviderInstanceId;
   readonly driver: ProviderDriverKind;
@@ -778,6 +785,10 @@ export interface ProviderAdapterV2SessionRuntime {
     providerThread: OrchestrationV2ProviderThread,
     options?: { readonly includeSubagents?: boolean },
   ) => Effect.Effect<boolean>;
+  /** Inspects native session state before resuming so poisoned or media-saturated histories rotate cleanly. */
+  readonly inspectNativeThreadHealth?: (
+    providerThread: OrchestrationV2ProviderThread,
+  ) => Effect.Effect<ProviderNativeThreadHealth>;
   /**
    * Set only if all session background tasks and tool calls end with its process. Releasing the
    * session then clears its task roster and interrupts its open tool calls; otherwise threads

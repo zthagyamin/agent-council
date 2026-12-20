@@ -88,7 +88,7 @@ const OrchestratorCapabilitiesTool = Tool.make("orchestrator_capabilities", {
 
 const DelegateTaskTool = Tool.make("delegate_task", {
   description:
-    "Start one child agent with only `task`. No parent history. Separate checkout or PR per child: `isolation:'worktree'`. Keep `taskId` for `task_status` and `task_cancel`. No secrets in `task`.",
+    "Start one child agent with only `task` for a standalone job. Respect subscription limits. Local shared named roles with the same workstream resume their own idle context across deliverables, never parent history. Declare writePaths/resources. Use fresh:true for isolation, isolation:'worktree' for a new checkout. Track taskId for task_status and task_cancel. No secrets.",
   parameters: OrchestratorMcpDelegateTaskInput,
   success: OrchestratorMcpDelegateTaskResult,
   failure: OrchestratorMcpFailure,
@@ -263,6 +263,20 @@ const ThreadReadTool = Tool.make("t3_thread_read", {
   .annotate(Tool.Readonly, false)
   .annotate(Tool.Destructive, false)
   .annotate(Tool.Idempotent, true);
+const ThreadPeekTool = Tool.make("t3_thread_peek", {
+  description:
+    "Read any thread by id. View `messages` (default) or `activity` (all items). Newest first; older: `beforePosition=earlierPosition`; from the start: `afterPosition=-1`, then `nextPosition`. Cut-off text: `itemId`, `textOffset=nextTextOffset`. Never acknowledges delivery. In your reply, name it as its `link` verbatim.",
+  parameters: OrchestratorMcpThreadReadInput,
+  success: OrchestratorMcpThreadReadResult,
+  failure: OrchestratorMcpFailure,
+  failureMode: "return",
+  dependencies,
+})
+  .annotate(Tool.Title, "Peek at a T3 thread")
+  .annotate(Tool.Strict, true)
+  .annotate(Tool.Readonly, true)
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.Idempotent, true);
 
 const ThreadUpdateTool = Tool.make("t3_thread_update", {
   description:
@@ -376,6 +390,7 @@ export const OrchestratorToolkit = Toolkit.make(
   CreateThreadsTool,
   ThreadListTool,
   ThreadReadTool,
+  ThreadPeekTool,
   ThreadUpdateTool,
   ThreadSendTool,
   ThreadWaitTool,

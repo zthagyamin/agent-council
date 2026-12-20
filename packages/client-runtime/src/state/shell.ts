@@ -100,6 +100,8 @@ export function shellErrorText(error: string, resolve: MFunctionType = mFallback
  * projections the server rebuilt, so drift grows with the age of the last server snapshot.
  */
 const CACHE_RESUME_MAX_AGE_MILLIS = 12 * 60 * 60 * 1000;
+// Execution links need a full shell snapshot before a cached cursor can resume.
+const SHELL_READ_MODEL_VERSION = 1;
 
 // How long a ready socket waits for the early HTTP answer before it resumes held rows itself.
 // The supervisor's quick probe allows a live host the same time. A proxy that drops `/api`
@@ -125,6 +127,7 @@ function shellIdentity(
     databaseMigration: environment.databaseMigration ?? null,
     omitIdleSubagents,
     omitOlderSettled: flags.shellOlderSettled === true && omitIdleSubagents,
+    readModelVersion: SHELL_READ_MODEL_VERSION,
   };
 }
 
@@ -146,7 +149,8 @@ function sameShellIdentity(left: ShellOriginIdentity, right: ShellOriginIdentity
     left.serverVersion === right.serverVersion &&
     left.databaseMigration === right.databaseMigration &&
     left.omitIdleSubagents === right.omitIdleSubagents &&
-    left.omitOlderSettled === right.omitOlderSettled
+    left.omitOlderSettled === right.omitOlderSettled &&
+    left.readModelVersion === right.readModelVersion
   );
 }
 
@@ -236,7 +240,8 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
         snapshot.schemaVersion === lastPersisted.snapshot.schemaVersion &&
         snapshot.projects === lastPersisted.snapshot.projects &&
         snapshot.threads === lastPersisted.snapshot.threads &&
-        snapshot.archivedThreads === lastPersisted.snapshot.archivedThreads
+        snapshot.archivedThreads === lastPersisted.snapshot.archivedThreads &&
+        snapshot.executionLinks === lastPersisted.snapshot.executionLinks
       ) {
         // Keep the live cursor without rewriting the rows. Remember it here too so a
         // later authoritative reset to a lower sequence still reaches the cache.

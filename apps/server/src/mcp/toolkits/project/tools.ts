@@ -1,4 +1,5 @@
 import { McpAttachmentInput } from "../attachment/input.ts";
+import { PeerAssignment, PeerDecision } from "./peerCollaboration.ts";
 import {
   clampedPositiveInt,
   NonNegativeInt,
@@ -131,7 +132,7 @@ const ProjectCloneTool = Tool.make("t3_project_clone", {
 const ThreadLaunchTool = Tool.make("t3_thread_launch", {
   ...shared,
   description:
-    "Create a top-level thread in its workspace before starting. Task in `message`. Omit `projectId`, model and modes to inherit yours (outside a thread, pass `projectId` or `scratch`); modes cannot exceed yours. On error or lost reply, reuse `clientRequestId`. Follow it with `t3_thread_read` or `t3_thread_wait`. Mention it with its `link`.",
+    "Start a peer assignment or create a top-level thread. A collaboration can return an existing thread with a NEW run. Use the returned threadId and runId for t3_thread_wait and t3_thread_read, and its link in replies. Task in message. Outside a thread pass projectId or scratch. Reuse clientRequestId only on exact retry.",
   parameters: Schema.Struct({
     environmentId: OrchestratorMcpEnvironmentTarget,
     projectId: Schema.optional(ProjectId),
@@ -143,6 +144,12 @@ const ThreadLaunchTool = Tool.make("t3_thread_launch", {
     ),
     title: TrimmedNonEmptyString,
     generateTitle: Schema.optional(Schema.Boolean),
+    collaboration: Schema.optional(
+      PeerAssignment.annotate({
+        description:
+          "One owner per deliverable. Keep the same workstream across stages, change deliverable per output and declare current writePaths or resources. Experiment owns authorized research execution. Research, methods, statistics, paper and reviewer are advisory; omit modes. Reviewer needs reviewOf. New assignment, new clientRequestId.",
+      }),
+    ),
     modelSelection: Schema.optional(ModelSelection),
     runtimeMode: Schema.optional(RuntimeMode),
     interactionMode: Schema.optional(ProviderInteractionMode),
@@ -174,6 +181,7 @@ const ThreadLaunchTool = Tool.make("t3_thread_launch", {
     link: Schema.optional(Schema.String),
     projectId: ProjectId,
     modelSelection: ModelSelection,
+    collaboration: Schema.optional(PeerDecision),
     runId: Schema.NullOr(RunId),
     status: Schema.NullOr(OrchestrationV2RunStatus),
   }),

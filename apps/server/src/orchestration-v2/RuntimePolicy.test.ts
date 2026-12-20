@@ -218,6 +218,81 @@ it.layer(layerTest)("RuntimePolicyV2", (it) => {
       assert.notProperty(yield* resolve("/work"), "workspace");
     }),
   );
+
+  it.effect("marks agent-launched advisory approval-required threads as advisoryReadOnly", () =>
+    Effect.gen(function* () {
+      const policy = yield* RuntimePolicy.RuntimePolicyV2;
+      const now = yield* DateTime.now;
+      const base = makeThread({ now, worktreePath: null, runtimeMode: "approval-required" });
+
+      const userSupervised = yield* policy.resolve({
+        thread: base,
+        modelSelection,
+      });
+      assert.isUndefined(userSupervised.advisoryReadOnly);
+
+      const agentAdvisoryByClaim = yield* policy.resolve({
+        thread: {
+          ...base,
+          createdBy: "agent",
+          creationSource: "mcp",
+          interactionMode: "plan",
+          deliveryClaim: {
+            owner: ThreadId.make("thread:controller"),
+            role: "statistics",
+            deliverable: "run01-stats",
+            revision: "msg:1" as never,
+            label: "Run 01 stats",
+            writePaths: [],
+            resources: [],
+            advisory: true,
+          },
+        },
+        modelSelection,
+      });
+      assert.equal(agentAdvisoryByClaim.advisoryReadOnly, true);
+
+      const agentAdvisoryByRole = yield* policy.resolve({
+        thread: {
+          ...base,
+          createdBy: "agent",
+          creationSource: "mcp",
+          interactionMode: "plan",
+          executionRole: "methods",
+        },
+        modelSelection,
+      });
+      assert.equal(agentAdvisoryByRole.advisoryReadOnly, true);
+      const byFlag = yield* policy.resolve({
+        thread: { ...base, createdBy: "agent", creationSource: "mcp", advisory: true },
+        modelSelection,
+      });
+      assert.equal(byFlag.advisoryReadOnly, true);
+
+      const agentExperiment = yield* policy.resolve({
+        thread: {
+          ...base,
+          createdBy: "agent",
+          creationSource: "mcp",
+          executionRole: "experiment",
+        },
+        modelSelection,
+      });
+      assert.isUndefined(agentExperiment.advisoryReadOnly);
+
+      const userUpgradedFullAccess = yield* policy.resolve({
+        thread: {
+          ...base,
+          createdBy: "agent",
+          creationSource: "mcp",
+          runtimeMode: "full-access",
+          executionRole: "methods",
+        },
+        modelSelection,
+      });
+      assert.isUndefined(userUpgradedFullAccess.advisoryReadOnly);
+    }),
+  );
 });
 
 it.layer(layerTaskFolderPolicy)("RuntimePolicyV2 in a task folder", (it) => {

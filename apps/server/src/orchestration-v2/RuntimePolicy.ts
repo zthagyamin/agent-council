@@ -79,6 +79,30 @@ export class RuntimePolicyV2 extends Context.Service<RuntimePolicyV2, RuntimePol
   "t3/orchestration-v2/RuntimePolicy/RuntimePolicyV2",
 ) {}
 
+const ADVISORY_READ_ONLY_ROLES: ReadonlySet<string> = new Set([
+  "reviewer",
+  "methods",
+  "statistics",
+  "research",
+  "paper",
+]);
+
+export function isAdvisoryReadOnlyThread(
+  thread: Pick<
+    OrchestrationV2AppThread,
+    "createdBy" | "runtimeMode" | "deliveryClaim" | "executionRole" | "advisory"
+  >,
+): boolean {
+  if (thread.createdBy !== "agent" || thread.runtimeMode !== "approval-required") {
+    return false;
+  }
+  return (
+    thread.advisory === true ||
+    thread.deliveryClaim?.advisory === true ||
+    (thread.executionRole !== undefined && ADVISORY_READ_ONLY_ROLES.has(thread.executionRole))
+  );
+}
+
 export function providerRuntimeMode(
   runtimeMode: RuntimeMode,
   supportedRuntimeModes: ReadonlyArray<RuntimeMode> | undefined,
@@ -190,10 +214,17 @@ export const layerFromProjectStore: Layer.Layer<
               ),
             ),
           );
+        const resolvedRuntimeMode = providerRuntimeMode(
+          input.thread.runtimeMode,
+          supportedRuntimeModes,
+        );
         return ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
-          runtimeMode: providerRuntimeMode(input.thread.runtimeMode, supportedRuntimeModes),
+          runtimeMode: resolvedRuntimeMode,
           interactionMode: input.thread.interactionMode,
           cwd,
+          ...(isAdvisoryReadOnlyThread({ ...input.thread, runtimeMode: resolvedRuntimeMode })
+            ? { advisoryReadOnly: true }
+            : {}),
           ...(maxRuntimeMode === undefined ? {} : { maxRuntimeMode }),
           ...(workspace === undefined || workspace.folders.length === 0 ? {} : { workspace }),
         });

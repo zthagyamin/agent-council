@@ -11,6 +11,8 @@ import type {
 } from "./ProjectionStore.ts";
 import {
   type ChatAttachment,
+  ProviderRequestKind,
+  type OrchestratorMcpThreadWaitResult,
   CommandId,
   isDelegatedAppThread,
   isListedThreadLineage,
@@ -48,6 +50,7 @@ import { delegatedTaskProgress } from "@t3tools/provider-core/server/subagentPro
 import { derivePendingBackgroundWork } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import { threadTranscriptHeader } from "@t3tools/shared/threadTranscript";
 import { AgentScope } from "@t3tools/shared/AgentScope";
+import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -77,6 +80,7 @@ import * as LegacyV1ThreadImporter from "./legacy/LegacyV1ThreadImporter.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { ThreadWorktreeRestore } from "../workspace/restoreMissingWorktree.ts";
 import { checkOutput, outputRequestProblem } from "./runOutput.ts";
+import { withAudioHistory } from "../provider/CodexAudioHistory.ts";
 
 export type ThreadManagementSendMode = "auto" | "queue" | "steer" | "restart";
 
@@ -200,9 +204,12 @@ export interface ThreadManagementWaitInput {
    * its agent waits to be woken, and submit it from a later turn.
    */
   readonly untilOutput?: boolean;
+  /** Only interactive coordinator waits can stop early on a live approval. */
+  readonly returnOnApproval?: boolean;
 }
 
 export interface ThreadManagementWaitResult {
+  readonly pendingApproval?: NonNullable<OrchestratorMcpThreadWaitResult["pendingApproval"]>;
   readonly threadId: ThreadId;
   readonly run: OrchestrationV2Run | null;
   readonly timedOut: boolean;
@@ -508,6 +515,10 @@ export interface ThreadManagementServiceShape {
   }) => Effect.Effect<boolean>;
   /** Receipt replays start no work; skip enablement checks with the same command id so settings cannot reject accepted retries. */
   readonly hasReceipt: (commandId: CommandId) => Effect.Effect<boolean>;
+  readonly receiptThreadId: (
+    commandId: CommandId,
+  ) => Effect.Effect<ThreadId | undefined, CommandReceiptStore.CommandReceiptStoreV2Error>;
+  readonly withPeerLaunchLock: KeyedLock.KeyedLock<ThreadId>["withLock"];
   readonly waitForThread: (
     input: ThreadManagementWaitInput,
   ) => Effect.Effect<ThreadManagementWaitResult, ThreadManagementError>;
@@ -640,6 +651,7 @@ const FORCE_STOP_REASON = "Force stopped by user";
 const FORCE_STOP_RELEASE_WAIT = "10 seconds";
 const isForceStopThreadError = Schema.is(OrchestrationV2ForceStopThreadError);
 
+const isWaitApproval = Schema.is(ProviderRequestKind);
 const make = Effect.gen(function* () {
   const threadDispatch = yield* ThreadCommandExecutor.ThreadCommandExecutor;
   const orchestrator = yield* Orchestrator.OrchestratorV2;
@@ -649,6 +661,7 @@ const make = Effect.gen(function* () {
   const legacyImporter = yield* LegacyV1ThreadImporter.LegacyV1ThreadImporter;
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const receipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
+  const peerLaunches = yield* KeyedLock.make<ThreadId>();
   const worktreeRestore = yield* ThreadWorktreeRestore;
 
   const assertProviderInstanceEnabled: ThreadManagementServiceShape["assertProviderInstanceEnabled"] =
@@ -743,6 +756,7 @@ const make = Effect.gen(function* () {
   const getThreadSnapshot: ThreadManagementServiceShape["getThreadSnapshot"] = (threadId) =>
     ensureProjectionTranscript(threadId).pipe(
       Effect.andThen(orchestrator.getThreadSnapshot(threadId)),
+      Effect.flatMap(withAudioHistory),
     );
   // Full-thread exports can otherwise hold every SQLite reader and stall ordinary thread opens.
   const transcriptExportPermits = yield* Semaphore.make(2);
@@ -787,6 +801,7 @@ const make = Effect.gen(function* () {
   ) =>
     ensureProjectionTranscript(threadId).pipe(
       Effect.andThen(orchestrator.getThreadSnapshotWindow(threadId, options)),
+      Effect.flatMap(withAudioHistory),
     );
 
   const assertDispatchTargetEnabled = (command: OrchestrationV2ServerCommand) => {
@@ -1172,24 +1187,57 @@ const make = Effect.gen(function* () {
         .pipe(Effect.mapError(loadError));
       return pending ? undefined : progress.resultRun;
     });
+    const liveApproval = Effect.fnUntraced(function* (run: OrchestrationV2Run) {
+      if (!input.returnOnApproval || isTerminalRunStatus(run.status)) return;
+      const { runtimeRequests } = yield* getProjectThreadRecords(input, ["runtimeRequests"], {
+        runtimeRequestStatuses: ["pending"],
+      });
+      const approvals = runtimeRequests.filter(
+        (request) =>
+          request.status === "pending" &&
+          request.responseCapability.type === "live" &&
+          isWaitApproval(request.kind),
+      );
+      if (!approvals.length) return;
+      const { nodes } = yield* getProjectThreadRecords(input, ["nodes"], {
+        nodeIds: approvals.map((r) => r.nodeId),
+      });
+      const request = approvals
+        .filter((r) => nodes.some((node) => node.id === r.nodeId && node.runId === run.id))
+        .sort(
+          (a, b) => DateTime.toEpochMillis(a.createdAt) - DateTime.toEpochMillis(b.createdAt),
+        )[0];
+      if (request && isWaitApproval(request.kind))
+        return { requestId: request.id, kind: request.kind, runId: run.id };
+    });
     const evaluate = Effect.fn("orchestrationV2.threadManagement.evaluate")(function* (
       runs: ReadonlyArray<OrchestrationV2Run>,
     ) {
       const current = yield* outcome(runs);
       if (!current.settled || !untilDelegatedWorkSettled) {
-        return { ...current, resultRun: undefined };
+        return {
+          ...current,
+          resultRun: undefined,
+          pendingApproval: yield* liveApproval(current.run),
+        };
       }
       const resultRun = yield* delegatedWorkResult;
-      return { ...current, settled: resultRun !== undefined, resultRun };
+      return {
+        ...current,
+        settled: resultRun !== undefined,
+        resultRun,
+        pendingApproval: undefined,
+      };
     });
     const settledResult = (current: Effect.Success<ReturnType<typeof evaluate>>) => ({
       threadId: input.threadId,
       run: current.run,
-      timedOut: !current.settled,
+      timedOut: !current.settled && !current.pendingApproval,
+      ...(current.pendingApproval ? { pendingApproval: current.pendingApproval } : {}),
       ...(current.resultRun === undefined ? {} : { resultRun: current.resultRun }),
     });
     const initial = yield* evaluate(target.runs);
-    if (initial.settled) return settledResult(initial);
+    if (initial.settled || initial.pendingApproval) return settledResult(initial);
 
     // A declined continuation records no event, so its effect settling wakes
     // the wait too.
@@ -1199,6 +1247,7 @@ const make = Effect.gen(function* () {
           [
             "run.updated",
             "thread.deleted",
+            ...(input.returnOnApproval ? (["runtime-request.updated"] as const) : []),
             ...(input.untilOutput === true ? (["run.output-submitted"] as const) : []),
             // What delegated work reads besides runs: tasks and their
             // deliveries, and a provider thread's background tasks.
@@ -1233,7 +1282,7 @@ const make = Effect.gen(function* () {
           Effect.flatMap((current) => evaluate(current.runs)),
         ),
       ),
-      Stream.filter((current) => current.settled),
+      Stream.filter((current) => current.settled || current.pendingApproval !== undefined),
       Stream.runHead,
       Effect.timeoutOption(Duration.millis(Math.max(1, input.timeoutMs))),
     );
@@ -2004,6 +2053,18 @@ const make = Effect.gen(function* () {
     assertProviderInstanceEnabled,
     isProviderInstanceEnabledForProject,
     hasReceipt,
+    receiptThreadId: Effect.fn("ThreadManagementService.receiptThreadId")((commandId: CommandId) =>
+      receipts
+        .getByCommandId(commandId)
+        .pipe(
+          Effect.map((receipt) =>
+            Option.isSome(receipt) && receipt.value.status === "accepted"
+              ? receipt.value.threadId
+              : undefined,
+          ),
+        ),
+    ),
+    withPeerLaunchLock: peerLaunches.withLock,
     waitForThread,
     settleAfterRun,
     settleThread,

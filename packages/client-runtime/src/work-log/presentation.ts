@@ -56,7 +56,7 @@ export function toolItemForDisplay(item: OrchestrationV2TurnItem): Orchestration
 
 type CompactionLabelItem = Pick<
   Extract<OrchestrationV2TurnItem, { type: "compaction" }>,
-  "status" | "beforeTokenCount" | "afterTokenCount"
+  "status" | "beforeTokenCount" | "afterTokenCount" | "audioRemovedCount"
 >;
 
 export function contextCompactionTokenCounts(
@@ -80,6 +80,12 @@ export function contextCompactionLabel(
   if (item.status === "cancelled" || item.status === "interrupted")
     return resolve(msg("Context compaction stopped"));
   if (isOrchestrationV2WorkActive(item.status)) return resolve(msg("Compacting context"));
+  if (item.status === "completed" && item.audioRemovedCount)
+    return resolve(
+      msg("Earlier audio clips released: {count} · Text retained", {
+        count: item.audioRemovedCount,
+      }),
+    );
   const tokens = contextCompactionTokenCounts(item);
   return tokens
     ? resolve(msg("Context compacted {before} → {after} tokens", tokens))

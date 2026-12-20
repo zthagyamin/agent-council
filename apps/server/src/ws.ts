@@ -7,6 +7,7 @@ import * as Context from "effect/Context";
 import * as NodeHttpServerRequest from "@effect/platform-node/NodeHttpServerRequest";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Orchestrator from "./orchestration-v2/Orchestrator.ts";
+import { readExecutionIndex } from "./orchestration-v2/ExecutionIndex.ts";
 import * as PeerClientPairing from "./peer/PeerClientPairing.ts";
 import * as PeerLinkRequests from "./peer/PeerLinkRequests.ts";
 import * as PeerLinks from "./peer/PeerLinks.ts";
@@ -1960,6 +1961,7 @@ export const layerWsRpc = (
             : { managedPolicy: serverSettings.managedPolicy }),
           shellResumeCompletionMarker: true,
           shellThreadFamilies: true,
+          executionCascade: true,
           threadLinkMetadata: true,
           shellOlderSettled: true,
           threadResumeCompletionMarker: true,
@@ -2177,7 +2179,28 @@ export const layerWsRpc = (
         [ORCHESTRATION_V2_WS_METHODS.getArchivedShellSnapshot]: (_input) =>
           getOrchestrationV2ArchivedShellSnapshot,
         [ORCHESTRATION_V2_WS_METHODS.getThreadFamily]: (input) =>
-          readOmittableShellRows({ familyOf: input.threadId }, "Failed to load the thread family"),
+          input.executionIndex
+            ? sql
+                .withTransaction(
+                  Effect.gen(function* () {
+                    const snapshotSequence = yield* applicationEvents.latestApplicationSequence;
+                    const executionIndex = yield* readExecutionIndex(sql);
+                    return { snapshotSequence, threads: [], executionIndex };
+                  }),
+                )
+                .pipe(
+                  Effect.mapError(
+                    (cause) =>
+                      new OrchestrationV2GetShellSnapshotError({
+                        message: "Failed to load execution threads",
+                        cause,
+                      }),
+                  ),
+                )
+            : readOmittableShellRows(
+                { familyOf: input.threadId },
+                "Failed to load the thread family",
+              ),
         [ORCHESTRATION_V2_WS_METHODS.getThreadLinkMetadata]: (input) =>
           threadManagement.getThreadLinkMetadata(input.threadIds).pipe(
             Effect.mapError(

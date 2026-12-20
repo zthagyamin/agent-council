@@ -651,6 +651,83 @@ it.effect("retains automation and sender attribution while a message waits in th
   }).pipe(Effect.provide(harness.layer));
 });
 
+it.effect(
+  "two visible peers keep their own replies and a follow-up stays in its original thread",
+  () => {
+    const harness = makeHarness();
+    return Effect.gen(function* () {
+      const launches = yield* ThreadLaunch.ThreadLaunchService;
+      const threads = yield* ThreadManagement.ThreadManagementService;
+      const coordinator = yield* launches.launch(
+        launchInput({
+          command: "command:coordinator",
+          thread: "thread:coordinator",
+        }),
+      );
+      const start = Effect.fn(function* (task: string, model: string) {
+        const input = launchInput({
+          command: `command:${task}`,
+          thread: `thread:${task}`,
+          message: task,
+        });
+        const launched = yield* launches.launch({
+          ...input,
+          createdBy: "agent",
+          creationSource: "mcp",
+          modelSelection: { ...modelSelection, model },
+          initialMessage: {
+            ...input.initialMessage!,
+            senderThreadId: coordinator.threadId,
+            outputSchema: { type: "object", required: ["evidence"] },
+          },
+        });
+        const submitted = yield* threads.submitRunOutput({
+          threadId: launched.threadId,
+          commandId: CommandId.make(`result:${task}`),
+          json: JSON.stringify({ evidence: task }),
+        });
+        return { threadId: launched.threadId, runId: submitted.runId };
+      });
+      const backend = yield* start("check-backend", "gpt-6.2-astra");
+      const tests = yield* start("check-tests", "gpt-6.2-sol");
+      const receipt = yield* threads.sendToThread({
+        projectId,
+        threadId: backend.threadId,
+        senderThreadId: coordinator.threadId,
+        commandId: CommandId.make("command:follow-up"),
+        messageId: MessageId.make("message:follow-up"),
+        text: "Check duplicate submissions",
+        attachments: [],
+        mode: "queue",
+        createdBy: "agent",
+        creationSource: "mcp",
+      });
+      const visible = yield* threads.listProjectThreads({ projectId, includeSubagents: false });
+      assert.sameMembers(
+        visible.map((row) => row.id),
+        [coordinator.threadId, backend.threadId, tests.threadId],
+      );
+      const backendRows = yield* threads.getThreadProjection(backend.threadId);
+      const testsRows = yield* threads.getThreadProjection(tests.threadId);
+      assert.deepEqual(backendRows.runs.find((run) => run.id === backend.runId)?.output?.value, {
+        evidence: "check-backend",
+      });
+      assert.deepEqual(testsRows.runs.find((run) => run.id === tests.runId)?.output?.value, {
+        evidence: "check-tests",
+      });
+      assert.equal(
+        backendRows.messages.find((message) => message.id === receipt.message.id)?.senderThreadId,
+        coordinator.threadId,
+      );
+      assert.lengthOf(testsRows.messages, 1);
+      assert.deepEqual(
+        backendRows.messages.map((message) => message.text),
+        ["check-backend", "Check duplicate submissions"],
+      );
+    }).pipe(Effect.provide(harness.layer));
+  },
+);
+
 it.effect("a run asked for a result stores what its agent submits once it fits the schema", () => {
   const harness = makeHarness({ runSetup: () => Effect.never });
   const outputSchema = {
@@ -1434,9 +1511,10 @@ it.effect.each(["stable", "upstream/release"])(
       const fs = yield* FileSystem.FileSystem;
       const git = yield* GitVcsDriver.GitVcsDriver;
       const directory = yield* fs.makeTempDirectoryScoped({ prefix: "launch-remote-base-" });
-      const cwd = `${directory}/repo`;
-      const remote = `${directory}/remote.git`;
-      const worktreePath = `${directory}/worktree`;
+      const path = yield* Path.Path;
+      const cwd = path.join(directory, "repo");
+      const remote = path.join(directory, "remote.git");
+      const worktreePath = path.join(directory, "worktree");
       yield* fs.makeDirectory(cwd);
       const command = (at: string, args: string[]) =>
         git.execute({ operation: "launch-test", cwd: at, args });
@@ -3035,11 +3113,20 @@ const withLayoutProject = <A, E>(
     ]) {
       yield* git.execute({ operation: "launch-test", cwd: shop, args });
     }
+    // Keep path quoting and variable expansion independent of the host layout shell.
+    yield* fileSystem.writeFileString(
+      path.join(shop, "create.cjs"),
+      `
+      const { T3_WORKTREE_BRANCH, T3_WORKTREE_PROJECT_PATH } = process.env;
+      require("node:fs").appendFileSync(${JSON.stringify(ran)}, "create\\n");
+      require("node:child_process").execFileSync("git", ["worktree","add","-q","-b",T3_WORKTREE_BRANCH,T3_WORKTREE_PROJECT_PATH]);
+    `,
+    );
     yield* fileSystem.writeFileString(
       path.join(shop, "t3.json"),
       JSON.stringify({
         worktreeLayout: {
-          create: `echo create >> "${ran}" && git worktree add -q -b "$T3_WORKTREE_BRANCH" "$T3_WORKTREE_PROJECT_PATH"`,
+          create: "node create.cjs",
         },
       }),
     );
@@ -3144,7 +3231,11 @@ it.live(
         assert.equal(yield* ran, "");
 
         const full = yield* launch("full", "full-access");
-        assert.equal(full.runs[0]?.status, "starting");
+        assert.equal(
+          full.runs[0]?.status,
+          "starting",
+          full.turnItems.find((item) => item.type === "error")?.failure.message,
+        );
         assert.equal(yield* ran, "create\n");
       }),
     ),
@@ -3238,7 +3329,11 @@ it.live(
 
         // A Full access thread may start a narrower one in a worktree.
         const above = yield* launch("above", "auto", yield* asker("above", "full-access"));
-        assert.equal(above.runs[0]?.status, "starting");
+        assert.equal(
+          above.runs[0]?.status,
+          "starting",
+          above.turnItems.find((item) => item.type === "error")?.failure.message,
+        );
         assert.equal(yield* ran, "create\n");
       }),
     ),

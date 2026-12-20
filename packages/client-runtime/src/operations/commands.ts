@@ -106,10 +106,13 @@ export interface ThreadCommandInput extends CommandMetadata {
 }
 
 export interface DeleteThreadInput extends ThreadCommandInput {
+  readonly executionScope?: import("@t3tools/contracts").ExecutionScope;
   /** The server deletes only a thread with no runs and no messages. */
   readonly onlyIfUnused?: boolean;
 }
-export type ArchiveThreadInput = ThreadCommandInput;
+export interface ArchiveThreadInput extends ThreadCommandInput {
+  readonly executionScope?: import("@t3tools/contracts").ExecutionScope;
+}
 export type UnarchiveThreadInput = ThreadCommandInput;
 export type SettleThreadInput = ThreadCommandInput;
 
@@ -539,6 +542,7 @@ export const deleteThread = Effect.fn("EnvironmentCommands.deleteThread")(functi
     type: "thread.delete",
     commandId: yield* allocateCommandId(input),
     threadId: input.threadId,
+    ...(input.executionScope ? { executionScope: input.executionScope } : {}),
     ...(input.onlyIfUnused === undefined ? {} : { onlyIfUnused: input.onlyIfUnused }),
   });
 });
@@ -585,7 +589,12 @@ export const resolveGuestMessage = Effect.fn("EnvironmentCommands.resolveGuestMe
 export const archiveThread = Effect.fn("EnvironmentCommands.archiveThread")(function* (
   input: ArchiveThreadInput,
 ) {
-  return yield* simpleThreadCommand("thread.archive", input);
+  return yield* dispatch({
+    type: "thread.archive",
+    commandId: yield* allocateCommandId(input),
+    threadId: input.threadId,
+    ...(input.executionScope ? { executionScope: input.executionScope } : {}),
+  });
 });
 
 export const unarchiveThread = Effect.fn("EnvironmentCommands.unarchiveThread")(function* (

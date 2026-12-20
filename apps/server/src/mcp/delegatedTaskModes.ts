@@ -89,7 +89,29 @@ export function resolveInteractionMode(
 
 /** The task as its child receives it, with the role the caller asked for. */
 export function taskPrompt(input: OrchestratorMcpDelegateTaskInput): string {
-  return input.role === undefined || input.role === "general"
-    ? input.task
-    : `Act as the ${input.role} sub-agent for this task.\n\n${input.task}`;
+  if (input.role === undefined || input.role === "general") return input.task;
+  return [
+    `Act as the ${input.role} sub-agent for this task.`,
+    ...(input.deliverable
+      ? [
+          "Deliverable: " + input.deliverable,
+          ...(input.workstream ? ["Workstream: " + input.workstream] : []),
+          ...(input.workstream
+            ? [
+                "This assignment supersedes prior write scopes. Keep a short handoff with verified state, paths and next checks.",
+              ]
+            : []),
+          ...(input.fresh ? ["Isolated assignment."] : []),
+          ...(input.writePaths
+            ? ["Write only within " + JSON.stringify(input.writePaths) + "."]
+            : []),
+          ...(input.resources
+            ? ["Reserved resources: " + JSON.stringify(input.resources) + "."]
+            : []),
+          "Return evidence, remaining checks and any decision needed. Do not expand scope.",
+        ]
+      : []),
+    "",
+    input.task,
+  ].join("\n");
 }

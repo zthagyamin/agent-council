@@ -1714,9 +1714,22 @@ export const layer: Layer.Layer<
             }),
           ),
         );
-        if (rejectedHistory && (yield* hasPendingWork(providerThread))) {
+        const nativeThreadHealth =
+          rejectedHistory || session.inspectNativeThreadHealth === undefined
+            ? ("healthy" as const)
+            : yield* session
+                .inspectNativeThreadHealth(providerThread)
+                .pipe(Effect.catchCause(() => Effect.succeed("healthy" as const)));
+        const brokenNativeHistory = rejectedHistory || nativeThreadHealth === "broken";
+        const pendingNativeWork =
+          brokenNativeHistory || nativeThreadHealth === "rotate_when_idle"
+            ? yield* hasPendingWork(providerThread)
+            : false;
+        if (brokenNativeHistory && pendingNativeWork) {
           return yield* failForPendingWork;
         }
+        const proactiveNativeRotation =
+          nativeThreadHealth === "rotate_when_idle" && !pendingNativeWork && !slashCommand;
         // A provider that cannot truncate rolls back into a fresh native session holding none of the kept turns.
         const nativeSessionLacksKeptTurns =
           !session.providerSession.capabilities.checkpointing.providerCanRollbackConversation &&
@@ -1733,7 +1746,10 @@ export const layer: Layer.Layer<
               handoff.strategy === "manual_context",
           );
         const resumed = yield* Effect.result(
-          uncertainDelivery || nativeSessionLacksKeptTurns || rejectedHistory
+          uncertainDelivery ||
+            nativeSessionLacksKeptTurns ||
+            brokenNativeHistory ||
+            proactiveNativeRotation
             ? Effect.fail(
                 new ProviderAdapter.ProviderAdapterTurnStartError({
                   driver: session.driver,
@@ -1744,7 +1760,9 @@ export const layer: Layer.Layer<
                     ? "Uncertain native history injection"
                     : nativeSessionLacksKeptTurns
                       ? "Native session holds none of the kept conversation"
-                      : "Rejected native history",
+                      : proactiveNativeRotation
+                        ? "Proactive native session rotation before inline media budget exhaustion"
+                        : "Rejected native history",
                 }),
               )
             : session.resumeThread({
@@ -1809,11 +1827,13 @@ export const layer: Layer.Layer<
             ? "uncertain_history_delivery"
             : nativeSessionLacksKeptTurns
               ? "native_session_lacks_kept_turns"
-              : rejectedHistory
-                ? "rejected_native_history"
-                : resumed._tag === "Success"
-                  ? "handoff_budget_exhausted"
-                  : "resume_failed",
+              : proactiveNativeRotation
+                ? "proactive_media_budget_rotation"
+                : brokenNativeHistory
+                  ? "rejected_native_history"
+                  : resumed._tag === "Success"
+                    ? "handoff_budget_exhausted"
+                    : "resume_failed",
           errorTag: resumed._tag === "Failure" ? resumed.failure._tag : "ContextHandoffBudgetError",
         });
         const replacement = yield* loadFromProvider(

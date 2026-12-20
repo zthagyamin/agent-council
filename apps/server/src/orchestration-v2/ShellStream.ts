@@ -1,6 +1,7 @@
 import type {
   ApplicationStoredEvent,
   OrchestrationProjectShell,
+  OrchestrationV2ExecutionLink,
   OrchestrationV2OlderSettledCount,
   OrchestrationV2OlderSettledThreads,
   OrchestrationV2ShellSnapshot,
@@ -180,7 +181,10 @@ function buildActiveShellSnapshot(input: {
 type ShellTrimRow = Pick<
   OrchestrationV2ThreadShell,
   "id" | "projectId" | "lineage" | "settledOverride" | "settledAt"
-> & { readonly hasRemoteTasks?: boolean };
+> &
+  Partial<Pick<OrchestrationV2ThreadShell, "createdAt" | "launchedByThreadId">> & {
+    readonly hasRemoteTasks?: boolean;
+  };
 
 /**
  * What a subscriber's trims read across every active row. Computed from full shells or from the
@@ -189,6 +193,8 @@ type ShellTrimRow = Pick<
 interface ShellTrimFacts {
   readonly subagentParentIds: ReadonlySet<string>;
   readonly subagentThreadIds: Set<string>;
+  readonly executionLinks: ReadonlyArray<OrchestrationV2ExecutionLink>;
+  readonly executionOwnerIds: ReadonlySet<string>;
   /** Only the store's index knows these; shells alone leave it empty. */
   readonly remoteTaskParentIds: ReadonlySet<string>;
   /** Undefined when no thread is settled, so none is older. */
@@ -202,6 +208,9 @@ function shellTrimFacts(rows: ReadonlyArray<ShellTrimRow>): ShellTrimFacts {
   const subagentParentIds = new Set<string>();
   const subagentThreadIds = new Set<string>();
   const remoteTaskParentIds = new Set<string>();
+  const activeIds = new Set(rows.map((row) => row.id));
+  const executionLinks: Array<OrchestrationV2ExecutionLink> = [];
+  const executionOwnerIds = new Set<string>();
   const settledTimes: Array<number> = [];
   for (const row of rows) {
     if (row.hasRemoteTasks === true) remoteTaskParentIds.add(row.id);
@@ -214,6 +223,18 @@ function shellTrimFacts(rows: ReadonlyArray<ShellTrimRow>): ShellTrimFacts {
       row.settledAt !== null
     ) {
       settledTimes.push(DateTime.toEpochMillis(row.settledAt));
+    }
+    const kind = row.lineage.relationshipToParent === "subagent" ? "subagent" : "launch";
+    const parentThreadId =
+      kind === "subagent" ? row.lineage.parentThreadId : row.launchedByThreadId;
+    if (
+      row.createdAt !== undefined &&
+      parentThreadId != null &&
+      parentThreadId !== row.id &&
+      activeIds.has(parentThreadId)
+    ) {
+      executionLinks.push({ kind, parentThreadId, threadId: row.id, createdAt: row.createdAt });
+      executionOwnerIds.add(parentThreadId);
     }
   }
   settledTimes.sort((left, right) => right - left);
@@ -230,6 +251,8 @@ function shellTrimFacts(rows: ReadonlyArray<ShellTrimRow>): ShellTrimFacts {
   return {
     subagentParentIds,
     subagentThreadIds,
+    executionLinks,
+    executionOwnerIds,
     remoteTaskParentIds,
     olderSettledBeforeMs,
     olderSettledCounts: Array.from(counts, ([projectId, count]) => ({ projectId, count })),
@@ -250,13 +273,14 @@ function hiddenChildAncestorIds(
 
 function omitIdleSubagentShellsWith(
   threads: ReadonlyArray<OrchestrationV2ThreadShell>,
-  facts: Pick<ShellTrimFacts, "subagentParentIds" | "remoteTaskParentIds">,
+  facts: Pick<ShellTrimFacts, "subagentParentIds" | "remoteTaskParentIds" | "executionOwnerIds">,
 ): ReadonlyArray<OrchestrationV2ThreadShell> {
   return threads.filter(
     (thread) =>
       thread.lineage.relationshipToParent !== "subagent" ||
       isLiveSubagentShell(thread) ||
       facts.subagentParentIds.has(thread.id) ||
+      facts.executionOwnerIds.has(thread.id) ||
       facts.remoteTaskParentIds.has(thread.id),
   );
 }
@@ -269,7 +293,7 @@ function omitOlderSettledShellsWith(
   },
   facts: Pick<
     ShellTrimFacts,
-    "olderSettledBeforeMs" | "olderSettledCounts" | "remoteTaskParentIds"
+    "olderSettledBeforeMs" | "olderSettledCounts" | "remoteTaskParentIds" | "executionOwnerIds"
   >,
 ): {
   readonly threads: ReadonlyArray<OrchestrationV2ThreadShell>;
@@ -285,6 +309,8 @@ function omitOlderSettledShellsWith(
       (thread.snoozedUntil != null && DateTime.toEpochMillis(thread.snoozedUntil) > nowMs) ||
       isLiveSubagentShell(thread) ||
       ancestorIds.has(thread.id) ||
+      facts.executionOwnerIds.has(thread.id) ||
+      thread.delegatedFrom != null ||
       facts.remoteTaskParentIds.has(thread.id),
   );
   return {
@@ -357,12 +383,14 @@ function trimShellSnapshot(
   const threads = options.omitIdleSubagents
     ? omitIdleSubagentShellsWith(base.threads, facts)
     : base.threads;
-  if (!options.omitOlderSettled) return { ...base, threads };
+  const withExecutionLinks =
+    facts.executionLinks.length === 0 ? base : { ...base, executionLinks: facts.executionLinks };
+  if (!options.omitOlderSettled) return { ...withExecutionLinks, threads };
   const older = omitOlderSettledShellsWith(
     { threads, snapshotSequence: base.snapshotSequence, now: options.now },
     facts,
   );
-  return { ...base, threads: older.threads, olderSettled: older.olderSettled };
+  return { ...withExecutionLinks, threads: older.threads, olderSettled: older.olderSettled };
 }
 
 /**
@@ -380,6 +408,7 @@ function shellSubscriberThreadIds(
       (!options.omitIdleSubagents ||
         entry.mayBeLive ||
         entry.hasRemoteTasks ||
+        facts.executionOwnerIds.has(entry.id) ||
         facts.subagentParentIds.has(entry.id)),
   );
   const ancestorIds = hiddenChildAncestorIds([
@@ -399,7 +428,9 @@ function shellSubscriberThreadIds(
           entry.pinnedAt != null ||
           entry.snoozedUntil != null ||
           entry.mayBeLive ||
+          entry.isDelegatedTask === true ||
           entry.hasRemoteTasks ||
+          facts.executionOwnerIds.has(entry.id) ||
           ancestorIds.has(entry.id)
         ? [entry.id]
         : [],
@@ -697,10 +728,11 @@ export function shellStreamItemFromEnrichmentRefresh(input: {
   const resolvedRepositoryIdentityRoots = [
     ...new Set(input.changes.map((change) => change.workspaceRoot)),
   ];
+  const { executionLinks: _executionLinks, ...snapshot } = input.snapshot;
   return {
     kind: "snapshot",
     snapshot: {
-      ...input.snapshot,
+      ...snapshot,
       projects: input.snapshot.projects.filter((project) =>
         resolvedRepositoryIdentityRoots.includes(project.workspaceRoot),
       ),
@@ -722,12 +754,13 @@ export function shellStreamItemsFromInitialSnapshot(input: {
   if (input.resolvedRepositoryIdentityRoots.length === 0) {
     return [authoritative];
   }
+  const { executionLinks: _executionLinks, ...snapshot } = input.snapshot;
   return [
     authoritative,
     {
       kind: "snapshot" as const,
       snapshot: {
-        ...input.snapshot,
+        ...snapshot,
         projects: input.snapshot.projects.filter((project) =>
           input.resolvedRepositoryIdentityRoots.includes(project.workspaceRoot),
         ),

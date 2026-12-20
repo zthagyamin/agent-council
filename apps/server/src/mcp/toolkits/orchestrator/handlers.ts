@@ -165,6 +165,13 @@ const handlers = {
       return yield* service.readThread(scope, input);
     }),
   ),
+  t3_thread_peek: McpToolAccess.reads((input) =>
+    Effect.gen(function* () {
+      const scope = yield* McpInvocationContext.McpInvocationContext;
+      const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+      return yield* service.readThread(scope, input, true);
+    }),
+  ),
   t3_thread_update: McpToolAccess.writesThreads(
     (input) => [input.threadId],
     (input) =>

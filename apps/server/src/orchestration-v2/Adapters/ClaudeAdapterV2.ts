@@ -13011,6 +13011,19 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           }
 
           if (toolName === "ExitPlanMode") {
+            // An advisory assignment uses Plan mode for its write restrictions only.
+            // Never grant permission to exit it, or publish an implementation request.
+            if (
+              context.input.appThread.deliveryClaim?.advisory &&
+              context.input.message.createdBy === "agent"
+            ) {
+              return {
+                behavior: "deny",
+                message:
+                  "Stay read-only. Return your findings and unresolved checks directly in your final answer now. Do not call ExitPlanMode again.",
+                toolUseID: callbackOptions.toolUseID,
+              } satisfies PermissionResult;
+            }
             const markdown = claudeProposedPlan(nativeToolInput);
             if (markdown !== null && heldToolUseIds(context).has(nativeRequestId)) {
               heldProposedPlansByToolUseId.set(nativeRequestId, markdown);
@@ -13032,7 +13045,8 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
 
           if (
             context.input.runtimePolicy.interactionMode === "plan" &&
-            context.input.runtimePolicy.approvalPolicy === "never"
+            (context.input.runtimePolicy.approvalPolicy === "never" ||
+              context.input.runtimePolicy.advisoryReadOnly === true)
           ) {
             return {
               behavior: "deny",

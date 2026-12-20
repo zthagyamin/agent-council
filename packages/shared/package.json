@@ -3,6 +3,10 @@
   "private": true,
   "type": "module",
   "exports": {
+    "./executionLifecycle": {
+      "types": "./src/executionLifecycle.ts",
+      "import": "./src/executionLifecycle.ts"
+    },
     "./png": {
       "types": "./src/png.ts",
       "import": "./src/png.ts"

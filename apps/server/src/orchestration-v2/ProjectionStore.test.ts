@@ -3187,6 +3187,106 @@ const assertProjectScopedShells = Effect.fn("assertProjectScopedShells")(functio
   return { projectId, activeThreadId, forkThreadId, otherThreadId };
 });
 
+it.effect("SQL shells and the active index retain the sender of an exact MCP launch message", () =>
+  Effect.gen(function* () {
+    const store = yield* ProjectionStore.ProjectionStoreV2;
+    const at = yield* DateTime.now;
+    const projectId = ProjectId.make("project:launch-parent");
+    const owner = ThreadId.make("thread:launch-parent");
+    const scenarios = [
+      { id: "mcp:launch:keyed", sender: owner, expected: owner },
+      { id: "mcp:ordinary-command", sender: owner, expected: owner },
+      { id: "mcp:later-message", sender: owner, later: true },
+      { id: "mcp:self-sent", sender: ThreadId.make("mcp:self-sent") },
+      { id: "mcp:scheduled" },
+      { id: "mcp:user-authored", sender: owner, userAuthored: true },
+      { id: "thread:non-mcp", sender: owner, web: true },
+    ] as const;
+    const create = (threadId: ThreadId, creationSource: "web" | "mcp") =>
+      store.apply({
+        id: EventId.make(`event:launch-parent:${threadId}`),
+        type: "thread.created",
+        threadId,
+        occurredAt: at,
+        payload: {
+          id: threadId,
+          projectId,
+          title: "Execution linkage",
+          createdBy: creationSource === "mcp" ? "agent" : "user",
+          creationSource,
+          providerInstanceId,
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+          activeProviderThreadId: null,
+          lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId },
+          forkedFrom: null,
+          createdAt: at,
+          updatedAt: at,
+          archivedAt: null,
+          settledOverride: null,
+          settledAt: null,
+          lastVisitedAt: null,
+          deletedAt: null,
+        },
+      });
+    yield* create(owner, "web");
+    for (const scenario of scenarios) {
+      const threadId = ThreadId.make(scenario.id);
+      yield* create(threadId, "web" in scenario ? "web" : "mcp");
+      const sender = "sender" in scenario ? scenario.sender : undefined;
+      const messageId = MessageId.make("later" in scenario ? `later:${threadId}` : threadId);
+      yield* store.apply({
+        id: EventId.make(`event:launch-parent:message:${threadId}`),
+        type: "message.updated",
+        threadId,
+        occurredAt: at,
+        payload: {
+          id: messageId,
+          threadId,
+          runId: null,
+          nodeId: null,
+          createdBy: "userAuthored" in scenario ? "user" : "agent",
+          creationSource: "userAuthored" in scenario ? "web" : "mcp",
+          ...(sender === undefined ? {} : { senderThreadId: sender }),
+          role: "user",
+          text: "Assigned peer: statistics. Do not create or delegate other threads.\nRead only.",
+          attachments: [],
+          streaming: false,
+          createdAt: at,
+          updatedAt: at,
+        },
+      });
+    }
+    const shells = yield* store.getShellSnapshot();
+    const index = yield* store.listActiveShellIndex();
+    const filter = { projectId, owner, prefix: "Assigned peer: statistics." };
+    assert.deepEqual(
+      (yield* store.listActiveShellIndex(filter)).map((row) => row.id),
+      ["mcp:launch:keyed"],
+    );
+    assert.isEmpty(yield* store.listActiveShellIndex({ ...filter, prefix: "Unrelated" }));
+    assert.isEmpty(yield* store.listActiveShellIndex({ ...filter, owner: ThreadId.make("other") }));
+    assert.isEmpty(
+      yield* store.listActiveShellIndex({ ...filter, projectId: ProjectId.make("other") }),
+    );
+    for (const scenario of scenarios) {
+      const threadId = ThreadId.make(scenario.id);
+      const expected = "expected" in scenario ? scenario.expected : undefined;
+      const role = expected && scenario.id === "mcp:launch:keyed" ? "statistics" : undefined;
+      assert.equal((yield* store.getThreadShell(threadId))?.executionRole, role);
+      assert.equal(shells.threads.find((row) => row.id === threadId)?.executionRole, role);
+      assert.equal((yield* store.getThreadShell(threadId))?.launchedByThreadId, expected);
+      assert.equal(shells.threads.find((row) => row.id === threadId)?.launchedByThreadId, expected);
+      const indexRow = index.find((row) => row.id === threadId);
+      assert.equal(indexRow?.launchedByThreadId, expected);
+      if (expected !== undefined) assert.deepEqual(indexRow?.createdAt, at);
+    }
+  }).pipe(Effect.provide(layerTest)),
+);
+
 it.effect("SQL shells read a subagent family and a worktree's threads", () =>
   Effect.gen(function* () {
     const store = yield* ProjectionStore.ProjectionStoreV2;

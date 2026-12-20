@@ -5,7 +5,7 @@ import type {
   OrchestrationV2ShellStreamItem,
   OrchestrationV2ThreadShell,
 } from "@t3tools/contracts";
-import { ProjectId, ProviderInstanceId, ThreadId } from "@t3tools/contracts";
+import { EnvironmentId, ProjectId, ProviderInstanceId, ThreadId } from "@t3tools/contracts";
 import type * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -13,14 +13,17 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as PubSub from "effect/PubSub";
 import * as Queue from "effect/Queue";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
+import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import {
   activeShellRowsForSubscriber,
   bufferShellLiveStream,
   composeShellStreamWithEnrichment,
   dedupeShellEnrichment,
+  loadSubscriberShellSnapshot,
   omitIdleSubagentShells,
   omitOlderSettledShells,
   shellStreamItemFromEnrichmentRefresh,
@@ -147,6 +150,109 @@ it.effect("coalesces a slow shell subscriber by identity and location in sequenc
 function shellFixture(overrides: Partial<OrchestrationV2ThreadShell>): OrchestrationV2ThreadShell {
   return { id: "thread-a", archivedAt: null, ...overrides } as OrchestrationV2ThreadShell;
 }
+
+it.effect(
+  "trimmed subscriber snapshots keep active owners and describe omitted execution children",
+  () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const at = yield* DateTime.now;
+      const day = 86_400_000;
+      const id = ThreadId.make;
+      const row = (
+        key: string,
+        options: {
+          readonly childOf?: string;
+          readonly launchedBy?: string;
+          readonly older?: boolean;
+        } = {},
+      ) =>
+        shellFixture({
+          id: id(key),
+          projectId: ProjectId.make("project:executions"),
+          createdAt: at,
+          status: "completed",
+          pendingRuntimeRequest: null,
+          lineage: {
+            parentThreadId: options.childOf === undefined ? null : id(options.childOf),
+            relationshipToParent: options.childOf === undefined ? null : "subagent",
+            rootThreadId: id(options.childOf ?? key),
+          },
+          ...(options.launchedBy === undefined
+            ? {}
+            : { launchedByThreadId: id(options.launchedBy) }),
+          settledOverride: "settled",
+          settledAt: DateTime.makeUnsafe(
+            DateTime.toEpochMillis(at) - (options.older ? 30 : 1) * day,
+          ),
+          pinnedAt: null,
+          snoozedUntil: null,
+        });
+      const all = [
+        ...Array.from({ length: 25 }, (_, i) => row(`recent-${i}`)),
+        row("controller", { older: true }),
+        row("native", { childOf: "controller" }),
+        row("launched", { launchedBy: "controller", older: true }),
+        {
+          ...row("peer-child", { older: true }),
+          delegatedFrom: {
+            environmentId: EnvironmentId.make("linked-environment"),
+            threadId: id("linked-owner"),
+            title: "Linked controller",
+          },
+        },
+        row("unrelated", { older: true }),
+        row("missing-owner", { launchedBy: "archived-or-missing", older: true }),
+      ];
+      const loaded = yield* loadSubscriberShellSnapshot({
+        sql,
+        listShellIndex: Effect.succeed(
+          all.map((thread) => ({
+            ...thread,
+            mayBeLive: false,
+            hasRemoteTasks: false,
+            isDelegatedTask: thread.delegatedFrom != null,
+          })),
+        ),
+        readThreads: (threadIds) =>
+          Effect.succeed(
+            Effect.succeed({
+              schemaVersion: 1,
+              snapshotSequence: 16,
+              threads: all.filter((thread) => threadIds?.includes(thread.id) ?? true),
+              archivedThreads: [],
+            }),
+          ),
+        listProjects: Effect.succeed([]),
+        latestSequence: Effect.succeed(16),
+        options: { omitIdleSubagents: true, omitOlderSettled: true },
+      });
+      expect(loaded.snapshot.threads.map((thread) => thread.id)).toContain(id("controller"));
+      expect(loaded.snapshot.threads.map((thread) => thread.id)).not.toContain(id("native"));
+      expect(loaded.snapshot.threads.map((thread) => thread.id)).not.toContain(id("launched"));
+      expect(loaded.snapshot.threads.map((thread) => thread.id)).toContain(id("peer-child"));
+      expect(loaded.snapshot.executionLinks).toEqual([
+        {
+          kind: "subagent",
+          parentThreadId: id("controller"),
+          threadId: id("native"),
+          createdAt: at,
+        },
+        {
+          kind: "launch",
+          parentThreadId: id("controller"),
+          threadId: id("launched"),
+          createdAt: at,
+        },
+      ]);
+      const [first, enrichment] = shellStreamItemsFromInitialSnapshot({
+        snapshot: loaded.snapshot,
+        resolvedRepositoryIdentityRoots: ["/workspace/with-executions"],
+      });
+      expect(first?.snapshot.executionLinks).toBe(loaded.snapshot.executionLinks);
+      expect(enrichment?.snapshot.executionLinks).toBeUndefined();
+    }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
 
 describe("omitIdleSubagentShells", () => {
   const row = (

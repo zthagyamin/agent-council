@@ -477,6 +477,17 @@ const routed = Effect.fn("McpToolAccess.routed")(function* <Tools extends Record
     handlers[name] = ({ environmentId, ...params }: { readonly environmentId?: EnvironmentId }) =>
       Effect.gen(function* () {
         const scope = yield* McpInvocationContext.McpInvocationContext;
+        if (
+          scope.thread &&
+          ["t3_thread_read", "t3_thread_peek", "t3_thread_list", "t3_thread_search"].includes(name)
+        ) {
+          const caller = yield* loadCaller();
+          if (caller.caller?.delivery?.blind)
+            return yield* new OrchestratorMcpFailure({
+              code: "capability_denied",
+              message: "Blind reviews cannot access thread history.",
+            });
+        }
         const target = PeerForwarding.remoteTarget(scope, environmentId);
         if (target === undefined) return yield* here(params);
         if (scope.linkedEnvironments === false) return yield* PeerForwarding.linkedEnvironmentsOff;
