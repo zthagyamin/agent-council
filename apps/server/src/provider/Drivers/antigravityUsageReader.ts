@@ -11,6 +11,8 @@ import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
+import { antigravitySqlitePath } from "../acp/AntigravityProfilePaths.ts";
+
 type FieldValue = number | bigint | Uint8Array;
 type Fields = Map<number, FieldValue[]>;
 
@@ -126,13 +128,21 @@ const MODEL_IDS: Record<number, string> = {
   1417: "gemini-4-argon",
   1418: "gemini-4-argon",
   1419: "gemini-4-argon",
+  1427: "gemini-4-carbon",
+  1525: "gemini-4-hydrogen",
+  1526: "gemini-4-hydrogen",
+  1530: "gemini-4-hydrogen-tiered-high",
+  1532: "gemini-4-neon",
+  1535: "gemini-4-neon",
   1537: "gemini-pro-orchestrator-neon",
+  1559: "gemini-4-helium",
+  1667: "gemini-pro-orchestrator",
 };
 
 // Effort and routing variants share the base model's price.
 export const antigravityRateModel = (model: string) => {
   const base = model.replace(
-    /-(?:extra-low|low|medium|high|tiered|control|thinking|agent|orchestrator)$/,
+    /(?:-(?:extra-low|xhigh|low|medium|high|tiered|control|thinking|agent|orchestrator))+$/,
     "",
   );
   return /^gemini-3-flash-(?:agent(?:-[ab])?|[ab])$/.test(model)
@@ -141,11 +151,13 @@ export const antigravityRateModel = (model: string) => {
       ? "gemini-3.7-flash"
       : model === "gemini-pro-orchestrator-neon"
         ? "gemini-4-neon"
-        : model === "gemini-pro-orchestrator-g1-pro"
-          ? "gemini-4-argon"
-          : base === "gemini-3-flash"
-            ? "gemini-3-flash-preview"
-            : base;
+        : model === "gemini-pro-orchestrator"
+          ? "gemini-4-carbon"
+          : model === "gemini-pro-orchestrator-g1-pro" || model === "gemini-4-argon-d"
+            ? "gemini-4-argon"
+            : base === "gemini-3-flash"
+              ? "gemini-3-flash-preview"
+              : base;
 };
 
 function withRateModel(record: UsageRecord): UsageRecord {
@@ -512,7 +524,9 @@ export const readAntigravityUsage = Effect.fn("readAntigravityUsage")(function* 
     const cached = cache?.get(canonical);
     if (cached?.fingerprint === fingerprint) return cached.data;
     const data = yield* readDatabase(path, pathService.basename(path, ".db"), stat.mtimeMs).pipe(
-      Effect.provide(NodeSqliteClient.layer({ filename: path, readonly: true })),
+      Effect.provide(
+        NodeSqliteClient.layer({ filename: antigravitySqlitePath(path), readonly: true }),
+      ),
     );
     cache?.set(canonical, { fingerprint, data });
     return data;

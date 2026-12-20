@@ -386,6 +386,10 @@ describe("readAntigravityUsage", () => {
             "gemini-pro-orchestrator-neon",
             "gemini-4-hydrogen-orchestrator",
             "gemini-pro-orchestrator-g1-pro",
+            "gemini-4-hydrogen-tiered-high",
+            "gemini-pro-orchestrator",
+            "gemini-4-neon-xhigh",
+            "gemini-4-argon-d",
           ].entries()) {
             yield* db.run("INSERT INTO gen_metadata VALUES (?, ?)", [
               idx,
@@ -400,6 +404,15 @@ describe("readAntigravityUsage", () => {
           yield* db.run("INSERT INTO steps VALUES (?, ?)", [
             20,
             new Uint8Array(protoBytes(9, [...protoNumber(1, 1537), ...protoNumber(2, 30)])),
+          ]);
+          // Orchestrator (Carbon), MODEL_PLACEHOLDER_M667, and Hydrogen tiered high, 1530, with no names.
+          yield* db.run("INSERT INTO steps VALUES (?, ?)", [
+            21,
+            new Uint8Array(protoBytes(9, [...protoNumber(1, 1667), ...protoNumber(2, 31)])),
+          ]);
+          yield* db.run("INSERT INTO steps VALUES (?, ?)", [
+            22,
+            new Uint8Array(protoBytes(9, [...protoNumber(1, 1530), ...protoNumber(2, 32)])),
           ]);
         }),
       );
@@ -416,7 +429,13 @@ describe("readAntigravityUsage", () => {
           ["gemini-pro-orchestrator-neon", "gemini-4-neon"],
           ["gemini-4-hydrogen-orchestrator", "gemini-4-hydrogen"],
           ["gemini-pro-orchestrator-g1-pro", "gemini-4-argon"],
+          ["gemini-4-hydrogen-tiered-high", "gemini-4-hydrogen"],
+          ["gemini-pro-orchestrator", "gemini-4-carbon"],
+          ["gemini-4-neon-xhigh", "gemini-4-neon"],
+          ["gemini-4-argon-d", "gemini-4-argon"],
           ["gemini-pro-orchestrator-neon", "gemini-4-neon"],
+          ["gemini-pro-orchestrator", "gemini-4-carbon"],
+          ["gemini-4-hydrogen-tiered-high", "gemini-4-hydrogen"],
         ],
       );
     }).pipe(Effect.provide(NodeServices.layer)),
@@ -688,5 +707,43 @@ describe("readAntigravityUsage", () => {
         ],
       );
     }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "reads Antigravity WAL databases past Windows MAX_PATH and refreshes on WAL writes",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const pathService = yield* Path.Path;
+        const root = yield* tempDir;
+        let nested = root;
+        while (pathService.join(nested, "long-session.db").length < 270) {
+          nested = pathService.join(nested, "segment-0123456789abcdef0123456789abcdef");
+        }
+        yield* fs.makeDirectory(nested, { recursive: true });
+        const dbPath = pathService.join(nested, "long-session.db");
+        assert.isAtLeast(dbPath.length, 265);
+        const db = yield* openDatabase(dbPath);
+        yield* db.exec("PRAGMA journal_mode = WAL");
+        yield* db.exec("PRAGMA wal_autocheckpoint = 0");
+        yield* db.exec("CREATE TABLE gen_metadata (idx INTEGER, data BLOB)");
+        yield* db.run("INSERT INTO gen_metadata VALUES (?, ?)", [0, antigravityGeneration("lp-1")]);
+
+        const cache = makeAntigravityUsageCache();
+        const first = yield* readAntigravityUsage(root, 0, cache);
+        assert.deepStrictEqual(first.errors, []);
+        assert.deepStrictEqual(
+          records(first).map((record) => record.dedupeKey),
+          ["antigravity:11:lp-1"],
+        );
+
+        yield* db.run("INSERT INTO gen_metadata VALUES (?, ?)", [1, antigravityGeneration("lp-2")]);
+        const next = yield* readAntigravityUsage(root, 0, cache);
+        assert.deepStrictEqual(next.errors, []);
+        assert.deepStrictEqual(
+          records(next).map((record) => record.dedupeKey),
+          ["antigravity:11:lp-1", "antigravity:11:lp-2"],
+        );
+      }).pipe(Effect.provide(NodeServices.layer)),
   );
 });

@@ -71,6 +71,11 @@ export class ProviderRegistry extends Context.Service<
       instanceId: ProviderInstanceId,
     ) => Effect.Effect<ReadonlyArray<ServerProvider>>;
 
+    /** Refreshes one instance's quota reading on demand and syncs its updated snapshot. */
+    readonly refreshUsage: (
+      instanceId: ProviderInstanceId,
+    ) => Effect.Effect<ReadonlyArray<ServerProvider>>;
+
     /** Re-reads secret-backed environments first, so a fixed secret applies without a restart. */
     readonly reloadSecretsAndRefresh: (
       instanceId?: ProviderInstanceId,
@@ -855,6 +860,23 @@ export const layer = Layer.effect(
       return yield* refreshOneSource(instance);
     });
 
+    const refreshUsage = Effect.fn("refreshUsage")(function* (instanceId: ProviderInstanceId) {
+      yield* syncLiveSourcesAndContinue;
+      const instance = (yield* Ref.get(liveSubsRef)).get(instanceId);
+      if (!instance?.snapshot.refreshUsage) {
+        return yield* Ref.get(providersRef);
+      }
+      yield* instance.snapshot.refreshUsage.pipe(Effect.ignoreCause({ log: true }));
+      if (!(yield* isCurrentInstance(instance))) {
+        return yield* Ref.get(providersRef);
+      }
+      const providerSource = buildSnapshotSource(instance);
+      return yield* providerSource.getSnapshot.pipe(
+        Effect.flatMap((nextProvider) => correlateSnapshotWithSource(providerSource, nextProvider)),
+        Effect.flatMap(syncProvider),
+      );
+    });
+
     const reloadSecretsAndRefresh = Effect.fn("reloadSecretsAndRefresh")(function* (
       instanceId?: ProviderInstanceId,
     ) {
@@ -1401,6 +1423,8 @@ export const layer = Layer.effect(
         refresh(provider).pipe(Effect.catchCause(recoverRefreshFailure)),
       refreshInstance: (instanceId: ProviderInstanceId) =>
         refreshInstance(instanceId).pipe(Effect.catchCause(recoverRefreshFailure)),
+      refreshUsage: (instanceId: ProviderInstanceId) =>
+        refreshUsage(instanceId).pipe(Effect.catchCause(recoverRefreshFailure)),
       reloadSecretsAndRefresh: (instanceId?: ProviderInstanceId) =>
         reloadSecretsAndRefresh(instanceId).pipe(Effect.catchCause(recoverRefreshFailure)),
       rebuildMissingAndRefresh: rebuildMissingAndRefresh().pipe(
