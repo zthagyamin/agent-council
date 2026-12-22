@@ -7658,11 +7658,9 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   const context = followsAgentWorkState
                     ? yield* Ref.get(activeTurn)
                     : yield* activeContext;
-                  // Kiro sends the tool's kind on its `tool_call` and leaves it
-                  // off the permission request for that call; Antigravity can also
-                  // omit rawInput on permission requests after emitting it on
-                  // `tool_call`. Merge both from the tracked call so policy can
-                  // distinguish safe read-only inspection from writes.
+                  // Kiro leaves the tool's kind off its permission request and Antigravity can
+                  // omit rawInput. Both were on the earlier `tool_call`, so merge them from the
+                  // tracked call: policy needs them to tell read-only inspection from writes.
                   const knownTool = context?.tools.get(params.toolCall.toolCallId);
                   const knownKind = knownTool?.kind;
                   const knownRawInput =

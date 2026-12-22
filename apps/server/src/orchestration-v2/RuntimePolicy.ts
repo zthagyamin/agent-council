@@ -105,11 +105,10 @@ export function isAdvisoryReadOnlyThread(
   );
 }
 
-export interface AssignedPeerThreadCandidate
-  extends Pick<
-    OrchestrationV2AppThread,
-    "createdBy" | "lineage" | "delegatedFrom" | "executionRole" | "advisory"
-  > {
+export interface AssignedPeerThreadCandidate extends Pick<
+  OrchestrationV2AppThread,
+  "createdBy" | "lineage" | "delegatedFrom" | "executionRole" | "advisory"
+> {
   readonly deliveryClaim?: OrchestrationV2AppThread["deliveryClaim"];
   readonly delivery?: unknown;
   readonly latestUserAuthoredMessageAt?: unknown;

@@ -211,9 +211,7 @@ export const hiddenFromSubagents = (): boolean => {
 export const hiddenFromAssignedPeers = (): boolean => {
   const fiber = Fiber.getCurrent();
   const scope = fiber && Context.getOrUndefined(fiber.context, McpInvocationContext);
-  return (
-    scope === undefined || (scope.thread !== undefined && scope.thread.assignedPeer !== true)
-  );
+  return scope === undefined || (scope.thread !== undefined && scope.thread.assignedPeer !== true);
 };
 
 /**

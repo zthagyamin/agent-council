@@ -656,9 +656,7 @@ export const layerWithOptions = (
                     subagent: thread.lineage.relationshipToParent === "subagent",
                     assignedPeer: isAssignedPeerThread(thread),
                   };
-                }).pipe(
-                  Effect.orElseSucceed(() => ({ subagent: false, assignedPeer: false })),
-                );
+                }).pipe(Effect.orElseSucceed(() => ({ subagent: false, assignedPeer: false })));
                 const existing = yield* mcpSessions.read(threadId);
                 if (existing !== undefined) {
                   // Reserve before async validation so release cannot revoke between validation and reservation.
