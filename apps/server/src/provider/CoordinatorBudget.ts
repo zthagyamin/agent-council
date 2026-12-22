@@ -78,8 +78,13 @@ export function readCreditSample(
   return { balance: Number(c.balance), reset: weekly.resetsAt };
 }
 
+// The server does not know the interface language, so the notice follows the computer's language.
+const chineseSystem = () => /^zh\b/i.test(Intl.DateTimeFormat().resolvedOptions().locale);
+export const coordinatorNoticeTitle = (chinese = chineseSystem()) =>
+  chinese ? "总控用量" : "Coordinator usage";
+
 const creditStep = 25;
-export function createCoordinatorBudget() {
+export function createCoordinatorBudget(chinese = chineseSystem()) {
   let updates = 0,
     input = 0,
     output = 0,
@@ -93,29 +98,43 @@ export function createCoordinatorBudget() {
     reported = false;
   const decline = () =>
     baseline && last && !invalidated ? Math.max(0, baseline.balance - last.balance) : 0;
-  const notice = () => {
-    const credits = band === "credits" ? "周额度已用尽，可能正在用积分。" : "";
+  const noticeText = () => {
     const drop = decline();
+    const fell = drop >= 0.1 ? Math.round(drop * 10) / 10 : undefined;
+    if (!chinese)
+      return [
+        "The coordinator received " + updates + " usage updates this turn,",
+        "about " + input.toLocaleString("en-US") + " input tokens",
+        "(cached input included, compactions may be missed).",
+        ...(band === "credits"
+          ? ["The weekly allowance is used up, so credits may be in use."]
+          : []),
+        ...(fell === undefined
+          ? []
+          : ["The account fell by about " + fell + " credits, possibly from other chats too."]),
+        ...(repeated
+          ? [
+              "The same command returned the same result three times. Reuse evidence that still holds.",
+            ]
+          : []),
+      ].join(" ");
+    const credits = band === "credits" ? "周额度已用尽，可能正在用积分。" : "";
     const change =
-      drop >= 0.1
-        ? "本轮观测期间账户净减少约 " + Math.round(drop * 10) / 10 + " 点，可能含其他会话。"
-        : "";
+      fell === undefined ? "" : "本轮观测期间账户净减少约 " + fell + " 点，可能含其他会话。";
     const repeat = repeated ? "检测到三次相同命令返回相同结果，请复用仍有效的证据。" : "";
     const quantity = input >= 10000 ? Math.round(input / 1000) / 10 + " 万" : String(input);
-    return {
-      updates,
-      repeated,
-      message:
-        "本轮总控已收到 " +
-        updates +
-        " 次用量更新，观测输入约 " +
-        quantity +
-        " token（含缓存，可能漏计压缩）。" +
-        credits +
-        change +
-        repeat,
-    };
+    return (
+      "本轮总控已收到 " +
+      updates +
+      " 次用量更新，观测输入约 " +
+      quantity +
+      " token（含缓存，可能漏计压缩）。" +
+      credits +
+      change +
+      repeat
+    );
   };
+  const notice = () => ({ updates, repeated, message: noticeText() });
   return {
     command(
       id: string,

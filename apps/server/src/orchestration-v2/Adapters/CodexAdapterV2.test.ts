@@ -3435,7 +3435,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         e.type === "turn_item.updated" && e.turnItem.type === "system_notice" ? [e.turnItem] : [],
       );
       assert.deepEqual(
-        items.map((item) => item.message.match(/(\d+) 次/)?.[1]),
+        items.map((item) => item.message.match(/\d+/)?.[0]),
         ["16", "32", "35"],
       );
       assert.equal(new Set(items.map((item) => item.id)).size, 1);

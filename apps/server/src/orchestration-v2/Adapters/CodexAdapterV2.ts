@@ -19,6 +19,7 @@ import type { ManagedServerProvider } from "@t3tools/provider-core/server/snapsh
 import { setCoordinatorHint, clearCoordinatorHint } from "../../provider/coordinatorPacing.ts";
 import {
   coordinatorBand,
+  coordinatorNoticeTitle,
   createCoordinatorBudget,
   readCreditSample,
   type CoordinatorBand,
@@ -5497,7 +5498,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               type: "system_notice",
               status: "completed",
               level: "info",
-              title: "总控用量",
+              title: coordinatorNoticeTitle(),
               message: note.message,
               startedAt,
               completedAt: now,

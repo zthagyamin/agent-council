@@ -1,6 +1,11 @@
 import { describe, expect, it } from "@effect/vitest";
 import type { ServerProviderUsageLimits } from "@t3tools/contracts";
-import { createCoordinatorBudget, coordinatorBand, readCreditSample } from "./CoordinatorBudget.ts";
+import {
+  createCoordinatorBudget,
+  coordinatorBand,
+  coordinatorNoticeTitle,
+  readCreditSample,
+} from "./CoordinatorBudget.ts";
 import { buildCodexAdditionalContext } from "./CodexDeveloperInstructions.ts";
 import {
   takeCoordinatorHint,
@@ -28,7 +33,7 @@ const sample = (left: string, weekly = 100) =>
   );
 describe("automatic coordinator budget", () => {
   it("flags three identical successful checks in this turn only, never treats a changed result or a failed run as proof", () => {
-    const g = createCoordinatorBudget();
+    const g = createCoordinatorBudget(true);
     const event = { input: "check", output: "ok", exitCode: 0 };
     g.command("first", event);
     g.command("first", event);
@@ -87,7 +92,7 @@ describe("automatic coordinator budget", () => {
     expect(other.observe("credits", 1000100, 4, undefined)?.updates).toBe(2);
   });
   it("only reports the observed account drop within a valid weekly window, never a balance", () => {
-    const g = createCoordinatorBudget();
+    const g = createCoordinatorBudget(true);
     g.observe("credits", 100, 1, sample("9876"));
     const n = g.observe("credits", 300, 4, sample("9849.7"));
     expect(n?.message).toContain("26.3");
@@ -97,6 +102,26 @@ describe("automatic coordinator budget", () => {
     expect(g.observe("credits", 301, 5, sample("9849.7"))).toBeUndefined();
     g.observe("plan", 400, 6, undefined);
     expect(g.finish()?.message).not.toContain("26.3");
+  });
+  it("writes the same facts in English on other systems", () => {
+    const g = createCoordinatorBudget(false);
+    const event = { input: "check", output: "ok", exitCode: 0 };
+    for (const id of ["a", "b", "c"]) g.command(id, event);
+    g.observe("credits", 100, 1, sample("9876"));
+    g.observe("credits", 1234567, 4, sample("9849.7"));
+    const message = g.finish()?.message;
+    expect(message).toBe(
+      "The coordinator received 2 usage updates this turn, about 1,234,567 input tokens " +
+        "(cached input included, compactions may be missed). " +
+        "The weekly allowance is used up, so credits may be in use. " +
+        "The account fell by about 26.3 credits, possibly from other chats too. " +
+        "The same command returned the same result three times. Reuse evidence that still holds.",
+    );
+    expect(message).not.toMatch(/9876|9849|[\u4e00-\u9fff]/);
+    expect([coordinatorNoticeTitle(false), coordinatorNoticeTitle(true)]).toEqual([
+      "Coordinator usage",
+      "总控用量",
+    ]);
   });
   it("does not count deposits, crossed resets or invalid samples as spending", () => {
     const g = createCoordinatorBudget();
