@@ -26,6 +26,12 @@ export interface CodexRateLimitSnapshot {
     readonly remainingPercent: number;
     readonly resetsAt: number;
   } | null;
+  readonly credits?: {
+    readonly hasCredits: boolean;
+    readonly unlimited: boolean;
+    readonly balance?: string | null;
+  } | null;
+  readonly spendControlReached?: boolean | null;
 }
 
 export interface CodexResetCreditsSummary {
@@ -97,6 +103,17 @@ function codexRateLimitsToWindows(
   return windows;
 }
 
+function codexCreditsAvailable(snapshot: CodexRateLimitSnapshot): boolean {
+  const { credits, individualLimit, spendControlReached } = snapshot;
+  if (!credits || spendControlReached || (individualLimit?.remainingPercent ?? 1) <= 0)
+    return false;
+  // The balance is a decimal string, which some plans leave out.
+  return (
+    credits.unlimited ||
+    (credits.hasCredits && (credits.balance == null || Number(credits.balance) > 0))
+  );
+}
+
 function codexResetCreditsToContract(
   summary: CodexResetCreditsSummary | null | undefined,
 ): ServerProviderResetCredits | undefined {
@@ -123,13 +140,15 @@ export function codexRateLimitsToLimits(input: {
   readonly checkedAt: string;
 }): ServerProviderUsageLimits {
   const resetCredits = codexResetCreditsToContract(input.resetCredits);
-  const windows = codexRateLimitsToWindows(input.rateLimitsByLimitId?.codex ?? input.snapshot);
+  const snapshot = input.rateLimitsByLimitId?.codex ?? input.snapshot;
+  const windows = codexRateLimitsToWindows(snapshot);
   return {
     ...makeUsageLimits({
       checkedAt: input.checkedAt,
       windows,
     }),
     ...(resetCredits ? { resetCredits } : {}),
+    ...(codexCreditsAvailable(snapshot) ? { creditsAvailable: true } : {}),
   };
 }
 

@@ -162,6 +162,13 @@ import * as RemoteDelegation from "../peer/RemoteDelegation.ts";
 // Return recoverable handles before common MCP client timeouts expire.
 const DEFAULT_WAIT_TIMEOUT_MS = 30_000;
 const MAX_WAIT_TIMEOUT_MS = 45_000;
+// T3 gives these agents an MCP timeout above an hour. Each wait that returns early makes them
+// read their whole context again, so they get one long wait instead of many short ones.
+const LONG_WAIT_DRIVERS: ReadonlySet<string> = new Set(["codex", "claudeAgent"]);
+// Below the 300 s at which Node's fetch drops a call that has sent nothing yet.
+const LONG_WAIT_TIMEOUT_MS = 270_000;
+// A message sent just before the wait may still be unread, and only a returning call shows it.
+const RECENT_MESSAGE_MS = 60_000;
 const DEFAULT_SECRET_REQUEST_TIMEOUT_MS = 10 * 60 * 1_000;
 const MAX_SECRET_REQUEST_TIMEOUT_MS = 60 * 60 * 1_000;
 const TASK_WAKE_EVENTS = [
@@ -1536,6 +1543,50 @@ const make = Effect.gen(function* () {
         ? caller.parent
         : yield* loadTargetThread(scope, threadId);
     return { ...caller, target } as const;
+  });
+
+  /** For a caller that can hold a long wait: ends when someone sends a message into its turn. */
+  const longWaitFor = Effect.fn("OrchestratorMcpService.longWaitFor")(function* (
+    scope: McpInvocationScope,
+    parent: Pick<OrchestrationV2ThreadProjection, "thread" | "runs"> | undefined,
+  ) {
+    if (parent === undefined) return undefined;
+    const driver = (yield* providerRegistry.getProviders).find(
+      (provider) => provider.instanceId === scope.thread?.providerInstanceId,
+    )?.driver;
+    const run = ThreadManagementService.latestActiveRun(parent);
+    if (driver === undefined || !LONG_WAIT_DRIVERS.has(driver) || run === undefined) {
+      return undefined;
+    }
+    const threadId = parent.thread.id;
+    const readError = (error: unknown) =>
+      failure("orchestration_error", `Unable to watch thread ${threadId}: ${errorMessage(error)}`);
+    const afterSequence = yield* threadManagement
+      .getThreadEventSequence(threadId)
+      .pipe(Effect.mapError(readError));
+    const shell = yield* threadManagement
+      .getThreadShell(threadId)
+      .pipe(Effect.mapError(threadManagementFailure));
+    const lastMessageAt = shell?.latestUserMessageAt;
+    if (
+      lastMessageAt != null &&
+      (yield* Clock.currentTimeMillis) - DateTime.toEpochMillis(lastMessageAt) < RECENT_MESSAGE_MS
+    ) {
+      return undefined;
+    }
+    const steered = threadManagement
+      .streamStoredEventsFrom({ threadId, afterSequence, eventType: "message.updated" })
+      .pipe(
+        Stream.filter(
+          ({ event }) =>
+            event.type === "message.updated" &&
+            event.payload.role === "user" &&
+            event.payload.runId === run.id,
+        ),
+        Stream.runHead,
+        Effect.mapError(readError),
+      );
+    return { steered } as const;
   });
 
   /** Cross-thread writes require a live caller run; stale session credentials cannot authorize them. */
@@ -4047,21 +4098,41 @@ const make = Effect.gen(function* () {
       } satisfies OrchestratorMcpThreadSendResult;
     }),
     waitForThread: Effect.fn("OrchestratorMcpService.waitForThread")(function* (scope, input) {
-      const { parent, target } = yield* loadScopedThread(scope, input.threadId, []);
-      const result = yield* threadManagement
-        .waitForThread({
-          returnOnApproval: true,
-          projectId: target.thread.projectId,
-          threadId: input.threadId,
-          ...(input.runId === undefined ? {} : { runId: input.runId }),
-          timeoutMs: Math.min(
-            MAX_WAIT_TIMEOUT_MS,
-            Math.max(1, input.timeoutMs ?? DEFAULT_WAIT_TIMEOUT_MS),
-          ),
-          ...(input.untilDelegatedWorkSettled === true ? { untilDelegatedWorkSettled: true } : {}),
-          ...(input.untilOutput === true ? { untilOutput: true } : {}),
-        })
-        .pipe(Effect.mapError(threadManagementFailure));
+      const { parent, target } = yield* loadScopedThread(scope, input.threadId, ["runs"]);
+      const wait = (timeoutMs: number) =>
+        threadManagement
+          .waitForThread({
+            returnOnApproval: true,
+            projectId: target.thread.projectId,
+            threadId: input.threadId,
+            ...(input.runId === undefined ? {} : { runId: input.runId }),
+            timeoutMs,
+            ...(input.untilDelegatedWorkSettled === true
+              ? { untilDelegatedWorkSettled: true }
+              : {}),
+            ...(input.untilOutput === true ? { untilOutput: true } : {}),
+          })
+          .pipe(Effect.mapError(threadManagementFailure));
+      const longWait =
+        parent?.thread.id === input.threadId ? undefined : yield* longWaitFor(scope, parent);
+      const result =
+        longWait === undefined
+          ? yield* wait(
+              Math.min(
+                MAX_WAIT_TIMEOUT_MS,
+                Math.max(1, input.timeoutMs ?? DEFAULT_WAIT_TIMEOUT_MS),
+              ),
+            )
+          : yield* Effect.raceFirst(
+              wait(
+                Math.min(
+                  LONG_WAIT_TIMEOUT_MS,
+                  Math.max(1, input.timeoutMs ?? LONG_WAIT_TIMEOUT_MS),
+                ),
+              ),
+              // The caller reads a message sent into its turn only after this call returns.
+              longWait.steered.pipe(Effect.andThen(wait(1))),
+            );
       const status = result.pendingApproval
         ? "waiting"
         : result.run === null

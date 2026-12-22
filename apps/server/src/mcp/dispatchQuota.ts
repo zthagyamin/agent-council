@@ -43,11 +43,16 @@ export function dispatchBudget(provider: ServerProvider, model: string, now: num
       now,
       model,
     )
-  )
+  ) {
+    // The user approved spending existing Codex credits past the plan limit (2026-12-22).
+    // No other provider may continue on paid use.
+    if (provider.driver === "codex" && limits.creditsAvailable)
+      return { quota: "credits" as const, remaining: 0, blocked: undefined };
     return {
       ...unknown,
       blocked: "The applicable subscription limit was reached. Wait for confirmed recovery.",
     };
+  }
   const age = now - Date.parse(limits.checkedAt);
   if (
     limits.unavailable ||

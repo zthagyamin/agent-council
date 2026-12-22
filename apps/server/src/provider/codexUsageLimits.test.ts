@@ -44,6 +44,36 @@ describe("codexRateLimitsToLimits", () => {
     expect(codexRateLimitsToUpdate(snapshot)).toEqual({ windows });
   });
 
+  it.each([
+    [{ hasCredits: true, unlimited: false, balance: "12.5" }, {}, true],
+    [{ hasCredits: true, unlimited: false }, {}, true],
+    [{ hasCredits: false, unlimited: true, balance: null }, {}, true],
+    [{ hasCredits: true, unlimited: false, balance: "0" }, {}, undefined],
+    [{ hasCredits: false, unlimited: false, balance: "0" }, {}, undefined],
+    [null, {}, undefined],
+    [
+      { hasCredits: true, unlimited: false, balance: "5" },
+      { spendControlReached: true },
+      undefined,
+    ],
+    [
+      { hasCredits: true, unlimited: false, balance: "5" },
+      { individualLimit: { remainingPercent: 0, resetsAt: 1_796_083_200 } },
+      undefined,
+    ],
+  ])(
+    "reports usable credits %j with %j as %s and never the balance",
+    (credits, extra, expected) => {
+      const limits = codexRateLimitsToLimits({
+        checkedAt,
+        snapshot: { limitId: "other" },
+        rateLimitsByLimitId: { codex: { limitId: "codex", credits, ...extra } },
+      });
+      expect(limits.creditsAvailable).toBe(expected);
+      expect(JSON.stringify(limits)).not.toContain("balance");
+    },
+  );
+
   it("keeps a seat-based workspace with a zero credit cap usable while its plan windows have room", () => {
     const usageLimits = codexRateLimitsToLimits({
       checkedAt,

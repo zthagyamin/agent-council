@@ -92,7 +92,8 @@ export const PeerDecision = Schema.Struct({
   deliverable: Schema.optional(DeliveryKey),
   revision: Schema.optional(MessageId),
   role: peerRole,
-  quota: Schema.Literals(["available", "low", "unknown", "replay"]),
+  // "credits": the plan limit is used up and this work spends the user's credits.
+  quota: Schema.Literals(["available", "low", "unknown", "credits", "replay"]),
   budgetFallback: Schema.optional(Schema.Literal("gemini")),
   session: Schema.Literals([
     "new",
@@ -285,6 +286,8 @@ export const selectPeerModel = Effect.fn("mcp.selectPeerModel")(function* (
   const choice =
     choices.find((entry) => entry.quota === "available") ??
     choices.find((entry) => entry.quota === "low") ??
+    // Credits are real money, so any plan quota comes first.
+    choices.find((entry) => entry.quota !== "credits") ??
     choices[0];
   if (!choice)
     return yield* new OrchestratorMcpFailure({

@@ -1607,6 +1607,18 @@ describe("OrchestratorMcpService provider resolution", () => {
         : [{ slug: input.model, name: input.model, isCustom: false, capabilities: null }],
     slashCommands: [],
     skills: [],
+    // Gemini gets new work only on a fresh reading. The test clock starts at the epoch.
+    ...(input.driver === "antigravity"
+      ? {
+          usageLimits: {
+            checkedAt: "1970-01-01T00:00:00.000Z",
+            windows: [
+              { id: "gemini-weekly", kind: "weekly", label: "Weekly", usedPercent: 0 },
+              { id: "gemini-5h", kind: "session", label: "Session", usedPercent: 0 },
+            ],
+          },
+        }
+      : {}),
   });
 
   const providerRegistryLayer = (providers: ReadonlyArray<ServerProvider>) =>
@@ -1935,6 +1947,115 @@ describe("OrchestratorMcpService provider resolution", () => {
         yield* service.waitForThread(scope, { threadId: parentThreadId, ...budget });
         assert.deepEqual(yield* Ref.get(threadWaitBudgets), [scenario.budgetMs]);
       }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provide(dependencies))));
+    }),
+  );
+
+  const threadWaitHarness = Effect.fnUntraced(function* (input: {
+    readonly driver: string;
+    readonly lastMessageAt?: number;
+    readonly blocks?: boolean;
+  }) {
+    const events = yield* Queue.unbounded<OrchestrationV2StoredEvent>();
+    const budgets = yield* Ref.make<ReadonlyArray<number>>([]);
+    const dependencies = Layer.mergeAll(
+      NodeServices.layer,
+      NodeCrypto.layer,
+      Layer.mock(ThreadManagementService.ThreadManagementService)({
+        getThreadRecords: (threadId) =>
+          Effect.succeed(threadId === parentThreadId ? parentProjection([]) : childProjection),
+        getProjectThreadRecords: () => Effect.succeed(childProjection),
+        getThreadShell: (threadId) =>
+          Effect.succeed({
+            ...liveThreadShell(threadId),
+            latestUserMessageAt:
+              input.lastMessageAt === undefined ? null : DateTime.makeUnsafe(input.lastMessageAt),
+          }),
+        getThreadEventSequence: () => Effect.succeed(0),
+        streamStoredEventsFrom: () => Stream.fromQueue(events),
+        waitForThread: ({ timeoutMs }) =>
+          Ref.update(budgets, (seen) => [...seen, timeoutMs]).pipe(
+            Effect.andThen(input.blocks && timeoutMs > 1 ? Effect.never : Effect.void),
+            Effect.as({
+              threadId: childThreadId,
+              run: { id: "run:mcp-wait-child", status: "running" } as never,
+              timedOut: true,
+            }),
+          ),
+      }),
+      ServerSettings.layerTest(),
+      providerRegistryLayer([
+        providerSnapshot({
+          instanceId: codexInstanceId,
+          driver: ProviderDriverKind.make(input.driver),
+          model: "gpt-5.4",
+        }),
+      ]),
+      adapterRegistryLayer([codexInstanceId]),
+      Layer.mock(ProjectService.ProjectService)({ getById: () => Effect.succeedNone }),
+      Layer.mock(SecretRequests.SecretRequests)({}),
+      Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+      Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+    );
+    const layer = layerOrchestratorService.pipe(Layer.provide(dependencies));
+    const wait = (timeoutMs?: number) =>
+      OrchestratorMcpService.OrchestratorMcpService.pipe(
+        Effect.flatMap((service) =>
+          service.waitForThread(scope, {
+            threadId: childThreadId,
+            ...(timeoutMs === undefined ? {} : { timeoutMs }),
+          }),
+        ),
+        Effect.provide(layer),
+      );
+    return { budgets, events, wait };
+  });
+
+  it.effect.each([
+    { caller: "Codex", driver: "codex", now: 3_600_000, omitted: 270_000, capped: 270_000 },
+    { caller: "Claude", driver: "claudeAgent", now: 3_600_000, omitted: 270_000, capped: 270_000 },
+    { caller: "Gemini", driver: "antigravity", now: 3_600_000, omitted: 30_000, capped: 45_000 },
+    // The caller may not have read this message yet, and it only sees it once a call returns.
+    {
+      caller: "Codex, 30 s after a message",
+      driver: "codex",
+      now: 30_000,
+      omitted: 30_000,
+      capped: 45_000,
+    },
+  ])("waits up to $capped ms on a thread for $caller", ({ driver, now, omitted, capped }) =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(now);
+      const { budgets, wait } = yield* threadWaitHarness({ driver, lastMessageAt: 0 });
+      yield* wait();
+      yield* wait(3_600_000);
+      yield* wait(500);
+      assert.deepEqual(yield* Ref.get(budgets), [omitted, capped, 500]);
+    }),
+  );
+
+  it.effect("ends a long thread wait as soon as someone writes into the caller's turn", () =>
+    Effect.gen(function* () {
+      const { budgets, events, wait } = yield* threadWaitHarness({ driver: "codex", blocks: true });
+      const returned = yield* Deferred.make<void>();
+      const waiting = yield* wait().pipe(
+        Effect.tap(() => Deferred.succeed(returned, undefined)),
+        Effect.forkChild,
+      );
+      const message = (role: string, runId: string) =>
+        Queue.offer(events, {
+          sequence: 1,
+          event: { type: "message.updated", payload: { role, runId } },
+        } as unknown as OrchestrationV2StoredEvent).pipe(
+          Effect.andThen(TestClock.adjust(Duration.seconds(1))),
+        );
+      // Its own output and a message queued for a later turn change nothing it could read now.
+      yield* message("assistant", parentRunId);
+      yield* message("user", "run:queued-for-later");
+      assert.isFalse(yield* Deferred.isDone(returned));
+      yield* message("user", parentRunId);
+      const result = yield* Fiber.join(waiting);
+      assert.include(result, { status: "running", timedOut: true });
+      assert.deepEqual(yield* Ref.get(budgets), [270_000, 1]);
     }),
   );
 
@@ -5314,6 +5435,7 @@ describe("OrchestratorMcpService thread lookup", () => {
           Layer.mock(ThreadManagementService.ThreadManagementService)({
             getThreadShell: (threadId) =>
               Effect.succeed(shells.find((shell) => shell.id === threadId) ?? null),
+            hasReceipt: () => Effect.succeed(false),
             sendToThread: () => Ref.update(sent, (count) => count + 1).pipe(Effect.as({} as never)),
             ...overrides,
           }),

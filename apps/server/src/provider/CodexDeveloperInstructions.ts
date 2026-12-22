@@ -62,6 +62,12 @@ export function buildCodexAdditionalContext(
       value:
         "Long recordings: use an existing timestamped transcript or local transcription first. Keep audio and base64 out of tool text. For verification, listen only to short clips around uncertain timestamps (typically 10–20 seconds). Track checked timestamps and findings so you can resume without replay. Do not stream a long recording into context in consecutive chunks. Honor explicit listening requirements and disclose any coverage gaps.",
     },
+    // Each request re-reads the whole chat, so needless calls are the largest avoidable cost.
+    t3_code_call_cost: {
+      kind: "application",
+      value:
+        "Every tool call re-sends your whole context, so make few, complete calls. Omit `yield_time_ms`, or raise it for slow commands: a short yield saves no time and adds a `wait`. When you must `wait`, use at least 60000 ms; it returns when the command ends. Batch independent reads in one `exec`.",
+    },
     t3_code_runtime: {
       kind: "application",
       value: buildRuntimeInstructions({ harness: "Codex", ...runtime }),

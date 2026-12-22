@@ -8,6 +8,7 @@ import {
   buildCodexTurnStartParams,
   advisoryMcpAllowed,
   codexAdvisoryCommandApprovalDecision,
+  codexThreadRuntimeParams,
 } from "./CodexAdapterV2.ts";
 
 const modelSelection: ModelSelection = {
@@ -16,6 +17,21 @@ const modelSelection: ModelSelection = {
 };
 
 describe("CodexAdapterV2 advisoryReadOnly policy", () => {
+  it("starts a read-only reviewer without the memory of earlier conclusions", () => {
+    const config = (reviewer: { advisoryReadOnly?: true }) =>
+      codexThreadRuntimeParams({
+        threadId: null,
+        mcpSession: undefined,
+        runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          runtimeMode: "approval-required",
+          interactionMode: "plan",
+          cwd: "/workspace",
+          ...reviewer,
+        }),
+      }).config;
+    expect(config({ advisoryReadOnly: true })["memories.use_memories"]).toBe(false);
+    expect(Object.keys(config({}))).not.toContain("memories.use_memories");
+  });
   it("allows only field-free T3 read approvals", () => {
     const base = {
       mode: "form",

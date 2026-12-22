@@ -43,6 +43,10 @@ it("keeps delivery and acceptance policy on the MCP-enabled system and first ACP
       "t3_thread_peek",
       'context:"reset"',
       "Codex Astra",
+      "existing credits",
+      "Never buy credits",
+      "one t3_thread_wait without timeoutMs",
+      "opens the raw results",
     ])
       assert.include(prompt, rule);
   }

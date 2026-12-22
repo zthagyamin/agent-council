@@ -50,6 +50,55 @@ describe("subscription dispatch gate", () => {
       }
     }),
   );
+  it.effect("continues Codex work on approved credits only once its plan limit is used up", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(now);
+      const spent = (driver: string, creditsAvailable?: true): ServerProvider => ({
+        ...gemini(0, 0),
+        driver: ProviderDriverKind.make(driver),
+        usageLimits: {
+          checkedAt: stamp,
+          windows: [
+            {
+              id: "primary",
+              kind: "weekly",
+              label: "Weekly",
+              usedPercent: 100,
+              resetsAt: "2026-01-05T00:00:00Z",
+            },
+          ],
+          ...(creditsAvailable ? { creditsAvailable } : {}),
+        },
+      });
+      const selection = { instanceId: id, model: "gpt-6.3-astra" };
+      expect(dispatchBudget(spent("codex", true), selection.model, now)).toEqual({
+        quota: "credits",
+        remaining: 0,
+        blocked: undefined,
+      });
+      yield* checkDispatchBudget([spent("codex", true)], selection);
+      for (const provider of [spent("codex"), spent("claudeAgent", true)])
+        expect((yield* Effect.flip(checkDispatchBudget([provider], selection))).code).toBe(
+          "model_unavailable",
+        );
+      // Plan quota that is left, or already renewed, is used before any credits.
+      const [weekly] = spent("codex", true).usageLimits!.windows;
+      for (const window of [
+        { ...weekly!, usedPercent: 40 },
+        { ...weekly!, resetsAt: "2025-12-31T00:00:00Z" },
+      ])
+        expect(
+          dispatchBudget(
+            {
+              ...spent("codex"),
+              usageLimits: { checkedAt: stamp, windows: [window], creditsAvailable: true },
+            },
+            selection.model,
+            now,
+          ).quota,
+        ).not.toBe("credits");
+    }),
+  );
   it("does not spend stale, failed or incomplete Gemini readings", () => {
     const p = gemini(0, 0);
     const read = (provider: ServerProvider) => dispatchBudget(provider, "gemini-4-neon", now);

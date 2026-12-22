@@ -568,6 +568,30 @@ it.effect("routes peer roles to advertised models without falling back to a proj
     expect(yield* dispatch("implementation", "no-paid-fallback")).toMatchObject({
       code: "model_unavailable",
     });
+    const spentCodex: ServerProvider = {
+      ...codex,
+      usageLimits: {
+        checkedAt: stamp,
+        windows: [{ id: "primary", kind: "weekly", label: "Weekly", usedPercent: 100 }],
+      },
+    };
+    providers[0] = spentCodex;
+    expect(yield* dispatch("statistics", "limit-without-credits")).toMatchObject({
+      code: "model_unavailable",
+    });
+    providers[0] = {
+      ...spentCodex,
+      usageLimits: { ...spentCodex.usageLimits!, creditsAvailable: true },
+    };
+    expect(yield* dispatch("statistics", "limit-with-credits")).toMatchObject({
+      collaboration: { quota: "credits" },
+      modelSelection: { instanceId: "codex", model: "gpt-6.3-astra" },
+    });
+    // Credits serve Codex roles, not work another subscription cannot take right now.
+    expect(yield* dispatch("implementation", "no-credit-fallback")).toMatchObject({
+      code: "model_unavailable",
+    });
+    providers[0] = codex;
     providers[2] = gemini;
     expect(yield* dispatch("implementation", "restored")).toMatchObject({
       modelSelection: { instanceId: "antigravity", model: "gemini-4-hydrogen" },
@@ -583,7 +607,7 @@ it.effect("routes peer roles to advertised models without falling back to a proj
     expect(yield* dispatch("engineering", "ambiguous")).toMatchObject({ code: "invalid_request" });
     providers.length = 0;
     expect(yield* dispatch("engineering", "offline")).toMatchObject({ code: "model_unavailable" });
-    expect(launched).toHaveLength(routes.length + 7);
+    expect(launched).toHaveLength(routes.length + 8);
   }),
 );
 
@@ -811,6 +835,16 @@ it.effect(
         modelSelection: claude,
         collaboration: { quota: "low" },
       });
+      const astra = provider("codex", "gpt-6.3-astra", "chatgpt", 100);
+      providers.push({
+        ...astra,
+        usageLimits: { ...astra.usageLimits!, creditsAvailable: true },
+      });
+      expect(yield* review("plan-before-credits", "gemini")).toMatchObject({
+        modelSelection: claude,
+        collaboration: { quota: "low" },
+      });
+      providers.pop();
       providers[1] = provider("antigravity", "gemini-4-neon", "oauth-personal", 100);
       expect(
         yield* review("blocked-explicit", "codex", {
@@ -832,7 +866,7 @@ it.effect(
       expect(yield* review("paid", "gemini")).toMatchObject({ code: "model_unavailable" });
       providers[0] = { ...opus, auth: { ...opus.auth, endpoint: "https://custom.example" } };
       expect(yield* review("proxy", "gemini")).toMatchObject({ code: "model_unavailable" });
-      expect(launched).toHaveLength(4);
+      expect(launched).toHaveLength(5);
     }),
 );
 

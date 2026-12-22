@@ -79,6 +79,8 @@ describe("Codex orchestration context", () => {
       .join("\n");
 
     NodeAssert.ok(orchestration.includes("## T3 Code assigned specialist"));
+    NodeAssert.ok(orchestration.includes("List what you opened."));
+    NodeAssert.match(context.t3_code_call_cost?.value ?? "", /Omit `yield_time_ms`/);
     NodeAssert.ok(!orchestration.includes("t3_thread_launch"));
     NodeAssert.ok(!orchestration.includes("Automatic assignment budgets"));
     NodeAssert.ok(Buffer.byteLength(orchestration, "utf8") < 2500);
