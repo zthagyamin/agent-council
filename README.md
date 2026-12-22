@@ -18,6 +18,7 @@
 </p>
 
 <p align="center">
+  <a href="#whats-new--最近更新">What's New</a> ·
   <a href="#key-enhancements">Key Enhancements</a> ·
   <a href="#核心增强特性中文说明">中文特性说明</a> ·
   <a href="#architecture">Architecture</a> ·
@@ -34,12 +35,40 @@
 
 1. **Role-Based Visible Peer Council & Blind Adversarial Review**: One coordinator dispatches specialized visible peer threads or warm background seats across model families (`planning`, `architecture`, `implementation`, `backend`, `engineering`, `product`, `research`, `methods`, `statistics`, `experiment`, `paper`), enforces disjoint `writePaths` / `resources` locks, and runs cross-family `blind: true` verification where a model family never grades its own work.
 2. **Execution-Role Sidebar Grouping & Automatic Folding**: Keeps 20–50+ concurrent swarm/subagent sessions organized under collapsible **Executing Sessions** and **Completed Subthreads** drawers instead of flooding your project tree.
-3. **Multi-Source Subscription Quota Guard & Stale-Quota Self-Healing**: Evaluates both 5-hour and weekly subscription windows ( keeping a 5% reserve floor ) before launching peers, and automatically refreshes stale (>15 min) provider usage snapshots on demand during long unattended runs.
+3. **Multi-Source Subscription Quota Guard & Stale-Quota Self-Healing**: Checks 5-hour and weekly subscription windows before launching peers (Gemini keeps a 5% reserve, Codex needs a current weekly reading), and refreshes readings older than 15 minutes on demand during long unattended runs.
 4. **Three-Layer Antigravity 24 MiB Inline Media Budget Recovery**: Prevents cumulative base64 image/audio/PDF reads from permanently bricking long multimodal threads via pre-flight budget guidance, proactive turn-boundary rotation, and automatic fresh-session text-context recovery.
 
 **中文** — 当你同时拥有 **Codex**、**Claude Code** 和 **Antigravity (Gemini)** 等本地订阅时，单线程聊天很难发挥多模型交叉互证的威力，而朴素的并行子代理又极易遇到三大痛点：**左侧会话栏被几十个子代理刷屏、长跑无人值守时把某个模型的 5 小时/周额度烧穿（或因缓存过期误判额度缺失）、多模态长会话读图/音频累计超过 24 MiB 内联上限后直接报错锁死**。
 
 **AgentCouncil** 在保留本地 Git Worktree、Web/Desktop 极速界面与零 Token 中间商加价的基础上，专门针对高强度多模型工程与科研协作做了深度改造。
+
+---
+
+## What's New / 最近更新
+
+### 2026-12-22
+
+**English**
+
+- **Switching models keeps far more of the chat.** The next model gets the recent turns, one line for each older turn, the files changed most recently and the steps still open. Long histories are read in pages. This includes ten fixes ported from upstream.
+- **Assigned peers get a short brief** instead of the whole coordinator manual, and cannot start further threads.
+- **Fewer, longer waits.** One call can wait for up to five peers, for up to 4.5 minutes (Codex, Claude) or 165 seconds (Antigravity), and can bring back a short finished answer.
+- **Usage checkpoints for Codex coordinators.** A turn that grows large gets a reminder to batch reads and reuse evidence. It never stops work or skips a check.
+- **Narrow reviews.** A reviewer can be asked for a regression check or a wording check only. Whether its findings held up is stored on your machine and used to choose the next reviewer.
+- **Separate experiment threads** for prediction, scoring and analysis, at most five active at once.
+- **Sidebar.** Long idle lists fold into history, and each header shows how many threads are current and how many are in history.
+- **Codex credits stay off by default.** See [Codex credits](#codex-credits--codex-积分).
+
+**中文**
+
+- **换模型时带得走更多内容**：最近几轮原文、更早每轮一行要点、最近改过的文件、没做完的步骤都会交给新模型。很长的聊天分页读取。其中十个修复移植自上游。
+- **受派的同伴只收到一份简短说明**，不再附带整份总控手册，也不能再开新会话。
+- **等得更久、次数更少**：一次最多等五个同伴，Codex 和 Claude 最长 4.5 分钟，Antigravity 最长 165 秒，还能直接带回较短的最终答复。
+- **Codex 总控的用量提醒**：一轮变得很大时，提醒合并读取、复用证据。不会中止工作，也不会跳过检查。
+- **范围更小的审查**：可以只请审查者复查回归或只看措辞。结论是否站得住会记录在你的电脑上，用来挑选下一位审查者。
+- **实验分开进行**：预测、评分、分析各用一个单独的会话，最多同时五个。
+- **侧边栏**：长期空闲的会话收进历史，标题上分别显示当前和历史的数量。
+- **默认不花 Codex 积分**，见 [Codex 积分](#codex-credits--codex-积分)。
 
 ---
 
@@ -86,8 +115,8 @@ flowchart TD
 - **Live Status Rollups**: Active delegated runs surface under a compact **Executing Sessions** indicator with live counts, while finished subagents automatically fold into **Completed Subthreads** so 50+ subagent runs never push your active projects off-screen.
 
 ### 3. Multi-Source Quota Guard & Stale-Reading Self-Healing
-- **5% Dual-Window Safety Floor** (`apps/server/src/mcp/dispatchQuota.ts`): Checks both 5-hour burst windows and 7-day rolling windows across native provider snapshots and local CLIProxy usage telemetry before dispatching background/peer work.
-- **On-Demand Stale Snapshot Refresh** (`apps/server/src/provider/AntigravityProvider.ts`): Background maintenance polls pause when no UI client is actively focused. During long unattended runs, if a cached quota reading ages past the 15-minute freshness window (`MAX_USAGE_READING_AGE_MS`), the dispatch guard triggers a coalesced 5-second `refreshUsage` probe on demand instead of falsely skipping healthy providers.
+- **Dual-Window Check** (`apps/server/src/mcp/dispatchQuota.ts`): Checks both 5-hour burst windows and 7-day rolling windows across native provider snapshots and local CLIProxy usage telemetry before dispatching background/peer work. Gemini keeps a 5% reserve in both windows. Codex needs a current weekly reading.
+- **On-Demand Stale Snapshot Refresh** (`apps/server/src/mcp/dispatchQuota.ts`): Background maintenance polls pause when no UI client is actively focused. During long unattended runs, if a cached reading is older than 15 minutes, the dispatch guard asks Gemini, Codex or Claude for a new one instead of falsely skipping a healthy provider.
 
 ### 4. Three-Layer Antigravity 24 MiB Inline Media Budget Recovery
 - **Layer 1 — Pre-Flight Guidance**: Warns multimodal agents to downsample preview audio/contact sheets before accumulating inline base64 payloads.
@@ -102,7 +131,7 @@ flowchart TD
 | :--- | :--- | :--- |
 | **可见同伴议会与盲审互证** | 单一模型容易顺着自身盲区自圆其说；普通并行改同一文件会互相覆盖 | 内置 6 类工程角色 + 5 类科研角色；支持 `blind: true` 跨家族盲审（自动排除作者所属模型家族）与 `writePaths` / `resources` 互斥写锁（`apps/server/src/mcp/toolkits/project/peerCollaboration.ts`） |
 | **侧边栏执行角色分组与自动折叠** | Swarm / 多智能体并发开启几十个子会话后，左侧项目树彻底没法看 | 自动识别顶层主控会话、活跃执行会话与已完结子代理；运行中紧凑聚合计数，完成后自动收起归档（`apps/web/src/components/sidebar/sidebarExecutionRoles.ts`） |
-| **多源订阅额度守卫与过期自愈** | 无人值守长跑把单一订阅烧到限流；或后台轮询休眠导致 >15 分钟旧读数误拒健康模型 | 派发前联合校验 5 小时与每周额度（预留 5% 安全底线）；发现读数过期时按需发起 5 秒合并式实时探测（`dispatchQuota.ts`、`AntigravityProvider.ts`） |
+| **多源订阅额度守卫与过期自愈** | 无人值守长跑把单一订阅烧到限流；或后台轮询休眠导致 >15 分钟旧读数误拒健康模型 | 派发前联合校验 5 小时与每周额度（Gemini 预留 5%，Codex 必须有最新的周额度读数）；读数过期时按需重新读取（`dispatchQuota.ts`） |
 | **24 MiB 内联媒体上限三层自愈** | Antigravity 每次请求重发历史图片/音频/PDF 的 base64，累计超 24 MiB 后整条会话报废 | 事前预算约束 + 事中累计体积预警轮换 + 触顶后自动携带纯文本上下文无缝切换新底层会话（`MediaBudgetRecoveryService.ts`、`AntigravityAcpSupport.ts`） |
 
 ---
@@ -117,13 +146,33 @@ If you only subscribe to **one or two providers** (for example, Codex + Claude o
 
 Each role entry specifies its preferred provider family, model tier, and fallback candidates. Adjusting that table lets every `t3_thread_launch` and `delegate_task` role resolve cleanly against your own installed CLIs.
 
+Claude roles currently expect a **Claude Pro** sign-in. For another Claude plan, change `isClaudeProSubscription` in `apps/server/src/mcp/dispatchQuota.ts`.
+Claude 角色目前只认 **Claude Pro** 登录。用其他 Claude 套餐时，改 `apps/server/src/mcp/dispatchQuota.ts` 里的 `isClaudeProSubscription`。
+
+### Codex credits / Codex 积分
+
+When the weekly Codex limit is used up, AgentCouncil stops sending new work to Codex. To let it continue on credits you already have, start the server with:
+
+Codex 周额度用完后，AgentCouncil 不再给 Codex 派新任务。想让它用你已有的积分继续，启动时加上：
+
+```bash
+AGENT_COUNCIL_ALLOW_CODEX_CREDITS=1 pnpm dev
+```
+
+```powershell
+$env:AGENT_COUNCIL_ALLOW_CODEX_CREDITS = "1"; pnpm dev
+```
+
+Credits are real money. They are used only after a fresh reading confirms that the weekly limit is reached, and AgentCouncil never buys any. A Codex chat you run yourself follows the settings of your own ChatGPT account.
+积分是真钱：只有最新读数确认周额度用完后才会用到，AgentCouncil 也不会替你购买。你自己直接开的 Codex 聊天，按你 ChatGPT 账户的设置走。
+
 ---
 
 ## Quickstart / 本地启动
 
 ### Prerequisites / 环境准备
 
-- **Node.js** `>= 24.12.0` and **pnpm** `>= 11` (or [`vp` / Vite+](https://viteplus.dev))
+- **Node.js** `26.13.1` and **pnpm** `12.14.0`, the versions pinned in `package.json` (or [`vp` / Vite+](https://viteplus.dev))
 - At least one supported coding agent CLI installed and authenticated on your machine:
   - **Codex CLI**: `codex login`
   - **Claude Code**: `claude auth login`
@@ -150,16 +199,20 @@ pnpm dev:desktop
 
 ```bash
 # Typecheck server & web packages
-pnpm --filter t3 typecheck
-pnpm --filter @t3tools/web typecheck
+pnpm exec vp run --filter t3 typecheck
+pnpm exec vp run --filter @t3tools/web typecheck
 
 # Run orchestration, quota guard, media recovery & sidebar role unit tests
 cd apps/server && pnpm exec vp test run \
   src/mcp/dispatchQuota.test.ts \
+  src/mcp/toolkits/project/boundedRouting.test.ts \
+  src/mcp/toolkits/project/peerRouting.test.ts \
   src/mcp/toolkits/project/peerCollaboration.test.ts \
   src/mcp/toolkits/project/peerSessions.test.ts \
   src/mcp/toolkits/project/handlers.test.ts \
+  src/orchestration-v2/ContextHandoffBudget.test.ts \
   src/orchestration-v2/MediaBudgetRecoveryService.test.ts \
+  src/provider/CoordinatorBudget.test.ts \
   src/provider/AntigravityProvider.test.ts \
   src/provider/acp/AntigravityAcpSupport.test.ts
 ```
