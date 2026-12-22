@@ -6,6 +6,7 @@ import {
   T3_CODE_ORCHESTRATION_INSTRUCTIONS,
   T3_CODE_ORCHESTRATION_SECTIONS,
   t3AcpPromptWithInstructions,
+  t3AcpSessionSystemInstructions,
   t3OrchestrationPrompt,
   t3OrchestrationSystemPrompt,
 } from "./orchestrationInstructions.ts";
@@ -138,5 +139,94 @@ describe("T3 device instructions", () => {
       "Again.",
     );
     assert.notInclude(t3AcpPromptWithInstructions({ prompt: "Hi.", state }), "## T3 Code devices");
+  });
+});
+
+describe("assigned leaf specialist diet and ACP single-append dedup", () => {
+  it("gives assigned leaf peers a compact specialist contract without coordinator dispatch bloat", () => {
+    const state = {
+      interactionMode: "default",
+      hasT3Mcp: true,
+      hasDeviceTools: false,
+      assignedLeaf: true,
+    } as const;
+    for (const leafText of [
+      t3OrchestrationSystemPrompt(true, false, { assignedLeaf: true }),
+      t3AcpSessionSystemInstructions({ assignedLeaf: true }),
+      t3AcpPromptWithInstructions({ prompt: "Verify equation 4.", state }),
+      t3OrchestrationPrompt({
+        prompt: "Verify equation 4.",
+        hasT3Mcp: true,
+        hasDeviceTools: false,
+        assignedLeaf: true,
+        orchestrationDelivered: false,
+        deviceInstructionsDelivered: false,
+      }),
+    ]) {
+      assert.ok(leafText);
+      assert.include(leafText, "## T3 Code assigned specialist");
+      assert.include(leafText, "writePaths");
+      assert.include(leafText, "PASS");
+      assert.include(leafText, "request_secret");
+      assert.include(leafText, "### Visuals and preview");
+      assert.notInclude(leafText, "Keep workstream stable");
+      assert.notInclude(leafText, "Automatic assignment budgets");
+      assert.notInclude(leafText, "t3_thread_launch");
+      assert.isBelow(new TextEncoder().encode(leafText).length, 3200);
+    }
+  });
+
+  it("omits duplicate orchestration blocks on ACP turns when the session system prompt already carries them", () => {
+    const state = { interactionMode: "default", hasT3Mcp: true, hasDeviceTools: false } as const;
+    const systemAppend = t3AcpSessionSystemInstructions({ assignedLeaf: false });
+    assert.include(systemAppend, "## T3 Code browser");
+    assert.include(systemAppend, "## T3 Code orchestration");
+    assert.include(systemAppend, "acp-mcp-call");
+
+    const firstTurn = t3AcpPromptWithInstructions({
+      prompt: "Hello",
+      state,
+      sessionCarriesOrchestration: true,
+    });
+    assert.include(firstTurn, "## T3 Code interaction mode: Default");
+    assert.notInclude(firstTurn, "## T3 Code orchestration");
+    assert.notInclude(firstTurn, "acp-mcp-call");
+
+    // Server restart resuming an existing session in Default mode injects 0 wrapper bytes.
+    assert.equal(
+      t3AcpPromptWithInstructions({
+        prompt: "A",
+        state,
+        sessionCarriesOrchestration: true,
+        resumedSession: true,
+      }),
+      "A",
+    );
+
+    // Switching to Plan mode or enabling device tools still delivers the delta.
+    const planTurn = t3AcpPromptWithInstructions({
+      prompt: "Plan this",
+      state: { ...state, interactionMode: "plan" },
+      sessionCarriesOrchestration: true,
+      resumedSession: true,
+    });
+    assert.include(planTurn, "## T3 Code interaction mode: Plan");
+    assert.notInclude(planTurn, "## T3 Code orchestration");
+
+    const deviceTurn = t3AcpPromptWithInstructions({
+      prompt: "Open simulator",
+      state: { ...state, hasDeviceTools: true },
+      previousState: state,
+      sessionCarriesOrchestration: true,
+    });
+    assert.include(deviceTurn, T3_CODE_DEVICE_TOOL_INSTRUCTIONS);
+    assert.notInclude(deviceTurn, "## T3 Code orchestration");
+  });
+
+  it("encodes L0/L1/L2 escalation tiers and the 1-round counterexample circuit breaker for coordinators", () => {
+    assert.include(T3_CODE_ORCHESTRATION_INSTRUCTIONS, "L0");
+    assert.include(T3_CODE_ORCHESTRATION_INSTRUCTIONS, "L1");
+    assert.include(T3_CODE_ORCHESTRATION_INSTRUCTIONS, "L2");
+    assert.include(T3_CODE_ORCHESTRATION_INSTRUCTIONS, "PASS");
   });
 });

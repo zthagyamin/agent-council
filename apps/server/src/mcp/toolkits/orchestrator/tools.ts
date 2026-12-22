@@ -84,7 +84,8 @@ const OrchestratorCapabilitiesTool = Tool.make("orchestrator_capabilities", {
   .annotate(Tool.Title, "Get orchestration capabilities")
   .annotate(Tool.Readonly, true)
   .annotate(Tool.Destructive, false)
-  .annotate(Tool.Idempotent, true);
+  .annotate(Tool.Idempotent, true)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromAssignedPeerThreads);
 
 const DelegateTaskTool = Tool.make("delegate_task", {
   description:
@@ -98,7 +99,7 @@ const DelegateTaskTool = Tool.make("delegate_task", {
   .annotate(Tool.Title, "Delegate a child task")
   .annotate(Tool.Destructive, true)
   .annotate(Tool.OpenWorld, true)
-  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromAssignedPeers);
 
 const TaskStatusTool = Tool.make("task_status", {
   description:
@@ -113,7 +114,7 @@ const TaskStatusTool = Tool.make("task_status", {
   .annotate(Tool.Readonly, false)
   .annotate(Tool.Destructive, false)
   .annotate(Tool.Idempotent, true)
-  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromAssignedPeers);
 
 const TaskCancelTool = Tool.make("task_cancel", {
   description:
@@ -126,7 +127,7 @@ const TaskCancelTool = Tool.make("task_cancel", {
 })
   .annotate(Tool.Title, "Cancel delegated task")
   .annotate(Tool.Destructive, true)
-  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromAssignedPeers);
 
 const WorkflowStopTool = Tool.make("t3_workflow_stop", {
   description:
@@ -178,7 +179,8 @@ const ScheduleTaskTool = Tool.make("schedule_task", {
 })
   .annotate(Tool.Title, "Schedule a task")
   .annotate(Tool.Destructive, true)
-  .annotate(Tool.OpenWorld, true);
+  .annotate(Tool.OpenWorld, true)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromAssignedPeerThreads);
 
 const ListScheduledTasksTool = Tool.make("list_scheduled_tasks", {
   parameters: OrchestratorMcpListScheduledTasksInput,
@@ -204,7 +206,8 @@ const DeleteScheduledTaskTool = Tool.make("delete_scheduled_task", {
   dependencies,
 })
   .annotate(Tool.Title, "Delete a scheduled task")
-  .annotate(Tool.Destructive, true);
+  .annotate(Tool.Destructive, true)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromAssignedPeerThreads);
 
 const RequestSecretTool = Tool.make("request_secret", {
   description:
@@ -233,7 +236,7 @@ const CreateThreadsTool = Tool.make("create_threads", {
   .annotate(Tool.Title, "Create T3 threads")
   .annotate(Tool.Destructive, true)
   .annotate(Tool.OpenWorld, true)
-  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromAssignedPeers);
 
 const ThreadListTool = Tool.make("t3_thread_list", {
   description:

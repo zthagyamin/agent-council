@@ -104,7 +104,7 @@ const toolHandlerServices = Layer.mergeAll(
 
 const utf8Bytes = (text: string) => Buffer.byteLength(text, "utf8");
 
-const claudeSystemAppend = () => {
+const claudeSystemAppend = (assignedLeaf = false) => {
   const { systemPrompt } = makeClaudeQueryOptions({
     modelSelection: {
       instanceId: ProviderInstanceId.make(CLAUDE_PROVIDER),
@@ -114,14 +114,20 @@ const claudeSystemAppend = () => {
     resume: false,
     cwd: null,
     mcpServers: { "t3-code": { type: "http", url: "http://127.0.0.1/mcp" } },
+    assignedLeaf,
   });
   return typeof systemPrompt === "object" && "append" in systemPrompt ? systemPrompt.append : "";
 };
 
-const codexAdditionalContext = () =>
+const codexAdditionalContext = (assignedLeaf = false) =>
   Object.values(
     buildCodexAdditionalContext(
-      { model: "gpt-6.1-sol", modelName: "GPT-6.1 Sol", reasoningEffort: "high" },
+      {
+        model: "gpt-6.1-sol",
+        modelName: "GPT-6.1 Sol",
+        reasoningEffort: "high",
+        assignedLeaf,
+      },
       { browser: true, device: true },
     ),
   )
@@ -171,5 +177,8 @@ it.effect("agent context matches the committed budget", () =>
       measured,
       "Set agentContextBudget.json to the measured values. Before you cut text to fit, run the evals that cover it (evals/README.md).",
     ).toEqual(budget);
+    // Assigned leaf peers omit the ~10.4 KB coordinator dispatch manual while keeping PR linking, browser, and device guidance.
+    expect(utf8Bytes(claudeSystemAppend(true))).toBeLessThan(4500);
+    expect(utf8Bytes(codexAdditionalContext(true))).toBeLessThan(6500);
   }).pipe(Effect.provide(layerAdvertisedTools)),
 );

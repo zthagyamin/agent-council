@@ -34,6 +34,8 @@ export interface McpThreadCaller {
   readonly providerInstanceId: ProviderInstanceId;
   /** A delegated child task; its parent owns the work it hands back. */
   readonly subagent?: boolean;
+  /** An MCP-assigned visible peer seat that has not been taken over by the user. */
+  readonly assignedPeer?: boolean;
 }
 
 export interface McpClientCaller {
@@ -200,6 +202,28 @@ export const hiddenFromSubagents = (): boolean => {
   const fiber = Fiber.getCurrent();
   const scope = fiber && Context.getOrUndefined(fiber.context, McpInvocationContext);
   return scope?.thread?.subagent !== true;
+};
+
+/**
+ * `McpSchema.EnabledWhen` for thread-bound coordinator tools (`delegate_task`, `create_threads`,
+ * etc.): hidden from outside clients AND from assigned peer threads ("Do not delegate from assigned peers").
+ */
+export const hiddenFromAssignedPeers = (): boolean => {
+  const fiber = Fiber.getCurrent();
+  const scope = fiber && Context.getOrUndefined(fiber.context, McpInvocationContext);
+  return (
+    scope === undefined || (scope.thread !== undefined && scope.thread.assignedPeer !== true)
+  );
+};
+
+/**
+ * `McpSchema.EnabledWhen` for coordinator tools that outside clients may also call
+ * (`t3_thread_launch`, `schedule_task`, etc.): hidden only when the caller is an assigned peer thread.
+ */
+export const hiddenFromAssignedPeerThreads = (): boolean => {
+  const fiber = Fiber.getCurrent();
+  const scope = fiber && Context.getOrUndefined(fiber.context, McpInvocationContext);
+  return scope?.thread?.assignedPeer !== true;
 };
 
 /**

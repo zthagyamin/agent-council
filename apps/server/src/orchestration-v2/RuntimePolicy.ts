@@ -1,4 +1,5 @@
 import {
+  isDelegatedAppThread,
   isRuntimeModeAbove,
   managedRuntimeModeCeilingMessage,
   ModelSelection,
@@ -72,6 +73,7 @@ export interface RuntimePolicyV2Shape {
   readonly resolve: (input: {
     readonly thread: OrchestrationV2AppThread;
     readonly modelSelection: ModelSelection;
+    readonly userTakenOver?: boolean | undefined;
   }) => Effect.Effect<ProviderAdapter.ProviderAdapterV2RuntimePolicy, RuntimePolicyV2Error>;
 }
 
@@ -101,6 +103,44 @@ export function isAdvisoryReadOnlyThread(
     thread.deliveryClaim?.advisory === true ||
     (thread.executionRole !== undefined && ADVISORY_READ_ONLY_ROLES.has(thread.executionRole))
   );
+}
+
+export interface AssignedPeerThreadCandidate
+  extends Pick<
+    OrchestrationV2AppThread,
+    "createdBy" | "lineage" | "delegatedFrom" | "executionRole" | "advisory"
+  > {
+  readonly deliveryClaim?: OrchestrationV2AppThread["deliveryClaim"];
+  readonly delivery?: unknown;
+  readonly latestUserAuthoredMessageAt?: unknown;
+  readonly userTakenOver?: boolean | undefined;
+}
+
+/**
+ * An MCP-assigned visible peer seat that has not been manually taken over by the user.
+ */
+export function isAssignedPeerThread(thread: AssignedPeerThreadCandidate): boolean {
+  if (
+    thread.createdBy !== "agent" ||
+    thread.userTakenOver === true ||
+    thread.latestUserAuthoredMessageAt != null ||
+    isDelegatedAppThread(thread)
+  ) {
+    return false;
+  }
+  return (
+    thread.executionRole !== undefined ||
+    thread.deliveryClaim !== undefined ||
+    thread.delivery !== undefined ||
+    thread.advisory === true
+  );
+}
+
+/**
+ * Any assigned leaf execution/advisory thread (delegated child/subagent or active assigned peer).
+ */
+export function isAssignedLeafThread(thread: AssignedPeerThreadCandidate): boolean {
+  return isDelegatedAppThread(thread) || isAssignedPeerThread(thread);
 }
 
 export function providerRuntimeMode(
@@ -224,6 +264,9 @@ export const layerFromProjectStore: Layer.Layer<
           cwd,
           ...(isAdvisoryReadOnlyThread({ ...input.thread, runtimeMode: resolvedRuntimeMode })
             ? { advisoryReadOnly: true }
+            : {}),
+          ...(isAssignedLeafThread({ ...input.thread, userTakenOver: input.userTakenOver })
+            ? { assignedLeaf: true }
             : {}),
           ...(maxRuntimeMode === undefined ? {} : { maxRuntimeMode }),
           ...(workspace === undefined || workspace.folders.length === 0 ? {} : { workspace }),

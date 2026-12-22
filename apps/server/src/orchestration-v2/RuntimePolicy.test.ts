@@ -291,6 +291,45 @@ it.layer(layerTest)("RuntimePolicyV2", (it) => {
         modelSelection,
       });
       assert.isUndefined(userUpgradedFullAccess.advisoryReadOnly);
+      assert.equal(userUpgradedFullAccess.assignedLeaf, true);
+      assert.isUndefined(userSupervised.assignedLeaf);
+      assert.equal(agentAdvisoryByClaim.assignedLeaf, true);
+      assert.equal(agentAdvisoryByRole.assignedLeaf, true);
+      assert.equal(agentExperiment.assignedLeaf, true);
+
+      const userTakenOverPeer = yield* policy.resolve({
+        thread: {
+          ...base,
+          createdBy: "agent",
+          creationSource: "mcp",
+          executionRole: "backend",
+        },
+        modelSelection,
+        userTakenOver: true,
+      });
+      assert.isUndefined(userTakenOverPeer.assignedLeaf);
+      const shellWithUserMessage = {
+        ...base,
+        createdBy: "agent" as const,
+        executionRole: "backend",
+        latestUserAuthoredMessageAt: now,
+      };
+      assert.isFalse(RuntimePolicy.isAssignedPeerThread(shellWithUserMessage));
+
+      const delegatedSubagent = yield* policy.resolve({
+        thread: {
+          ...base,
+          createdBy: "agent",
+          creationSource: "mcp",
+          lineage: {
+            ...base.lineage,
+            parentThreadId: ThreadId.make("thread:parent"),
+            relationshipToParent: "subagent",
+          },
+        },
+        modelSelection,
+      });
+      assert.equal(delegatedSubagent.assignedLeaf, true);
     }),
   );
 });

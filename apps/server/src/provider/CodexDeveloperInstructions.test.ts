@@ -70,6 +70,19 @@ describe("Codex orchestration context", () => {
     // The ACP terminal fallback is ACP-only; Codex agents never need it.
     NodeAssert.ok(!orchestration.includes("acp-mcp-call"));
   });
+
+  it("replaces the coordinator dispatch manual with the compact leaf contract when assignedLeaf is true", () => {
+    const context = buildCodexAdditionalContext({ model: "gpt-6.3-astra", assignedLeaf: true });
+    const orchestration = Object.entries(context)
+      .filter(([key]) => key.startsWith("t3_code_orchestration_"))
+      .map(([, entry]) => entry.value)
+      .join("\n");
+
+    NodeAssert.ok(orchestration.includes("## T3 Code assigned specialist"));
+    NodeAssert.ok(!orchestration.includes("t3_thread_launch"));
+    NodeAssert.ok(!orchestration.includes("Automatic assignment budgets"));
+    NodeAssert.ok(Buffer.byteLength(orchestration, "utf8") < 2500);
+  });
 });
 
 describe("Codex device context", () => {

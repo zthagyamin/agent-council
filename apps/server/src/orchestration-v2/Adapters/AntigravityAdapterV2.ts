@@ -16,6 +16,7 @@ import * as Scope from "effect/Scope";
 import * as EffectAcpErrors from "effect-acp/errors";
 
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
+import { t3AcpSessionSystemInstructions } from "@t3tools/provider-core/server/orchestrationInstructions";
 import { PULL_REQUEST_LINKING_INSTRUCTIONS } from "@t3tools/provider-core/server/runtimeInstructions";
 import type { AntigravityAuth } from "../../provider/AntigravityAuth.ts";
 import type * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
@@ -158,13 +159,25 @@ export function makeAntigravityAcpAdapterFlavor(
   const makeRuntime = Effect.fn("AntigravityAdapterV2.makeRuntime")(
     function* (input: AcpAdapterV2RuntimeInput) {
       const scope = yield* Scope.fork(yield* Effect.scope);
+      const hasT3Mcp =
+        input.mcpServers.length > 0 ||
+        (input.httpMcpServers?.length ?? 0) > 0 ||
+        (input.acpMcpServers?.length ?? 0) > 0 ||
+        Boolean(
+          input.processEnvironment?.T3_ACP_MCP_NODE || input.processEnvironment?.T3_ACP_MCP_CALL,
+        );
+      const sessionSystemPromptAppend = hasT3Mcp
+        ? `${PULL_REQUEST_LINKING_INSTRUCTIONS}\n\n${t3AcpSessionSystemInstructions({
+            assignedLeaf: input.runtimePolicy.assignedLeaf === true,
+          })}`
+        : PULL_REQUEST_LINKING_INSTRUCTIONS;
       const runtime = yield* options
         .withProcess(
           Scope.close(scope, Exit.void),
           options.makeRuntime({
             ...input,
             clientFileReads: true,
-            sessionSystemPromptAppend: PULL_REQUEST_LINKING_INSTRUCTIONS,
+            sessionSystemPromptAppend,
           }),
         )
         .pipe(Effect.provideService(Scope.Scope, scope));
@@ -232,6 +245,7 @@ export function makeAntigravityAcpAdapterFlavor(
     // Agents that advertise HTTP MCP skip the stdio bridge process; others keep stdio.
     mcpOverHttp: true,
     sessionCarriesPullRequestLinking: antigravityAppendsSystemPrompt,
+    sessionCarriesOrchestrationInstructions: antigravityAppendsSystemPrompt,
     makeRuntime,
     buildAttachmentPrompt: ({ text, attachments, resolveAttachmentPath, promptCapabilities }) =>
       buildAntigravityPrompt({

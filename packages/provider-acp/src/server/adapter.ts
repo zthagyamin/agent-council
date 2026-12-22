@@ -770,6 +770,13 @@ export interface AcpAdapterV2Flavor {
   readonly sessionCarriesPullRequestLinking?: (
     initializeResult: EffectAcpSchema.InitializeResponse,
   ) => boolean;
+  /**
+   * True when this session's native system prompt carries T3's static browser, orchestration,
+   * and ACP fallback instructions, so user turns only inject changed interaction/device deltas.
+   */
+  readonly sessionCarriesOrchestrationInstructions?: (
+    initializeResult: EffectAcpSchema.InitializeResponse,
+  ) => boolean;
 }
 
 /**
@@ -9351,6 +9358,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             interactionMode: turnInput.runtimePolicy.interactionMode,
             hasT3Mcp: mcpSession !== undefined,
             hasDeviceTools: mcpSession?.capabilities?.has("device") === true,
+            assignedLeaf: turnInput.runtimePolicy.assignedLeaf === true,
           } satisfies T3AcpInstructionState;
           const userText =
             flavor.rewriteUserText === undefined
@@ -9384,14 +9392,22 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             deliveredContext,
             isNativeSlashCommand,
           );
+          const sessionSetup = yield* Ref.get(activeSessionSetup);
+          const sessionCarriesOrchestration =
+            sessionSetup !== null &&
+            flavor.sessionCarriesOrchestrationInstructions?.(sessionSetup.initializeResult) ===
+              true;
+          const hasPersistedNativeTurns =
+            turnInput.nativeThreadHasTurns === true || turnInput.providerTurnOrdinal > 1;
           const text = t3AcpPromptWithInstructions({
             prompt: messageText,
             state: instructionState,
+            sessionCarriesOrchestration,
+            resumedSession: hasPersistedNativeTurns,
             ...(previousInstructionState === undefined || compactionMarker !== undefined
               ? {}
               : { previousState: previousInstructionState }),
           });
-          const sessionSetup = yield* Ref.get(activeSessionSetup);
           const runtimeInstructions = buildRuntimeInstructions({
             agentFeedback: instructionState.hasT3Mcp ? (turnInput.agentFeedback ?? "off") : "off",
             harness: flavor.runtimeHarness ?? driver,

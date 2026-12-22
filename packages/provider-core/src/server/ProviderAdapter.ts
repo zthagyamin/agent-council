@@ -74,6 +74,11 @@ export const ProviderAdapterV2RuntimePolicy = Schema.Struct({
    */
   advisoryReadOnly: Schema.optional(Schema.Boolean),
   /**
+   * Assigned peer or delegated child thread: receives the compact leaf specialist contract
+   * instead of the full coordinator dispatch manual.
+   */
+  assignedLeaf: Schema.optional(Schema.Boolean),
+  /**
    * The administrator's ceiling, when a managed policy sets one. `runtimeMode` is already under
    * it; adapters use it to refuse native mode choices a user makes beside T3 Code's own.
    */

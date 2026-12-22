@@ -77,6 +77,7 @@ import {
 } from "@t3tools/provider-core/server/subagentProjection";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
+import { isAssignedPeerThread } from "./RuntimePolicy.ts";
 
 const DEFAULT_IDLE_TIMEOUT_MS = 2 * 60 * 1000;
 // Without native resume, a released session comes back as a summary of the thread, so it stays longer.
@@ -639,9 +640,24 @@ export const layerWithOptions = (
                 if (Option.getOrElse(backgroundWait, () => false)) {
                   capabilities.add("background-wait");
                 }
-                const subagent = yield* projectionStore.getThread(threadId).pipe(
-                  Effect.map((thread) => thread.lineage.relationshipToParent === "subagent"),
-                  Effect.orElseSucceed(() => false),
+                const { subagent, assignedPeer } = yield* Effect.gen(function* () {
+                  const shell =
+                    typeof projectionStore.getThreadShell === "function"
+                      ? yield* projectionStore.getThreadShell(threadId)
+                      : null;
+                  if (shell !== null) {
+                    return {
+                      subagent: shell.lineage.relationshipToParent === "subagent",
+                      assignedPeer: isAssignedPeerThread(shell),
+                    };
+                  }
+                  const thread = yield* projectionStore.getThread(threadId);
+                  return {
+                    subagent: thread.lineage.relationshipToParent === "subagent",
+                    assignedPeer: isAssignedPeerThread(thread),
+                  };
+                }).pipe(
+                  Effect.orElseSucceed(() => ({ subagent: false, assignedPeer: false })),
                 );
                 const existing = yield* mcpSessions.read(threadId);
                 if (existing !== undefined) {
@@ -668,7 +684,8 @@ export const layerWithOptions = (
                     (Option.isNone(backgroundWait) ||
                       resolved.capabilities.has("background-wait") === backgroundWait.value) &&
                     // A credential issued while the lineage read failed is replaced once it works.
-                    (resolved.thread.subagent === true) === subagent
+                    (resolved.thread.subagent === true) === subagent &&
+                    (resolved.thread.assignedPeer === true) === assignedPeer
                   ) {
                     return { mcpCredentialId: existing.providerSessionId, issued: false };
                   }
@@ -681,6 +698,7 @@ export const layerWithOptions = (
                   browserToolsAvailable,
                   capabilities,
                   subagent,
+                  assignedPeer,
                 });
                 yield* mcpSessions.set({
                   ...credential.config,

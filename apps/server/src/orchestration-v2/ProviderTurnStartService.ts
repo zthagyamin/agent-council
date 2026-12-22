@@ -941,10 +941,14 @@ export const layer: Layer.Layer<
       });
       const { isCurrentAttemptInStatus } = runControls;
 
+      const userTakenOver = projection.messages.some(
+        (message) => message.role === "user" && message.createdBy === "user",
+      );
       const resolvedPolicy = yield* runtimePolicy
         .resolve({
           thread: projection.thread,
           modelSelection: run.modelSelection,
+          userTakenOver,
         })
         .pipe(Effect.result);
       if (resolvedPolicy._tag === "Failure") {

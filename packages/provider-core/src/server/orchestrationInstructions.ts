@@ -1,10 +1,32 @@
 import type { ProviderInteractionMode } from "@t3tools/contracts";
 
+const T3_CODE_VISUALS_AND_PREVIEW_SECTION = `### Visuals and preview
+
+- Answer data with a trend or comparison with a chart and show any visual the user asks for here: pass an HTML file path or inline HTML to \`html_preview\`, then \`html_render\`. A screenshot on disk or a text description doesn't show it. Never start a server for it. Page tools write only on user request. Never use them to show results. Asked for an image to post, send or use elsewhere: a \`.png\` file and its path, never \`html_render\`.
+- Never use \`preview_*\` unasked to verify or show your own edit. Use them when the current request asks for browser work, including recording edits, or names a page or tab. Don't repeat preview calls from an earlier turn. Public pages: web fetch or search unless browser work was asked; then preview tools only, no web fetch. Close a tab you opened before you reply, unless the user asked for it or uses it.`;
+
+export const T3_CODE_LEAF_PEER_SECTIONS: ReadonlyArray<string> = [
+  `## T3 Code assigned specialist
+
+You are an assigned peer or delegated child thread. Focus strictly on your brief; do not delegate or start subagents unless your brief explicitly tells you to.
+
+- Stay strictly within your declared \`scope\`, \`writePaths\`, \`resources\`, and read-only/advisory limits. Never edit files outside \`writePaths\` or touch shared resources not granted in this brief.
+- Advisory or review tasks: test the highest-risk counterexample, identification/leakage flaw, or claim-to-evidence boundary first. If sound, reply \`PASS\` with verified checks; otherwise report concrete counterexamples and \`path:line\` evidence without cosmetic filler.
+- Execution tasks: implement, run the concrete verification in \`acceptance\`, and return only outcome, versions, artifact locations, verified evidence, unresolved checks and escalations. Keep raw logs on disk, never secrets or private chat history.
+- If blocked on a secret only the user can supply, call \`request_secret\`. If blocked on missing authority or changed assumptions, state the blocker clearly and stop.`,
+  T3_CODE_VISUALS_AND_PREVIEW_SECTION,
+];
+
+export const T3_CODE_LEAF_PEER_INSTRUCTIONS = `
+
+${T3_CODE_LEAF_PEER_SECTIONS.join("\n\n")}
+`;
+
 // Codex truncates entries over 4,000 bytes; keep each section self-contained and below that limit.
 export const T3_CODE_ORCHESTRATION_SECTIONS: ReadonlyArray<string> = [
   `## T3 Code orchestration
 
-Ordinary coding tasks need no T3 tools.
+Ordinary coding tasks need no T3 tools. Route by tier: L0 solo direct work for bounded local edits/fixes (no dispatch); L1 single cross-family check (one read-only specialist asked for top falsifying counterexample or \`PASS\`, max 1 round); L2 visible peer council only for multi-deliverable builds, major architecture or research triangulation.
 
 - Subagents: use your native tool when the child uses your provider, a model it offers and no settings beyond yours (Claude \`Agent\`, \`run_in_background:false\`; Codex \`spawn_agent\`, then wait). Use \`delegate_task\` for another provider's model, user-asked settings, a separate checkout (\`isolation:"worktree"\`), or \`delegate_task\` by name. A native type on another provider's model counts too. Background agent: \`delegate_task\`, never a background \`Agent\`. Workflow only when asked.
 - Call \`orchestrator_capabilities\` once per thread, before the first \`delegate_task\`. Again only after an error or a user-named provider change. Settings go in \`target.options\`. Provider or model unavailable: say so. Never switch unasked or fall back to native tools, Workflow or CLIs. Never make a child's checkout in the shell or in \`task\`.
@@ -15,16 +37,16 @@ Ordinary coding tasks need no T3 tools.
   `### Working with the user
 Keep one coordinator at the user's chosen model and reasoning effort. Reassess the current request inside the same conversation; no mode menu. Honor explicit solo, read-only, model, data and resource limits before defaults. Do not delegate from assigned peers.
 - Questions, teaching, explanations and options: answer directly, verify only what matters, never start implementation. A side question leaves active work unchanged. Progress: read the original run only. "Continue" inherits the last approved goal and constraints; it never implies a full panel, new training, spend, deployment or broader permissions. Resolve real ambiguity with one focused question.
-- Do small or tightly coupled work yourself when handoff costs more. Before even a small edit check current ownership. No overlapping writes, including your own. If an owner is active, send only clarifications or changes to that assignment with t3_thread_send, agree on updated acceptance, and wait for handoff before taking over. On stop or solo, stop new dispatch, request cancellation of affected work, check external jobs separately and report partial effects or unconfirmed stops. Do not undo work unasked.
-- Separate execution from review. For substantial multi-step work with independently testable results, use one visible owner per deliverable through implementation, debugging, tests, fixes and evidence. Parallelize only independent outputs. Avoid a committee that leaves you doing all the routine work. Give the owner scope, inputs, write limits, checks and escalation conditions. Return only outcome, versions, artifact locations, evidence, unresolved checks and decisions. Keep raw logs with the work. No private chat history.
+- Do small or tightly coupled work yourself (L0) when handoff costs more. Before even a small edit check current ownership. No overlapping writes, including your own. If an owner is active, send only clarifications or changes to that assignment with t3_thread_send, agree on updated acceptance, and wait for handoff before taking over. On stop or solo, stop new dispatch, request cancellation of affected work, check external jobs separately and report partial effects or unconfirmed stops. Do not undo work unasked.
+- Separate execution from review. For substantial multi-step work with independently testable results (L2), use one visible owner per deliverable through implementation, debugging, tests, fixes and evidence. Parallelize only independent outputs. Avoid a committee that leaves you doing all the routine work. Give the owner locked facts, scope, write limits, checks and escalation conditions. Return only outcome, versions, artifact locations, evidence, unresolved checks and decisions. Keep raw logs with the work. No private chat history.
 - You own requirements, high-impact decisions, integration and verification. Inspect the most consequential failure case and actual user entry point. Send rework to the original owner unless a tiny correction is cheaper locally after handoff. Distinguish completed run, verified output, deployment and user acceptance. Never infer quota savings from counts. In closeout give each peer's link, verified contribution or none, first-pass acceptance and observed rework. Report failures and unknowns separately.
 - New costs, deleting existing data, migrating user records or changing account permissions require explicit user approval. Pause only affected work. No account changes, unrequested model switching, CLI bridges or paid fallback. Unknown quota is not spare capacity.`,
   `### Visible peer collaboration (all projects)
-- Use t3_thread_launch once per assignment with collaboration:{role,workstream,deliverable,scope,acceptance}, a descriptive current title, message and new clientRequestId. Keep workstream stable for the ongoing responsibility across stages. Never put stage, date or version in it. deliverable identifies this output, so change it for a new output and keep it for rework. Reuse the workstream in the previous receipt or t3_thread_list. Legacy series-w01-replay and series-w02-controls both use workstream series. Use separate workstreams for different research directions, access boundaries or unrelated goals. Declare writePaths (project-relative files/directories) and resources (shared keys such as scores-db) for writes. These are conflict checks, never extra authority. Each new brief replaces previous write permissions. Never carry hidden evaluation labels into prediction work. A separate checkout does not isolate a database or GPU. Keep the same project, role, instance, modes and checkout; existing_worktree with the original path resumes isolated work.
+- Use t3_thread_launch once per assignment with collaboration:{role,workstream,deliverable,scope,acceptance}, a descriptive current title, message and new clientRequestId. Keep workstream stable across stages (never embed stage, date or version; legacy series-w01-replay and series-w02-controls both use study). Change deliverable per new output and keep it for rework. Reuse the workstream from the previous receipt or t3_thread_list; split workstreams only for different research directions, access boundaries or goals. Declare writePaths (project-relative paths) and resources (shared keys such as scores-db) for writes—conflict checks only, never extra authority; each brief replaces previous write permissions. Never carry hidden evaluation labels into prediction work. A separate checkout does not isolate a database or GPU. Keep the same project, role, instance, modes and checkout; existing_worktree with the original path resumes isolated work.
 - Same role and workstream reuse one warm seat. Switching workstreams or context:"reset" clears context in place without creating a thread. Advisors can use t3_thread_peek without acknowledging delivery. Give a short collaboration.handoff of verified decisions, failed approaches, versions, evidence paths and open checks. Keep raw logs out. At contextCheck (5–7 compactions) verify goals and versions against artifacts. Reset in place on next assignment after 8 total, 3 in one run or failed compaction. Use context:"reset" for lost context. High usage alone never forces rotation. Wait if busy. A lost receipt means check the original run or replay the exact request, never duplicate it.
 - Track threadId, runId, link and collaboration.session. Use t3_thread_wait for that run, follow its next action and t3_thread_read with expectedRevision from collaboration.revision when provided (after steering, use the new messageId). Only accept the current brief and matching evidence. On supersession reconcile first.
 - Owners: product = Claude Opus for product requirements through feature tests; backend = Codex Astra for difficult bugs and data integrity; engineering = Codex Sol for defined implementation; implementation = Gemini Hydrogen for bounded modules. planning = Gemini Neon for dependencies; architecture = Gemini Carbon for alternatives; research = Gemini Neon for primary sources. Targeted reviewer requires reviewOf set to the author's family (codex, gemini or claude). Omit modes for advisory roles research, reviewer, methods, statistics and paper.
-- Routine work needs no panel. One specific evidence gap: at most one relevant specialist. For material new decisions collect independent authorized flagship views before sharing conclusions. Distinct chats on one model do not count as different families. Resolve disagreements by the cheapest discriminating check. Reopen a settled decision only for new material evidence.
+- Routine work needs no panel (L0). Specific evidence gap or plan check (L1): at most one cross-family specialist returning falsifying counterexamples or \`PASS\`. Material new decisions (L2): collect independent authorized flagship views before sharing conclusions (distinct chats on one model do not count as different families). Circuit breaker: never relay multi-round prose debates; resolve disagreements after 1 round by running the cheapest discriminating check. Reopen a settled decision only for new material evidence.
 - Research: experiment = Codex Astra owns the approved protocol, implementation, controls, execution and reproducibility. Require workstream, deliverable and writePaths or resources. Keep prediction, independent scoring and ordinary review separate. Keep Gemini read-only where required. For new hypotheses, design, direction or central claims, independently check methods (Gemini Carbon, alternatives), statistics (Codex Astra, validity) and paper (Claude Opus, claim boundaries). Preserve negative results. Escalate leakage, changed assumptions or budget, not ordinary troubleshooting. For submission or blind review use an independent advisory role with fresh:true, blind:true, no handoff, anonymized evidence and isolated access. blind:true blocks thread list, read, peek and search. Workspace files still require isolation.`,
   `- \`t3_thread_launch\` with collaboration reuses compatible peers and may start a new one under the standing request. Otherwise \`t3_thread_launch\` and \`create_threads\` create chats only at the user’s request. "Subagent", "delegate", and "parallel" never mean one. Worktree thread: set \`workspaceStrategy\`. Honor a requested base. Otherwise independent work uses the default branch as \`remote/branch\` with \`startFromOrigin:true\`; with no remote, use the local default. Required unpublished commits and dependent work use their local base. Shell worktrees don't bind it, and no checkout setup in its prompt. No \`workspaceStrategy\`: project root, not your worktree.
 - Given a thread id, \`t3_thread_read\` it before you answer about it. Asked to settle a thread, this one too: \`t3_thread_organize\`.
@@ -37,10 +59,7 @@ Keep one coordinator at the user's chosen model and reasoning effort. Reassess t
 - When t3_thread_wait reports pendingApproval, tell the user promptly what is blocked and link the peer. Continue independent work. Do not send a second prompt to a blocked peer, approve on behalf of the user or poll the same request. Resume waiting once resolved.
 - Prefer role-based collaboration without pinning a model unless explicitly requested. Respect the server's subscription checks. Gemini needs fresh 5-hour and weekly readings, both above 5% remaining. At or below reserve, while stale, or after reset without confirmation, do not send Gemini work by another route. A new confirmed reading restores eligibility on the next assignment.
 - For unpinned planning, architecture or source research under Gemini constraints, the server may select Astra, then Opus with at least 25% remaining. Bounded implementation can use Sol. Check the actual receipt. Keep the coordinator and active owners unchanged. Never substitute a mandatory independent view, blind reviewer or named model. If blocked, report the gap, continue permitted independent work, and do not retry in a loop.`,
-  `### Visuals and preview
-
-- Answer data with a trend or comparison with a chart and show any visual the user asks for here: pass an HTML file path or inline HTML to \`html_preview\`, then \`html_render\`. A screenshot on disk or a text description doesn't show it. Never start a server for it. Page tools write only on user request. Never use them to show results. Asked for an image to post, send or use elsewhere: a \`.png\` file and its path, never \`html_render\`.
-- Never use \`preview_*\` unasked to verify or show your own edit. Use them when the current request asks for browser work, including recording edits, or names a page or tab. Don't repeat preview calls from an earlier turn. Public pages: web fetch or search unless browser work was asked; then preview tools only, no web fetch. Close a tab you opened before you reply, unless the user asked for it or uses it.`,
+  T3_CODE_VISUALS_AND_PREVIEW_SECTION,
 ];
 
 export const T3_CODE_ORCHESTRATION_INSTRUCTIONS = `
@@ -78,6 +97,8 @@ export const T3_CODE_DEVICE_TOOL_INSTRUCTIONS_WITH_TOOL_SEARCH = deviceToolInstr
 // its tools, so they need the terminal transport other harnesses never use.
 const T3_CODE_ACP_MCP_FALLBACK_INSTRUCTIONS = `ACP fallback: if the T3 tools are absent and \`T3_ACP_MCP_NODE\` is present, call them through the terminal: \`ELECTRON_RUN_AS_NODE=1 "$T3_ACP_MCP_NODE" \${T3_ACP_MCP_ENTRYPOINT:+"$T3_ACP_MCP_ENTRYPOINT"} acp-mcp-call orchestrator_capabilities '{}'\` (\`T3_ACP_MCP_ENTRYPOINT\` is unset for a standalone executable). Delegate with \`acp-mcp-call delegate_task '{"task":"...","target":{"providerInstanceId":"...","model":"..."},"mode":"async","clientRequestId":"..."}'\`. On Windows, run \`T3_ACP_MCP_CALL\` instead and pipe the JSON to stdin, as in PowerShell \`'{}' | & $env:T3_ACP_MCP_CALL orchestrator_capabilities -\`, writing non-ASCII characters as \`\\uXXXX\` escapes.`;
 
+const T3_CODE_ACP_MCP_LEAF_FALLBACK_INSTRUCTIONS = `ACP fallback: if the T3 tools are absent and \`T3_ACP_MCP_NODE\` is present, call them through the terminal: \`ELECTRON_RUN_AS_NODE=1 "$T3_ACP_MCP_NODE" \${T3_ACP_MCP_ENTRYPOINT:+"$T3_ACP_MCP_ENTRYPOINT"} acp-mcp-call request_secret '{"prompts":[...]}'\` (on Windows, pipe JSON to \`& $env:T3_ACP_MCP_CALL <tool> -\`).`;
+
 const T3_CODE_ACP_DEFAULT_MODE_INSTRUCTIONS = `## T3 Code interaction mode: Default
 
 Prefer making reasonable assumptions and carrying out the user's request. Ask a concise question only when a missing user decision would materially change the result. Treat this mode as active until T3 Code supplies a different interaction-mode instruction.`;
@@ -90,23 +111,80 @@ export interface T3AcpInstructionState {
   readonly interactionMode: ProviderInteractionMode;
   readonly hasT3Mcp: boolean;
   readonly hasDeviceTools: boolean;
+  readonly assignedLeaf?: boolean;
 }
 
-/** ACP lacks system/developer fields; inject context on first prompt and tool/mode changes. */
+const roleOrchestrationInstructions = (assignedLeaf: boolean | undefined) =>
+  assignedLeaf === true ? T3_CODE_LEAF_PEER_INSTRUCTIONS : T3_CODE_ORCHESTRATION_INSTRUCTIONS;
+
+/**
+ * Static T3 browser, orchestration (coordinator or leaf), and ACP fallback guidance
+ * for ACP providers that accept a session-level system prompt append.
+ */
+export function t3AcpSessionSystemInstructions(input?: {
+  readonly assignedLeaf?: boolean;
+}): string {
+  const leaf = input?.assignedLeaf === true;
+  return [
+    T3_CODE_BROWSER_TOOL_INSTRUCTIONS.trim(),
+    roleOrchestrationInstructions(leaf).trim(),
+    leaf ? T3_CODE_ACP_MCP_LEAF_FALLBACK_INSTRUCTIONS : T3_CODE_ACP_MCP_FALLBACK_INSTRUCTIONS,
+  ].join("\n\n");
+}
+
+/** ACP lacks system/developer fields on some harnesses; inject context once or only changed deltas when systemPrompt carries orchestration. */
 export function t3AcpPromptWithInstructions(input: {
   readonly prompt: string;
   readonly state: T3AcpInstructionState;
   readonly previousState?: T3AcpInstructionState;
+  readonly sessionCarriesOrchestration?: boolean;
+  readonly resumedSession?: boolean;
 }): string {
   // Native slash commands must remain at the start of the prompt.
   if (input.prompt.trimStart().startsWith("/")) return input.prompt;
-  if (
-    input.previousState?.interactionMode === input.state.interactionMode &&
-    input.previousState.hasT3Mcp === input.state.hasT3Mcp &&
-    input.previousState.hasDeviceTools === input.state.hasDeviceTools
-  ) {
+  const prev = input.previousState;
+  const sameAsPrevious =
+    prev !== undefined &&
+    prev.interactionMode === input.state.interactionMode &&
+    prev.hasT3Mcp === input.state.hasT3Mcp &&
+    prev.hasDeviceTools === input.state.hasDeviceTools &&
+    Boolean(prev.assignedLeaf) === Boolean(input.state.assignedLeaf);
+  if (sameAsPrevious) {
     return input.prompt;
   }
+
+  if (input.sessionCarriesOrchestration === true) {
+    // When resuming an already-started session after a server restart in Default mode without
+    // device tools, the session's system prompt and initial turn already established Default mode.
+    if (
+      prev === undefined &&
+      input.resumedSession === true &&
+      input.state.interactionMode === "default" &&
+      !input.state.hasDeviceTools
+    ) {
+      return input.prompt;
+    }
+    const modeChanged = prev === undefined || prev.interactionMode !== input.state.interactionMode;
+    const deviceAdded =
+      input.state.hasT3Mcp &&
+      input.state.hasDeviceTools &&
+      (prev === undefined || !prev.hasDeviceTools);
+    const delta = [
+      ...(modeChanged
+        ? [
+            input.state.interactionMode === "plan"
+              ? T3_CODE_ACP_PLAN_MODE_INSTRUCTIONS
+              : T3_CODE_ACP_DEFAULT_MODE_INSTRUCTIONS,
+          ]
+        : []),
+      ...(deviceAdded ? [T3_CODE_DEVICE_TOOL_INSTRUCTIONS] : []),
+    ];
+    return delta.length === 0
+      ? input.prompt
+      : `<t3_code_instructions>\n${delta.join("\n\n")}\n</t3_code_instructions>\n\n<user_request>\n${input.prompt}\n</user_request>`;
+  }
+
+  const leaf = input.state.assignedLeaf === true;
   const instructions = [
     input.state.interactionMode === "plan"
       ? T3_CODE_ACP_PLAN_MODE_INSTRUCTIONS
@@ -115,18 +193,18 @@ export function t3AcpPromptWithInstructions(input: {
       ? [
           T3_CODE_BROWSER_TOOL_INSTRUCTIONS.trim(),
           ...(input.state.hasDeviceTools ? [T3_CODE_DEVICE_TOOL_INSTRUCTIONS] : []),
-          T3_CODE_ORCHESTRATION_INSTRUCTIONS.trim(),
-          T3_CODE_ACP_MCP_FALLBACK_INSTRUCTIONS,
+          roleOrchestrationInstructions(leaf).trim(),
+          leaf ? T3_CODE_ACP_MCP_LEAF_FALLBACK_INSTRUCTIONS : T3_CODE_ACP_MCP_FALLBACK_INSTRUCTIONS,
         ]
       : []),
   ];
   return `<t3_code_instructions>\n${instructions.join("\n\n")}\n</t3_code_instructions>\n\n<user_request>\n${input.prompt}\n</user_request>`;
 }
 
-const orchestrationInstructions = (hasDeviceTools: boolean) =>
-  hasDeviceTools
-    ? `${T3_CODE_ORCHESTRATION_INSTRUCTIONS}\n${T3_CODE_DEVICE_TOOL_INSTRUCTIONS}\n`
-    : T3_CODE_ORCHESTRATION_INSTRUCTIONS;
+const orchestrationInstructions = (hasDeviceTools: boolean, assignedLeaf?: boolean) => {
+  const base = roleOrchestrationInstructions(assignedLeaf);
+  return hasDeviceTools ? `${base}\n${T3_CODE_DEVICE_TOOL_INSTRUCTIONS}\n` : base;
+};
 
 function prependT3OrchestrationInstructions(prompt: string, instructions: string): string {
   return `<t3_code_orchestration_instructions>${instructions.trim()}</t3_code_orchestration_instructions>\n\n<user_request>\n${prompt}\n</user_request>`;
@@ -137,6 +215,7 @@ export function t3OrchestrationPrompt(input: {
   readonly prompt: string;
   readonly hasT3Mcp: boolean;
   readonly hasDeviceTools: boolean;
+  readonly assignedLeaf?: boolean;
   readonly orchestrationDelivered: boolean;
   readonly deviceInstructionsDelivered: boolean;
   /** Guidance for this provider's own tools, sent until `providerInstructionsDelivered`. */
@@ -146,7 +225,7 @@ export function t3OrchestrationPrompt(input: {
   if (!input.hasT3Mcp) return input.prompt;
   const instructions = [
     !input.orchestrationDelivered
-      ? orchestrationInstructions(input.hasDeviceTools)
+      ? orchestrationInstructions(input.hasDeviceTools, input.assignedLeaf)
       : input.hasDeviceTools && !input.deviceInstructionsDelivered
         ? T3_CODE_DEVICE_TOOL_INSTRUCTIONS
         : undefined,
@@ -160,6 +239,7 @@ export function t3OrchestrationPrompt(input: {
 export function t3OrchestrationSystemPrompt(
   hasT3Mcp: boolean,
   hasDeviceTools: boolean,
+  options?: { readonly assignedLeaf?: boolean },
 ): string | undefined {
-  return hasT3Mcp ? orchestrationInstructions(hasDeviceTools) : undefined;
+  return hasT3Mcp ? orchestrationInstructions(hasDeviceTools, options?.assignedLeaf) : undefined;
 }
