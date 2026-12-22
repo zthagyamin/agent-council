@@ -5,6 +5,7 @@ import * as ThreadIssueService from "../orchestration-v2/ThreadIssueService.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as ThreadSearch from "../orchestration-v2/ThreadSearch.ts";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
+import { setCoordinatorHint } from "../provider/coordinatorPacing.ts";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as AnalyticsService from "../telemetry/AnalyticsService.ts";
 import * as GitWorkflowService from "../git/GitWorkflowService.ts";
@@ -319,7 +320,7 @@ it.effect("rejects a metadata-only response when the screenshot is saved", () =>
   ).pipe(Effect.provide(layerTest)),
 );
 
-const layerRecordingTools = (calls: Array<unknown>) => {
+const layerRecordingTools = (calls: Array<unknown>, waitSuccess = false) => {
   const RecordingToolkit = Toolkit.make(
     OrchestratorToolkit.tools.delegate_task,
     OrchestratorToolkit.tools.t3_thread_list,
@@ -344,7 +345,14 @@ const layerRecordingTools = (calls: Array<unknown>) => {
       delegate_task: record,
       t3_thread_list: record,
       t3_thread_read: record,
-      t3_thread_wait: record,
+      t3_thread_wait: waitSuccess
+        ? McpToolAccess.reads((params) =>
+            Effect.sync(() => {
+              calls.push(params);
+              return { threadId, runId: null, status: "idle" as const, timedOut: false };
+            }),
+          )
+        : record,
       t3_project_list: record,
       t3_project_update: record,
       t3_queue: record,
@@ -675,6 +683,38 @@ it.effect("rejects a hand-registered tool's undeclared argument before asking th
       ]);
     }),
   ).pipe(Effect.provide(layerTest)),
+);
+
+it.effect(
+  "delivers one controller checkpoint with an existing tool response and preserves its result",
+  () => {
+    const calls: unknown[] = [];
+    const layer = layerRecordingTools(calls, true).pipe(
+      Layer.provideMerge(McpProviderSessions.layer),
+    );
+    return Effect.gen(function* () {
+      const sessions = yield* McpProviderSessions.McpProviderSessions;
+      const session = {
+        ...invocation.thread,
+        environmentId,
+        endpoint: "http://localhost",
+        authorizationHeader: "test",
+        browserToolsAvailable: false,
+      };
+      yield* sessions.set(session);
+      setCoordinatorHint(session, {}, true);
+      const bad = yield* callTool("t3_thread_read", { threadId });
+      expect(bad.isError).toBe(true);
+      const answer = yield* callTool("t3_thread_wait", { threadId });
+      const next = yield* callTool("t3_thread_wait", { threadId });
+      expect(answer.structuredContent).toEqual(next.structuredContent);
+      expect(answer.content).toEqual([
+        ...next.content,
+        { type: "text", text: expect.stringContaining("unchanged") },
+      ]);
+      expect(calls).toHaveLength(3);
+    }).pipe(Effect.provide(layer));
+  },
 );
 
 it.effect("decodes null optional arguments the way it decodes omitted ones", () => {
@@ -2069,9 +2109,8 @@ it.effect("hides coordinator dispatch and scheduling tools from assigned peer th
             }),
             NodeSqliteClient.layer({ filename: ":memory:" }),
             ServerConfig.layerTest(process.cwd(), { prefix: "t3-mcp-peer-tools-" }),
-            NodeServices.layer,
             NodeCrypto.layer,
-          ),
+          ).pipe(Layer.provideMerge(NodeServices.layer)),
         ),
       );
       yield* HttpRouter.serve(serverLayer, { disableListenLog: true, disableLogger: true }).pipe(

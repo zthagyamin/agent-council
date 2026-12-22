@@ -174,13 +174,12 @@ export const OrchestratorMcpDeliveryFields = {
   workstream: Schema.optional(
     DeliveryKey.annotate({
       description:
-        "Topic or ongoing responsibility key, e.g. csv-export. Same workstream continues warm context; switching workstream on an idle role seat cleanly resets context in place without spawning a duplicate thread. Requires deliverable.",
+        "Stable topic key. Same topic resumes the role, switching resets in place. Requires deliverable.",
     }),
   ),
   deliverable: Schema.optional(
     DeliveryKey.annotate({
-      description:
-        "Current outcome key, e.g. export-validation. Keep for rework; change for a new output.",
+      description: "Output key. Keep for rework, change for new output.",
     }),
   ),
   writePaths: Schema.optional(
@@ -188,13 +187,12 @@ export const OrchestratorMcpDeliveryFields = {
       .check(Schema.isMinLength(1), Schema.isMaxLength(24))
       .annotate({
         description:
-          "Exclusive project-relative files or directories. Use /, no globs. Requires deliverable. Omit for advice.",
+          "Exclusive project paths (/ only, no globs). Needs deliverable. Omit for advice.",
       }),
   ),
   resources: Schema.optional(
     Schema.Array(DeliveryKey).check(Schema.isMinLength(1), Schema.isMaxLength(12)).annotate({
-      description:
-        "Exclusive shared resource keys across checkouts, e.g. scoring-db. No secrets. Requires deliverable.",
+      description: "Cross-checkout resource keys. No secrets. Needs deliverable.",
     }),
   ),
 };
@@ -209,14 +207,13 @@ export const OrchestratorMcpDelegateTaskInput = Schema.Struct({
   role: Schema.optional(OrchestratorMcpTaskRole),
   context: Schema.optional(
     Schema.Literals(["continue", "reset"]).annotate({
-      description:
-        "Default 'continue' keeps warm context for the same workstream; 'reset' starts a clean zero-history context inside the same idle role seat without creating a new thread.",
+      description: "Continue same workstream by default. Reset clears history in the idle seat.",
     }),
   ),
   fresh: Schema.optional(
     Schema.Boolean.annotate({
       description:
-        "On an idle role seat, resets context in place inside the same seat. Only creates a separate temporary thread when the seat is busy and needs parallel work.",
+        "Reset an idle seat in place. Only a busy seat creates a temporary parallel thread.",
     }),
   ),
   isolation: Schema.optional(
@@ -580,6 +577,7 @@ export const OrchestratorMcpThreadRun = Schema.Struct({
 export type OrchestratorMcpThreadRun = typeof OrchestratorMcpThreadRun.Type;
 
 export const OrchestratorMcpThreadTimelineItem = Schema.Struct({
+  intermediate: Schema.optionalKey(Schema.Literal(true)),
   position: NonNegativeInt,
   visibility: Schema.Literals(["local", "inherited", "synthetic"]),
   sourceThreadId: ThreadId,
@@ -653,6 +651,14 @@ export const OrchestratorMcpThreadWaitInput = Schema.Struct({
   environmentId: OrchestratorMcpEnvironmentTarget,
   threadId: ThreadId,
   runId: Schema.optional(RunId),
+  alsoWaitFor: Schema.optional(
+    Schema.Array(Schema.Struct({ threadId: ThreadId, runId: RunId }))
+      .check(Schema.isMaxLength(4))
+      .annotate({
+        description:
+          "Up to 4 more visible peers in this project. Include primary runId. Check returned IDs.",
+      }),
+  ),
   timeoutMs: Schema.optional(
     Schema.Finite.annotate({
       description: "Only for a quick look. From 90000 it waits as long as your client allows.",
@@ -674,6 +680,10 @@ export const OrchestratorMcpThreadWaitInput = Schema.Struct({
 export type OrchestratorMcpThreadWaitInput = typeof OrchestratorMcpThreadWaitInput.Type;
 
 export const OrchestratorMcpThreadWaitResult = Schema.Struct({
+  /** An intact peer answer, already read with the same revision guard as thread_read. */
+  peerReply: Schema.optionalKey(
+    Schema.Struct({ revision: MessageId, messageId: MessageId, text: Schema.String }),
+  ),
   pendingApproval: Schema.optionalKey(
     Schema.Struct({
       requestId: RuntimeRequestId,

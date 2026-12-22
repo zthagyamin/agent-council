@@ -22,12 +22,13 @@ export type SidebarExecutionRole = (typeof roleOrder)[number];
 
 export const TEAM_IDLE_DECAY_MS = 72 * 60 * 60 * 1000;
 
-// One seat per role and checkout; reviewers also split by model family so independent
-// views stay visible. Workstream, model version, options and branch never add a seat.
+// Match server seats, including independent experiment lanes and reviewer families.
 export function teamSeat(thread: {
   readonly source: object & {
     readonly advisory?: true;
-    readonly delivery?: { readonly isolated?: true; readonly blind?: true } | undefined;
+    readonly delivery?:
+      | { readonly isolated?: true; readonly blind?: true; readonly experimentLane?: string }
+      | undefined;
   };
   readonly providerInstanceId: string;
   readonly modelSelection: { readonly model: string };
@@ -46,7 +47,7 @@ export function teamSeat(thread: {
     role === "reviewer"
       ? peerModelFamily(thread.providerInstanceId, thread.modelSelection.model)
       : "";
-  return JSON.stringify([role, family, thread.worktreePath ?? ""]);
+  return JSON.stringify([role, family, thread.worktreePath ?? "", delivery?.experimentLane ?? ""]);
 }
 
 // Pick a representative before checking availability: a failed replacement must not
@@ -209,6 +210,34 @@ export function groupSidebarTasks<T>(
     : result;
 }
 
+export const LOOSE_IDLE_PREVIEW_COUNT = 5;
+
+// Rows without a role seat (older launches, hand-filed or configured members) have no newer
+// generation to replace them, so a long-lived controller would list every one it ever ran.
+export function looseIdleOverflow<T>(
+  threads: readonly T[],
+  options: {
+    keyOf: (thread: T) => string;
+    isLoose: (thread: T) => boolean;
+    keepVisible: (thread: T) => boolean;
+    updatedAt: (thread: T) => number;
+    manualOrder: boolean;
+  },
+): ReadonlySet<string> {
+  const { keyOf, isLoose, keepVisible, updatedAt, manualOrder } = options;
+  const idle = threads.filter((thread) => isLoose(thread) && !keepVisible(thread));
+  if (idle.length <= LOOSE_IDLE_PREVIEW_COUNT) return new Set();
+  const overflow = new Set(idle.map(keyOf));
+  const recent = idle.toSorted((a, b) => updatedAt(b) - updatedAt(a));
+  // A hand-sorted list keeps its top rows, and fresh results still surface.
+  for (const thread of [
+    ...recent.slice(0, LOOSE_IDLE_PREVIEW_COUNT),
+    ...(manualOrder ? idle.slice(0, LOOSE_IDLE_PREVIEW_COUNT) : []),
+  ])
+    overflow.delete(keyOf(thread));
+  return overflow;
+}
+
 export function foldSidebarSubagents<T>(
   entries: readonly SidebarExecutionRoleEntry<T>[],
   options: {
@@ -216,6 +245,7 @@ export function foldSidebarSubagents<T>(
     priority: (thread: T) => number;
     updatedAt: (thread: T) => number;
     subagents: ReadonlySet<string>;
+    manualOrder?: boolean;
   },
 ): ExecutionEntry<T>[] {
   if (!options.subagents.size) return [...entries];
@@ -233,7 +263,7 @@ export function foldSidebarSubagents<T>(
     kept.push(entry);
   }
   if (!history.length) return kept;
-  history.sort((a, b) => options.updatedAt(b) - options.updatedAt(a));
+  if (!options.manualOrder) history.sort((a, b) => options.updatedAt(b) - options.updatedAt(a));
   return [...kept, { kind: "tasks", current: [], history }];
 }
 

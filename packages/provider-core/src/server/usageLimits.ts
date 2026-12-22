@@ -85,7 +85,12 @@ export function applyUsageLimitsUpdate(input: {
     ...makeUsageLimits({ checkedAt: input.checkedAt, windows: merged.values() }),
     ...(previous?.resetCredits !== undefined ? { resetCredits: previous.resetCredits } : {}),
     ...(previous?.zeroSpendCap ? { zeroSpendCap: true } : {}),
-    ...(previous?.creditsAvailable ? { creditsAvailable: true } : {}),
+    ...(previous?.creditsAvailable
+      ? {
+          creditsAvailable: true,
+          creditsCheckedAt: previous.creditsCheckedAt ?? previous.checkedAt,
+        }
+      : {}),
     ...(unavailable !== undefined ? { unavailable } : {}),
   };
 }
@@ -117,6 +122,8 @@ export function resolveUsageLimitsAfterProbe(input: {
 }): ServerProviderUsageLimits | undefined {
   const { published, probed } = input;
   if (probed?.unavailable?.reason === "probeFailed" && published && !published.unavailable) {
+    if (published.creditsAvailable)
+      return { ...published, creditsAvailable: false, unavailable: probed.unavailable };
     return published;
   }
   if (
@@ -126,7 +133,14 @@ export function resolveUsageLimitsAfterProbe(input: {
     !probed.unavailable &&
     Date.parse(published.checkedAt) > Date.parse(probed.checkedAt)
   ) {
-    return { ...probed, checkedAt: published.checkedAt, windows: published.windows };
+    return {
+      ...probed,
+      checkedAt: published.checkedAt,
+      windows: published.windows,
+      ...(probed.creditsAvailable
+        ? { creditsCheckedAt: probed.creditsCheckedAt ?? probed.checkedAt }
+        : {}),
+    };
   }
   return probed;
 }

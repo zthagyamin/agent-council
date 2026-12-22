@@ -527,6 +527,9 @@ export function peerModelFamily(
   return p || "unknown";
 }
 
+export const ExperimentLane = Schema.Literals(["prediction", "scoring", "analysis"]);
+export const PeerReviewKind = Schema.Literals(["verification", "editorial"]);
+export const ReviewAuthorFamily = Schema.Literals(["codex", "gemini", "claude"]);
 export const DeliverySummary = Schema.Struct({
   workstream: Schema.optionalKey(DeliveryKey),
   deliverable: DeliveryKey,
@@ -534,6 +537,10 @@ export const DeliverySummary = Schema.Struct({
   revision: MessageId,
   label: TrimmedNonEmptyString,
   isolated: Schema.optionalKey(Schema.Literal(true)),
+  parallelSeat: Schema.optionalKey(Schema.Literal(true)),
+  experimentLane: Schema.optionalKey(ExperimentLane),
+  reviewOf: Schema.optionalKey(ReviewAuthorFamily),
+  reviewKind: Schema.optionalKey(PeerReviewKind),
   blind: Schema.optionalKey(Schema.Literal(true)),
 });
 export type DeliverySummary = typeof DeliverySummary.Type;

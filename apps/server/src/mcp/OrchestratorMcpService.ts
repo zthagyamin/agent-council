@@ -123,7 +123,7 @@ import {
   checkDispatchBudget,
   dispatchBudget,
   needsGeminiUsageRefresh,
-  refreshStaleGeminiUsage,
+  refreshDispatchUsage,
 } from "./dispatchQuota.ts";
 import { contextRisk, checkNote } from "./peerContext.ts";
 import { placeholderThreadTitle } from "../orchestration-v2/placeholderThreadTitle.ts";
@@ -132,6 +132,7 @@ import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import { isSnoozed } from "../orchestration-v2/ThreadSettlementService.ts";
 import { userFacingDispatchErrorMessage } from "../orchestration-v2/UserFacingErrors.ts";
 import { DeliveryIntent, ExpectedRevision } from "../orchestration-v2/Delivery.ts";
+import { verifiedPeerReply, WAIT_REPLY_MAX_CHARS } from "./peerWaitReply.ts";
 import { deliveryWorkstream } from "@t3tools/contracts";
 import { deliveryRequest, parallelDeliveryKey } from "./deliveryRequest.ts";
 import * as ProjectService from "../project/ProjectService.ts";
@@ -1301,6 +1302,11 @@ function timelineItem(input: {
   return {
     position: input.row.position,
     visibility: input.row.visibility,
+    ...(input.row.item.type === "assistant_message" &&
+    input.row.item.phase &&
+    input.row.item.phase !== "final_answer"
+      ? { intermediate: true as const }
+      : {}),
     sourceThreadId: input.row.sourceThreadId,
     itemId: input.row.sourceItemId,
     ...(input.row.item.type === "subagent" ? { subagentId: input.row.item.subagentId } : {}),
@@ -2541,7 +2547,7 @@ const make = Effect.gen(function* () {
     return task;
   });
 
-  return OrchestratorMcpService.of({
+  const api: OrchestratorMcpServiceShape = OrchestratorMcpService.of({
     scheduleTask: Effect.fn("OrchestratorMcpService.scheduleTask")(function* (scope, input) {
       const { parent, limits } = yield* loadCaller(scope, ["runs"]);
       const projectId = yield* resolveProjectTarget(parent, input.projectId);
@@ -2944,7 +2950,7 @@ const make = Effect.gen(function* () {
             provider.instanceId,
           );
         if (enabledForCaller && needsGeminiUsageRefresh(provider, "gemini-4-neon", quotaNow)) {
-          providers = yield* refreshStaleGeminiUsage(
+          providers = yield* refreshDispatchUsage(
             providers,
             provider.instanceId,
             "gemini-4-neon",
@@ -4103,14 +4109,45 @@ const make = Effect.gen(function* () {
       } satisfies OrchestratorMcpThreadSendResult;
     }),
     waitForThread: Effect.fn("OrchestratorMcpService.waitForThread")(function* (scope, input) {
-      const { parent, target } = yield* loadScopedThread(scope, input.threadId, ["runs"]);
-      const wait = (timeoutMs: number) =>
+      const { parent, target: primary } = yield* loadScopedThread(scope, input.threadId, ["runs"]);
+      const peers = new Map([[input.threadId, primary]]);
+      const others = input.alsoWaitFor ?? [];
+      if (others.length) {
+        if (
+          !input.runId ||
+          others.length > 4 ||
+          parent?.thread.id === input.threadId ||
+          primary.thread.forkedFrom?.type === "node"
+        )
+          return yield* failure(
+            "invalid_request",
+            "Wait for at most five visible peers with explicit run IDs.",
+          );
+        for (const other of others) {
+          if (peers.has(other.threadId) || other.threadId === parent?.thread.id)
+            return yield* failure(
+              "invalid_request",
+              "Use distinct peer threads, excluding the caller.",
+            );
+          const peer = yield* loadTargetThread(scope, other.threadId);
+          if (
+            peer.thread.projectId !== primary.thread.projectId ||
+            peer.thread.forkedFrom?.type === "node"
+          )
+            return yield* failure(
+              "invalid_request",
+              "Grouped waits require visible peers in the same project.",
+            );
+          peers.set(other.threadId, peer);
+        }
+      }
+      const waitOne = (timeoutMs: number, threadId: ThreadId, runId?: RunId) =>
         threadManagement
           .waitForThread({
             returnOnApproval: true,
-            projectId: target.thread.projectId,
-            threadId: input.threadId,
-            ...(input.runId === undefined ? {} : { runId: input.runId }),
+            projectId: primary.thread.projectId,
+            threadId,
+            ...(runId === undefined ? {} : { runId }),
             timeoutMs,
             ...(input.untilDelegatedWorkSettled === true
               ? { untilDelegatedWorkSettled: true }
@@ -4118,6 +4155,13 @@ const make = Effect.gen(function* () {
             ...(input.untilOutput === true ? { untilOutput: true } : {}),
           })
           .pipe(Effect.mapError(threadManagementFailure));
+      // Racing interrupts only the losing event subscriptions, never the running peers.
+      const wait = (timeoutMs: number) =>
+        others.reduce(
+          (pending, other) =>
+            Effect.raceFirst(pending, waitOne(timeoutMs, other.threadId, other.runId)),
+          waitOne(timeoutMs, input.threadId, input.runId),
+        );
       const longWait =
         parent?.thread.id === input.threadId ? undefined : yield* longWaitFor(scope, parent);
       const result =
@@ -4135,8 +4179,9 @@ const make = Effect.gen(function* () {
                   : Math.max(1, input.timeoutMs),
               ),
               // The caller reads a message sent into its turn only after this call returns.
-              longWait.steered.pipe(Effect.andThen(wait(1))),
+              longWait.steered.pipe(Effect.andThen(waitOne(1, input.threadId, input.runId))),
             );
+      const target = peers.get(result.threadId)!;
       const status = result.pendingApproval
         ? "waiting"
         : result.run === null
@@ -4157,14 +4202,14 @@ const make = Effect.gen(function* () {
             task.id === taskId &&
             task.origin === "app_owned" &&
             task.threadId === parent.thread.id &&
-            task.childThreadId === input.threadId &&
+            task.childThreadId === result.threadId &&
             task.completionDelivery?.state !== "disposed" &&
             (result.run?.delegatedTaskId !== undefined || task.result === null),
         );
       // A child waiting on a question or approval needs an answer, not a wake.
       const childRequests = ownedTask
         ? (yield* threadManagement
-            .getThreadRecords(input.threadId, ["runtimeRequests"])
+            .getThreadRecords(result.threadId, ["runtimeRequests"])
             .pipe(Effect.mapError(threadManagementFailure))).runtimeRequests
         : [];
       const wakesCaller =
@@ -4172,8 +4217,59 @@ const make = Effect.gen(function* () {
         !childRequests.some(
           (request) => request.status === "pending" && request.responseCapability.type === "live",
         );
+      // Fold the controller's next read into an explicit peer wait. Never acknowledge a
+      // delegated result or surface an earlier assignment, partial answer or blind review.
+      const claim = target.thread.deliveryClaim;
+      const expected =
+        result.threadId === input.threadId
+          ? input.runId
+          : others.find((o) => o.threadId === result.threadId)?.runId;
+      let peerReply: OrchestratorMcpThreadWaitResult["peerReply"];
+      if (
+        scope.thread &&
+        !scope.thread.assignedPeer &&
+        !scope.thread.subagent &&
+        parent &&
+        !parent.thread.deliveryClaim?.blind &&
+        !parent.thread.executionRole &&
+        !result.timedOut &&
+        !result.pendingApproval &&
+        status === "completed" &&
+        !input.untilDelegatedWorkSettled &&
+        !input.untilOutput &&
+        input.timeoutMs === undefined &&
+        result.run &&
+        result.run.id === expected &&
+        result.run.output === undefined &&
+        result.threadId.startsWith("mcp:launch:") &&
+        !target.thread.forkedFrom &&
+        claim &&
+        !claim.blind &&
+        claim.owner === parent.thread.id &&
+        result.run.deliverySnapshot?.revision === claim.revision
+      ) {
+        const ids = { threadId: result.threadId, runId: result.run.id, revision: claim.revision };
+        peerReply = yield* api
+          .readThread(
+            scope,
+            {
+              threadId: ids.threadId,
+              expectedRevision: ids.revision,
+              view: "messages",
+              limit: 1,
+              runLimit: 1,
+              maxCharsPerItem: WAIT_REPLY_MAX_CHARS,
+            },
+            true,
+          )
+          .pipe(
+            Effect.map((page) => verifiedPeerReply(ids, page)),
+            Effect.orElseSucceed(() => undefined),
+          );
+      }
       return {
-        threadId: input.threadId,
+        ...(peerReply ? { peerReply } : {}),
+        threadId: result.threadId,
         runId: result.run?.id ?? null,
         status,
         timedOut: result.timedOut,
@@ -4274,6 +4370,7 @@ const make = Effect.gen(function* () {
       } satisfies OrchestratorMcpThreadInterruptResult;
     }),
   });
+  return api;
 });
 
 export const layer: Layer.Layer<

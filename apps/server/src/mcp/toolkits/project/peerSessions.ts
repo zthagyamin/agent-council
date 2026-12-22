@@ -15,6 +15,7 @@ import { modelSelectionsEqual } from "@t3tools/shared/model";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import { continuationPlan } from "../../../orchestration-v2/DelegationSession.ts";
+import { DeliveryIntent } from "../../../orchestration-v2/Delivery.ts";
 import { DispatchModeLimit } from "../../../orchestration-v2/DispatchModeLimit.ts";
 import * as ThreadManagement from "../../../orchestration-v2/ThreadManagementService.ts";
 import { contextRisk, checkNote } from "../../peerContext.ts";
@@ -67,7 +68,11 @@ function invalid(message: string) {
   return new OrchestratorMcpFailure({ code: "invalid_request", message });
 }
 
-function ownerMatches(thread: OrchestrationV2ThreadShell, parent: ThreadId, project: ProjectId) {
+export function ownerMatches(
+  thread: OrchestrationV2ThreadShell,
+  parent: ThreadId,
+  project: ProjectId,
+) {
   return (
     thread.launchedByThreadId === parent &&
     thread.projectId === project &&
@@ -158,6 +163,7 @@ export const continuePeer = Effect.fn("mcp.continuePeer")(function* (
     readonly interactionMode: ProviderInteractionMode;
     readonly worktreePath: string | null;
     readonly quota: typeof PeerDecision.Type.quota;
+    readonly routing?: typeof PeerDecision.Type.routing;
     readonly budgetFallback?: "gemini";
     readonly outputSchema?: ThreadManagement.ThreadManagementSendInput["outputSchema"];
   },
@@ -187,20 +193,32 @@ export const continuePeer = Effect.fn("mcp.continuePeer")(function* (
     );
   const teamSeatMap = new Map<string, NonNullable<typeof PeerDecision.Type.teamSeats>[number]>();
   const targetFamily = peerModelFamily(input.modelSelection.instanceId, input.modelSelection.model);
-  let targetSeat: { readonly thread: OrchestrationV2ThreadShell; readonly busy: boolean } | undefined;
+  type Seat = { readonly thread: OrchestrationV2ThreadShell; readonly busy: boolean };
+  let targetSeat: Seat | undefined;
+  let spare: Seat | undefined;
+  const occupied: ThreadId[] = [];
+  const compatible = (thread: OrchestrationV2ThreadShell) =>
+    thread.runtimeMode === input.runtimeMode &&
+    thread.interactionMode === input.interactionMode &&
+    !(
+      caller.projectId === projectId &&
+      caller.worktreePath === thread.worktreePath &&
+      caller.branch !== thread.branch
+    );
   let targetRetired = false;
   for (const candidate of candidates) {
     const thread = yield* threads.getThreadShell(candidate.id).pipe(Effect.mapError(unavailable));
     if (
       !thread ||
       !ownerMatches(thread, caller.id, projectId) ||
-      thread.delivery?.isolated ||
+      (thread.delivery?.isolated && !thread.delivery.parallelSeat) ||
       thread.delivery?.blind ||
       !thread.executionRole
     )
       continue;
     const family = peerModelFamily(thread.providerInstanceId, thread.modelSelection.model);
-    const seatKey = `${thread.executionRole}\0${thread.executionRole === "reviewer" ? family : ""}\0${thread.worktreePath ?? ""}`;
+    const lane = thread.delivery?.experimentLane;
+    const seatKey = `${thread.executionRole}\0${thread.executionRole === "reviewer" ? family : ""}\0${thread.worktreePath ?? ""}\0${lane ?? ""}`;
     const retired = !!(
       thread.archivedAt ||
       thread.settledOverride === "settled" ||
@@ -218,22 +236,43 @@ export const continuePeer = Effect.fn("mcp.continuePeer")(function* (
       thread.status === "queued" ||
       thread.latestRunStopRequested
     );
+    const sameRole =
+      thread.executionRole === assignment.role &&
+      (assignment.role !== "reviewer" || family === targetFamily) &&
+      thread.worktreePath === input.worktreePath;
+    if (sameRole && busy) occupied.push(thread.id);
+    const matches = sameRole && lane === assignment.experimentLane;
+    if (thread.delivery?.parallelSeat) {
+      // The chat container may be reused, but never the isolated provider session.
+      if (
+        !spare &&
+        matches &&
+        assignment.fresh &&
+        assignment.deliverable &&
+        !retired &&
+        !busy &&
+        compatible(thread) &&
+        thread.providerInstanceId === input.modelSelection.instanceId &&
+        thread.delivery.isolated &&
+        thread.status === "completed" &&
+        thread.latestRunId &&
+        thread.activeProviderThreadId
+      ) {
+        spare = { thread, busy };
+      }
+      continue;
+    }
     if (!teamSeatMap.has(seatKey) && !retired && teamSeatMap.size < 24) {
       teamSeatMap.set(seatKey, {
         role: thread.executionRole,
+        ...(lane ? { experimentLane: lane } : {}),
         state: busy ? "busy" : "idle",
         threadId: thread.id,
         workstream: thread.delivery ? (deliveryWorkstream(thread.delivery) ?? null) : null,
         family,
       });
     }
-    if (
-      targetSeat === undefined &&
-      !targetRetired &&
-      thread.executionRole === assignment.role &&
-      (assignment.role !== "reviewer" || family === targetFamily) &&
-      thread.worktreePath === input.worktreePath
-    ) {
+    if (targetSeat === undefined && !targetRetired && matches) {
       // Do not resurrect an older generation when the latest owner was retired or used by a person.
       if (retired) {
         targetRetired = true;
@@ -243,17 +282,17 @@ export const continuePeer = Effect.fn("mcp.continuePeer")(function* (
     }
   }
   const teamSeats = [...teamSeatMap.values()];
+  if (assignment.role === "experiment" && occupied.length >= 5)
+    return yield* invalid(
+      "Five experiment seats are active. Use t3_thread_wait for " +
+        occupied[0] +
+        " and retry when a seat is free. No work was started.",
+    );
+  if (targetSeat?.busy && spare && compatible(targetSeat.thread)) targetSeat = spare;
   if (targetSeat !== undefined) {
     const { thread, busy } = targetSeat;
     const id = thread.id;
-    if (
-      thread.runtimeMode !== input.runtimeMode ||
-      thread.interactionMode !== input.interactionMode ||
-      (caller.projectId === projectId &&
-        caller.worktreePath === thread.worktreePath &&
-        caller.branch !== thread.branch)
-    )
-      return { teamSeats };
+    if (!compatible(thread)) return { teamSeats };
     if (busy) {
       if (assignment.fresh) return { parallel: true, teamSeats };
       return yield* invalid(
@@ -270,12 +309,21 @@ export const continuePeer = Effect.fn("mcp.continuePeer")(function* (
       (thread.status !== "completed" || !thread.activeProviderThreadId || !thread.latestRunId)
     )
       return { teamSeats };
-    const health = yield* contextRisk(threads, thread);
+    const parallel = thread.delivery?.parallelSeat;
+    const claim = yield* DeliveryIntent;
+    if (parallel && (!claim || !assignment.fresh || claim.blind))
+      return yield* invalid("A parallel seat needs a new, independent assignment.");
+    const health = parallel ? undefined : yield* contextRisk(threads, thread);
     const { resetReason, modelSelection } = continuationPlan(
       thread,
       assignment,
       input.modelSelection,
-      health?.reason,
+      health?.reason ??
+        (assignment.role === "reviewer" &&
+        (thread.delivery?.reviewKind !== assignment.reviewKind ||
+          thread.delivery?.reviewOf !== assignment.reviewOf)
+          ? "review_changed"
+          : undefined),
     );
     yield* assertLiveCaller(context);
     yield* assertTargetWithinLimits(context.limits, thread);
@@ -289,7 +337,7 @@ export const continuePeer = Effect.fn("mcp.continuePeer")(function* (
         senderThreadId: caller.id,
         text: !resetReason && health?.contextCheck ? text + checkNote : text,
         attachments: request.attachments ?? [],
-        freshContext: !!resetReason,
+        freshContext: !!parallel || !!resetReason,
         modelSelection,
         mode: "queue",
         createdBy: "agent",
@@ -297,6 +345,10 @@ export const continuePeer = Effect.fn("mcp.continuePeer")(function* (
         ...(input.outputSchema ? { outputSchema: input.outputSchema } : {}),
       })
       .pipe(
+        Effect.provideService(
+          DeliveryIntent,
+          parallel && claim ? { ...claim, parallelSeat: true, isolated: true } : claim,
+        ),
         Effect.provideService(DispatchModeLimit, {
           runtimeMode: input.runtimeMode,
           interactionMode: input.interactionMode,
@@ -322,6 +374,7 @@ export const continuePeer = Effect.fn("mcp.continuePeer")(function* (
               }
             : {}),
           quota: input.quota,
+          ...(input.routing ? { routing: input.routing } : {}),
           ...(input.budgetFallback ? { budgetFallback: input.budgetFallback } : {}),
           teamSeats,
           session: resetReason ? ("reset" as const) : ("reused" as const),

@@ -5,6 +5,7 @@ import * as ProviderRegistry from "../../../provider/ProviderRegistry.ts";
 import { expect, it } from "@effect/vitest";
 import {
   EnvironmentId,
+  MessageId,
   RunId,
   GitCommandError,
   ProjectId,
@@ -236,6 +237,196 @@ const clientLaunchHarness = (input: {
 };
 
 it.effect(
+  "only a live controller can score its own verified review once and reuse it for the next route",
+  () =>
+    Effect.gen(function* () {
+      const stamp = "2026-12-22T03:00:00Z";
+      yield* TestClock.setTime(Date.parse(stamp));
+      const projectId = ProjectId.make("project:client-target");
+      const owner = ThreadId.make("control");
+      const reviewer = ThreadId.make("mcp:launch:review");
+      const controller = {
+        id: owner,
+        projectId,
+        providerInstanceId: ProviderInstanceId.make("codex"),
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        activeRunId: RunId.make("active"),
+        archivedAt: null,
+        deletedAt: null,
+        branch: null,
+        worktreePath: null,
+      } as OrchestrationV2ThreadShell;
+      const runId = RunId.make("checked"),
+        revision = MessageId.make("mcp:launch:review");
+      const instanceId = ProviderInstanceId.make("claudeAgent"),
+        model = "claude-sonnet-5-6";
+      const modelSelection = { instanceId, model };
+      const delivery = {
+        revision,
+        workstream: "demo",
+        deliverable: "check-one",
+        reviewOf: "codex" as const,
+        reviewKind: "verification" as const,
+        role: "reviewer",
+        label: "Test",
+      };
+      const seat = {
+        ...controller,
+        id: reviewer,
+        providerInstanceId: instanceId,
+        modelSelection,
+        interactionMode: "plan",
+        runtimeMode: "approval-required",
+        advisory: true,
+        executionRole: "reviewer",
+        delivery,
+        launchedByThreadId: owner,
+        activeRunId: null,
+        latestRunId: runId,
+        createdBy: "agent",
+        creationSource: "mcp",
+        lineage: { parentThreadId: null, rootThreadId: reviewer, relationshipToParent: null },
+        status: "completed",
+      } as OrchestrationV2ThreadShell;
+      let active = seat;
+      let report: string | null = model;
+      let attempt: string | null = "a";
+      let turnStatus = "completed";
+      let status = "completed";
+      const lock = yield* KeyedLock.make<ThreadId>();
+      const launched: ThreadLaunch.ThreadLaunchInput[] = [];
+      const { dependencies } = clientLaunchHarness({
+        controller,
+        launched,
+        runtimeModeCeiling: "full-access",
+        providers: [
+          {
+            instanceId,
+            driver: ProviderDriverKind.make("claudeAgent"),
+            enabled: true,
+            installed: true,
+            status: "ready",
+            version: null,
+            auth: { status: "authenticated", type: "Claude Pro" },
+            checkedAt: stamp,
+            models: [model, "claude-opus-5-6"].map((slug) => ({
+              slug,
+              name: slug,
+              isCustom: false,
+              capabilities: null,
+            })),
+            slashCommands: [],
+            skills: [],
+            usageLimits: {
+              checkedAt: stamp,
+              windows: [
+                { kind: "weekly", id: "seven_day", label: "Week", usedPercent: 10 },
+                { kind: "session", id: "five_hour", label: "5h", usedPercent: 2 },
+              ],
+            },
+          },
+        ],
+        peers: {
+          withPeerLaunchLock: lock.withLock,
+          receiptThreadId: () => Effect.undefined,
+          listActiveShellIndex: () => Effect.succeed([]),
+          getThreadShell: (id) =>
+            Effect.succeed(id === owner ? controller : id === reviewer ? active : null),
+          getThreadRecords: (() =>
+            Effect.succeed({
+              runs: [
+                {
+                  id: runId,
+                  status,
+                  activeAttemptId: attempt,
+                  modelSelection,
+                  deliverySnapshot: delivery,
+                },
+              ],
+              providerTurns: [{ runAttemptId: "a", ordinal: 1, model: report, status: turnStatus }],
+            })) as unknown as ThreadManagement.ThreadManagementService["Service"]["getThreadRecords"],
+        },
+      });
+      yield* Effect.gen(function* () {
+        const toolkit = yield* ProjectToolkit.pipe(
+          Effect.provide(McpToolAccess.HandlersLayer.layer(ProjectHandlers.layer)),
+        );
+        const assess = (
+          outcome: "confirmed" | "missed_issue" = "confirmed",
+          version = revision,
+          replaces?: "confirmed" | "missed_issue",
+        ) =>
+          toolkit
+            .handle("t3_review_outcome", {
+              threadId: reviewer,
+              runId,
+              revision: version,
+              outcome,
+              ...(replaces ? { replaces } : {}),
+            })
+            .pipe(
+              Stream.unwrap,
+              Stream.runCollect,
+              Effect.map((rows) => rows.at(-1)?.result),
+            );
+        active = { ...seat, launchedByThreadId: ThreadId.make("foreign") };
+        expect(yield* assess()).toMatchObject({ code: "invalid_request" });
+        active = seat;
+        expect(yield* assess("confirmed", MessageId.make("wrong"))).toMatchObject({
+          code: "invalid_request",
+        });
+        status = "failed";
+        expect(yield* assess()).toMatchObject({ code: "invalid_request" });
+        status = "completed";
+        attempt = null;
+        expect(yield* assess()).toMatchObject({ code: "invalid_request" });
+        attempt = "a";
+        turnStatus = "interrupted";
+        expect(yield* assess()).toMatchObject({ code: "invalid_request" });
+        turnStatus = "completed";
+        active = { ...seat, delivery: { ...delivery, blind: true } };
+        expect(yield* assess()).toMatchObject({ code: "invalid_request" });
+        active = seat;
+        report = "claude-opus-5-6";
+        expect(yield* assess()).toMatchObject({ code: "invalid_request" });
+        report = model;
+        expect(yield* assess()).toMatchObject({ status: "recorded" });
+        expect(yield* assess()).toMatchObject({ status: "duplicate" });
+        expect(yield* assess("missed_issue")).toMatchObject({ code: "invalid_request" });
+        expect(yield* assess("missed_issue", revision, "confirmed")).toMatchObject({
+          status: "corrected",
+        });
+        expect(yield* assess("missed_issue", revision, "confirmed")).toMatchObject({
+          status: "duplicate",
+        });
+        const next = yield* toolkit
+          .handle("t3_thread_launch", {
+            projectId,
+            clientRequestId: "review-next",
+            title: "Next",
+            message: "Verify.",
+            collaboration: {
+              role: "reviewer",
+              reviewOf: "codex",
+              reviewKind: "verification",
+              workstream: "demo",
+              deliverable: "check-two",
+              scope: "check",
+              acceptance: "verify",
+            },
+          })
+          .pipe(Stream.unwrap, Stream.runCollect);
+        expect(next.at(-1)?.result).toMatchObject({
+          modelSelection,
+          collaboration: { routing: { reason: "specialty", samples: 1, confirmed: 0 } },
+        });
+        expect(launched).toHaveLength(1);
+      }).pipe(Effect.provide(dependencies));
+    }),
+);
+
+it.effect(
   "a client launches with the project's default model and mode, capped at its ceiling",
   () =>
     Effect.gen(function* () {
@@ -452,6 +643,16 @@ it.effect("routes peer roles to advertised models without falling back to a proj
       },
       checkedAt: "2026-01-01T00:00:00Z",
       ...(driver === "antigravity" ? { usageLimits: limits(15, 10) } : {}),
+      ...(driver === "codex"
+        ? {
+            usageLimits: {
+              checkedAt: stamp,
+              windows: [
+                { kind: "weekly" as const, id: "secondary", label: "Weekly", usedPercent: 90 },
+              ],
+            },
+          }
+        : {}),
       models: routes
         .filter((route) => route[1] === driver)
         .map(([, , model]) => ({
@@ -554,7 +755,10 @@ it.effect("routes peer roles to advertised models without falling back to a proj
     expect(yield* dispatch("planning", "budget-astra")).toMatchObject({
       modelSelection: { instanceId: "codex", model: "gpt-6.3-astra" },
     });
-    providers[0] = codex;
+    providers[0] = { ...codex, usageLimits: undefined };
+    expect(yield* dispatch("backend", "codex-missing")).toMatchObject({
+      code: "model_unavailable",
+    });
     providers[1] = {
       ...providers[1]!,
       usageLimits: {
@@ -634,6 +838,10 @@ it.effect(
           version: null,
           auth: { status: "authenticated", type: "chatgpt" },
           checkedAt: currentStamp,
+          usageLimits: {
+            checkedAt: currentStamp,
+            windows: [{ kind: "weekly", id: "secondary", label: "Weekly", usedPercent: 23 }],
+          },
           models: [
             { slug: "gpt-6.3-astra", name: "gpt-6.3-astra", isCustom: false, capabilities: null },
           ],
@@ -686,7 +894,9 @@ it.effect(
       });
       const toolkit = yield* ProjectToolkit.pipe(
         Effect.provide(
-          McpToolAccess.HandlersLayer.layer(ProjectHandlers.layer).pipe(Layer.provide(dependencies)),
+          McpToolAccess.HandlersLayer.layer(ProjectHandlers.layer).pipe(
+            Layer.provide(dependencies),
+          ),
         ),
       );
       const launchRole = (role: "statistics" | "methods" | "architecture", key: string) =>
@@ -874,6 +1084,7 @@ it.effect(
   "reuses a completed peer for a new assignment and rolls over only the pressured session",
   () =>
     Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse("2026-01-01T00:00:00Z"));
       const launched: Array<ThreadLaunch.ThreadLaunchInput> = [];
       const sent: Array<ThreadManagement.ThreadManagementSendInput> = [];
       const instanceId = ProviderInstanceId.make("codex");
@@ -915,6 +1126,10 @@ it.effect(
             status: "ready",
             auth: { status: "authenticated", type: "chatgpt" },
             checkedAt: "2026-01-01T00:00:00Z",
+            usageLimits: {
+              checkedAt: "2026-01-01T00:00:00Z",
+              windows: [{ kind: "weekly", id: "secondary", label: "Weekly", usedPercent: 20 }],
+            },
             skills: [],
             slashCommands: [],
             models: [{ slug: "gpt-6.3-astra", name: "Astra", isCustom: false, capabilities: null }],

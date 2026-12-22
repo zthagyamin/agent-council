@@ -7507,7 +7507,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         projection.thread.deliveryClaim)
     ) {
       const now = yield* DateTime.now;
-      const { deliveryClaim, ...rest } = projection.thread;
+      const { deliveryClaim: _deliveryClaim, ...rest } = projection.thread;
       const updated = yield* emit(
         events,
         command,
@@ -7561,6 +7561,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         existingDelivery &&
         (incoming.owner !== existingDelivery.owner ||
           incoming.role !== existingDelivery.role ||
+          incoming.experimentLane !== existingDelivery.experimentLane ||
+          (!!existingDelivery.parallelSeat &&
+            (!command.freshContext || !incoming.parallelSeat || !incoming.isolated)) ||
           (!command.freshContext && !deliveryMatches(existingDelivery, incoming)))
       )
         return yield* new OrchestratorDispatchError({
@@ -7593,6 +7596,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             label,
             revision: command.messageId,
             ...(source.blind ? { blind: true as const } : {}),
+            ...(source.parallelSeat ? { parallelSeat: true as const } : {}),
+            ...(source.experimentLane ? { experimentLane: source.experimentLane } : {}),
+            ...(source.reviewOf ? { reviewOf: source.reviewOf } : {}),
+            ...(source.reviewKind ? { reviewKind: source.reviewKind } : {}),
             ...(isolated ? { isolated } : {}),
           },
         },

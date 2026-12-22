@@ -56,6 +56,7 @@ describe("subscription dispatch gate", () => {
       const spent = (driver: string, creditsAvailable?: true): ServerProvider => ({
         ...gemini(0, 0),
         driver: ProviderDriverKind.make(driver),
+        auth: { status: "authenticated", type: "chatgpt" },
         usageLimits: {
           checkedAt: stamp,
           windows: [
@@ -71,6 +72,13 @@ describe("subscription dispatch gate", () => {
         },
       });
       const selection = { instanceId: id, model: "gpt-6.3-astra" };
+      expect(
+        dispatchBudget(
+          { ...spent("codex", true), auth: { status: "authenticated", type: "apiKey" } },
+          selection.model,
+          now,
+        ).blocked,
+      ).toBeTruthy();
       expect(dispatchBudget(spent("codex", true), selection.model, now)).toEqual({
         quota: "credits",
         remaining: 0,
@@ -97,6 +105,130 @@ describe("subscription dispatch gate", () => {
             now,
           ).quota,
         ).not.toBe("credits");
+    }),
+  );
+  it("requires fresh weekly exhaustion and a fresh credit confirmation, never just a short window", () => {
+    const weekly = { kind: "weekly", id: "secondary", label: "Weekly", usedPercent: 100 } as const;
+    const session = { kind: "session", id: "primary", label: "Session", usedPercent: 100 } as const;
+    const expired = "2025-12-31T22:55:00Z";
+    const read = (overrides: Partial<NonNullable<ServerProvider["usageLimits"]>>) =>
+      dispatchBudget(
+        {
+          ...gemini(0, 0),
+          driver: ProviderDriverKind.make("codex"),
+          auth: { status: "authenticated", type: "chatgpt" },
+          usageLimits: {
+            checkedAt: stamp,
+            windows: [session, weekly],
+            creditsAvailable: true,
+            ...overrides,
+          },
+        },
+        "gpt-6.3-astra",
+        now,
+      );
+    expect(read({}).quota).toBe("credits");
+    for (const invalid of [
+      { windows: [session, { ...weekly, usedPercent: 60 }] },
+      { windows: [session] },
+      { checkedAt: expired },
+      { creditsCheckedAt: expired },
+      { checkedAt: "2026-01-01T02:00:00Z" },
+      { unavailable: { reason: "probeFailed" as const } },
+      { zeroSpendCap: true },
+      { windows: [{ ...weekly, resetsAt: expired }] },
+      { windows: [{ ...weekly, resetsAt: "invalid" }] },
+      { windows: [{ ...weekly, modelIds: ["unrelated"] }, session] },
+      {
+        windows: [
+          weekly,
+          { kind: "monthly" as const, id: "individual", label: "Cap", usedPercent: 100 },
+        ],
+      },
+    ]) {
+      expect(read(invalid).quota, JSON.stringify(invalid)).not.toBe("credits");
+      expect(read(invalid).blocked, JSON.stringify(invalid)).toBeTruthy();
+    }
+    expect(read({ windows: [{ ...weekly, usedPercent: 60 }] }).quota).toBe("available");
+  });
+  it.effect("probes Codex once on stale credits and rechecks the result before dispatch", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(now);
+      const provider: ServerProvider = {
+        ...gemini(0, 0),
+        driver: ProviderDriverKind.make("codex"),
+        auth: { status: "authenticated", type: "chatgpt" },
+        usageLimits: {
+          checkedAt: stamp,
+          creditsAvailable: true,
+          creditsCheckedAt: "2025-12-31T22:00:00Z",
+          windows: [{ kind: "weekly", id: "secondary", label: "Weekly", usedPercent: 100 }],
+        },
+      };
+      const selection = { instanceId: id, model: "gpt-6.3-astra" };
+      const calls = yield* Ref.make(0);
+      const layer = Layer.mock(ProviderRegistry.ProviderRegistry)({
+        refreshUsage: () =>
+          Ref.update(calls, (n) => n + 1).pipe(
+            Effect.as([
+              {
+                ...provider,
+                usageLimits: {
+                  ...provider.usageLimits!,
+                  creditsCheckedAt: stamp,
+                },
+              },
+            ]),
+          ),
+      });
+      yield* checkDispatchBudget([provider], selection).pipe(Effect.provide(layer));
+      expect(yield* Ref.get(calls)).toBe(1);
+      expect((yield* Effect.flip(checkDispatchBudget([provider], selection))).code).toBe(
+        "model_unavailable",
+      );
+    }),
+  );
+  it.effect("rejects a last-moment change to credits or a depleted alternate", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(now);
+      const p: ServerProvider = {
+        ...gemini(0, 0),
+        driver: ProviderDriverKind.make("codex"),
+        auth: { status: "authenticated", type: "chatgpt" },
+        usageLimits: {
+          checkedAt: stamp,
+          creditsAvailable: true,
+          windows: [{ kind: "weekly", id: "secondary", label: "Weekly", usedPercent: 100 }],
+        },
+      };
+      const target = { instanceId: id, model: "gpt-6.3-astra" };
+      for (const selected of [
+        { quota: "available" },
+        { quota: "low" },
+        { quota: "available", budgetFallback: "gemini" as const },
+      ])
+        expect(
+          (yield* Effect.flip(checkDispatchBudget([p], target, undefined, selected))).code,
+        ).toBe("model_unavailable");
+      yield* checkDispatchBudget([p], target, undefined, { quota: "credits" });
+      const low = {
+        ...p,
+        usageLimits: {
+          ...p.usageLimits!,
+          windows: [{ ...p.usageLimits!.windows[0]!, usedPercent: 92 }],
+        },
+      };
+      expect(
+        (yield* Effect.flip(
+          checkDispatchBudget([low], target, undefined, {
+            quota: "available",
+            budgetFallback: "gemini",
+          }),
+        )).code,
+      ).toBe("model_unavailable");
+      expect(yield* checkDispatchBudget([low], target, undefined, { quota: "credits" })).toBe(
+        "low",
+      );
     }),
   );
   it("does not spend stale, failed or incomplete Gemini readings", () => {
@@ -165,6 +297,12 @@ describe("subscription dispatch gate", () => {
         );
         expect(failure.code).toBe("model_unavailable");
         expect(yield* Ref.get(refreshCalls)).toBe(1);
+        // A once-exhausted reading past its TTL needs a new probe too.
+        yield* checkDispatchBudget([gemini(100, 40)], {
+          instanceId: id,
+          model: "gemini-4-carbon",
+        }).pipe(Effect.provide(registryLayer));
+        expect(yield* Ref.get(refreshCalls)).toBe(2);
       }),
   );
 });

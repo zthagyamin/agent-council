@@ -24,6 +24,42 @@ import { isLocalLoopbackHost, isWildcardHost } from "./hostClassification.ts";
 
 const MINUTE = 60_000;
 
+export function dispatchReadingCurrent(stamp: string, now: number) {
+  const age = now - Date.parse(stamp);
+  return age >= -MINUTE && age <= 15 * MINUTE;
+}
+
+/** Share the paid-use boundary between automatic dispatch and the account notice. */
+export function codexDispatchState(limits: ServerProviderUsageLimits, now: number) {
+  const plan = limits.windows.filter((w) => w.kind === "session" || w.kind === "weekly");
+  const weekly = plan.filter((w) => w.kind === "weekly");
+  if (
+    limits.unavailable ||
+    !dispatchReadingCurrent(limits.checkedAt, now) ||
+    weekly.length !== 1 ||
+    plan.some(
+      (w) =>
+        !Number.isFinite(w.usedPercent) ||
+        w.usedPercent < 0 ||
+        w.usedPercent > 100 ||
+        (w.resetsAt !== undefined && !(Date.parse(w.resetsAt) > now)),
+    )
+  )
+    return "stale";
+  if (weekly[0]?.usedPercent !== 100)
+    return plan.some((w) => w.kind === "session" && w.usedPercent === 100) ? "session" : "plan";
+  if (!dispatchReadingCurrent(limits.creditsCheckedAt ?? limits.checkedAt, now)) return "stale";
+  if (
+    !limits.creditsAvailable ||
+    limits.zeroSpendCap ||
+    limits.windows.some(
+      (w) => w.id === "individual" && (!Number.isFinite(w.usedPercent) || w.usedPercent >= 100),
+    )
+  )
+    return "blocked";
+  return "credits";
+}
+
 export function exhaustedUsageWindow(
   provider: ServerProvider | undefined,
   now: number,

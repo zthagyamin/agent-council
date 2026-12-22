@@ -298,6 +298,7 @@ import {
 import {
   foldSidebarSubagents,
   groupSidebarExecutionRoles,
+  looseIdleOverflow,
   groupSidebarTasks,
   recurringTeam,
   sidebarExecutionRole,
@@ -455,14 +456,9 @@ const executionHistoryId = (
   entry.kind === "tasks" ? row + (entry.team ? ":team" : ":tasks") : row + ":role:" + entry.role;
 
 const HISTORY_PREVIEW_COUNT = 8;
-function executionHistoryRows<T>(
-  rows: readonly T[],
-  key: string,
-  expanded: ReadonlySet<string>,
-  managed: boolean,
-) {
+function executionHistoryRows<T>(rows: readonly T[], key: string, expanded: ReadonlySet<string>) {
   if (!expanded.has(key)) return [];
-  return managed && !expanded.has(key + ":all") ? rows.slice(0, HISTORY_PREVIEW_COUNT) : rows;
+  return !expanded.has(key + ":all") ? rows.slice(0, HISTORY_PREVIEW_COUNT) : rows;
 }
 const NO_DRAGGED_ORDERS: {
   readonly settledOrder: readonly string[];
@@ -611,6 +607,9 @@ function useSidebarThreads(input: {
     () => new Map(),
   );
   const [openExecutionRoleHistories, setOpenExecutionRoleHistories] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
+  const [filedExecutionKeys, setFiledExecutionKeys] = useState<ReadonlySet<string>>(
     () => new Set(),
   );
   const [roleViews, setRoleViews] = useLocalStorage(
@@ -806,7 +805,7 @@ function useSidebarThreads(input: {
           entries: readonly ExecutionEntry<EnvironmentThreadShell>[];
           roleView: boolean | undefined;
           team: ReadonlySet<string> | undefined;
-          managedHistory: boolean;
+          historyCount: number;
           visibleThreads: readonly EnvironmentThreadShell[];
         }
       >();
@@ -845,14 +844,33 @@ function useSidebarThreads(input: {
         const subagents = new Set(
           links.filter((link) => link.kind === "subagent").map((link) => link.childKey),
         );
-        const hasSubagents = subagents.size > 0;
+        const manualOrder = !!folderThreadOrder[sidebarFolderOrderKey(key, "children")]?.length;
         const activityTime = (thread: EnvironmentThreadShell) =>
           Date.parse(resolveThreadActivityTimestamp(thread) ?? thread.createdAt) || 0;
+        const folded = new Set([
+          ...subagents,
+          ...looseIdleOverflow(ordered, {
+            keyOf: threadShellKey,
+            isLoose: (thread) => {
+              const threadKey = threadShellKey(thread);
+              return (
+                !subagents.has(threadKey) &&
+                (!linked.has(threadKey) || sidebarExecutionRole(thread.source) === undefined)
+              );
+            },
+            keepVisible: (thread) =>
+              priority(thread) < 3 ||
+              thread.pinnedAt !== null ||
+              filedExecutionKeys.has(threadShellKey(thread)),
+            updatedAt: activityTime,
+            manualOrder,
+          }),
+        ]);
+        const hasFolded = folded.size > 0;
         const team = recurringTeam(ordered, {
           keyOf: threadShellKey,
           updatedAt: activityTime,
-          seatOf: (thread) =>
-            linked.has(threadShellKey(thread)) ? teamSeat(thread) : undefined,
+          seatOf: (thread) => (linked.has(threadShellKey(thread)) ? teamSeat(thread) : undefined),
           isActive: (thread) => priority(thread) < 3,
           available: (thread) =>
             !thread.latestUserAuthoredMessageAt &&
@@ -876,9 +894,7 @@ function useSidebarThreads(input: {
         const executionRow = sidebarExecutionFolderRowId(key);
         const hasRoles = roles.some((entry) => entry.kind === "role");
         const roleView = hasRoles ? (roleViews[key] ?? team !== undefined) : undefined;
-        const usesTaskGroups =
-          roleView === false || team !== undefined || (!hasRoles && hasSubagents);
-        const managedHistory = team !== undefined || hasSubagents;
+        const usesTaskGroups = roleView === false || team !== undefined || (!hasRoles && hasFolded);
         const entries = usesTaskGroups
           ? groupSidebarTasks(roles, {
               threads: ordered,
@@ -887,15 +903,16 @@ function useSidebarThreads(input: {
               priority,
               updatedAt: activityTime,
               team: roleView ? team : undefined,
-              subagents,
-              manualOrder: !!folderThreadOrder[sidebarFolderOrderKey(key, "children")]?.length,
+              subagents: folded,
+              manualOrder,
             })
-          : hasSubagents
+          : hasFolded
             ? foldSidebarSubagents(roles, {
                 keyOf: threadShellKey,
                 priority,
                 updatedAt: activityTime,
-                subagents,
+                subagents: folded,
+                manualOrder,
               })
             : roles;
         const containsRoute = loadedChildren.some(
@@ -909,7 +926,6 @@ function useSidebarThreads(input: {
               entry.history,
               executionHistoryId(executionRow, entry),
               openExecutionRoleHistories,
-              managedHistory,
             ),
           ];
         });
@@ -917,9 +933,12 @@ function useSidebarThreads(input: {
           open: openExecutionFolders.get(key) ?? (hasRoles || containsRoute),
           roleView,
           team,
-          managedHistory,
+          historyCount: entries.reduce(
+            (total, entry) => total + (entry.kind === "thread" ? 0 : entry.history.length),
+            0,
+          ),
           threads:
-            usesTaskGroups || hasSubagents
+            usesTaskGroups || hasFolded
               ? entries.flatMap((entry) =>
                   entry.kind === "thread" ? [entry.thread] : [...entry.current, ...entry.history],
                 )
@@ -1071,10 +1090,12 @@ function useSidebarThreads(input: {
     toggleExecutionRoleHistory: (rowId: string) =>
       setOpenExecutionRoleHistories((current) => {
         const next = new Set(current);
-        if (next.has(rowId)) next.delete(rowId);
+        if (next.delete(rowId)) next.delete(rowId + ":all");
         else next.add(rowId);
         return next;
       }),
+    keepFiledExecutionVisible: (threadKey: string) =>
+      setFiledExecutionKeys((current) => new Set(current).add(threadKey)),
     setFolderThreadOrder,
     renderedSettledThreads,
     visibleSnoozedThreads,
@@ -1934,6 +1955,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     openExecutionRoleHistories,
     setRoleView,
     toggleExecutionRoleHistory,
+    keepFiledExecutionVisible,
     setFolderThreadOrder,
     renderedSettledThreads,
     visibleSnoozedThreads,
@@ -2239,19 +2261,21 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     if (!parent && folderThreadPlacements[key]?.section === "history")
       toggleProjectHistory(folder.group.projectKey, true);
   };
+  const focusSidebarRow = (rowId: string, block: ScrollLogicalPosition) =>
+    requestAnimationFrame(() => {
+      const row = sidebarContentRef.current?.querySelector<HTMLElement>(
+        `[data-sidebar-row="${CSS.escape(rowId)}"]`,
+      );
+      row?.focus({ preventScroll: true });
+      row?.scrollIntoView({ block, inline: "nearest" });
+    });
   const locateCurrentThread = () => {
     if (routeRowThreadKey === null) return;
     priorTreeScroll.current = null;
     clearThreadSearch();
     setActivityFilter("all");
     revealThreadFolder(routeRowThreadKey);
-    requestAnimationFrame(() => {
-      const row = sidebarContentRef.current?.querySelector<HTMLElement>(
-        `[data-sidebar-row="${CSS.escape(routeRowThreadKey)}"]`,
-      );
-      row?.focus({ preventScroll: true });
-      row?.scrollIntoView({ block: "center", inline: "nearest" });
-    });
+    focusSidebarRow(routeRowThreadKey, "center");
   };
   const selectThreadSearchResult = (thread: EnvironmentThreadShell) => {
     priorTreeScroll.current = null;
@@ -2944,6 +2968,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
         });
       }
       if (group.section === "execution") {
+        keepFiledExecutionVisible(source);
         toggleExecutionFolder(group.controllerKey, true);
       } else {
         const section = group.section;
@@ -4743,6 +4768,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                                     );
                                   }}
                                   threads={execution.threads}
+                                  historyCount={execution.historyCount}
                                   count={Math.max(execution.threads.length, expectedCount)}
                                   loadThreadKeys={[...loadThreadKeys].sort().join("\n")}
                                   onToggle={() => toggleExecutionFolder(key, !execution.open)}
@@ -4790,14 +4816,10 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                                     entry.history,
                                     roleRow,
                                     openExecutionRoleHistories,
-                                    execution.managedHistory,
                                   );
                                   for (const child of shown)
                                     childItems.push(renderChild(child, roleRow));
-                                  if (
-                                    entry.history.length > HISTORY_PREVIEW_COUNT &&
-                                    execution.managedHistory
-                                  ) {
+                                  if (entry.history.length > HISTORY_PREVIEW_COUNT) {
                                     const all = shown.length === entry.history.length;
                                     childItems.push(
                                       <li
@@ -4810,9 +4832,10 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                                           data-sidebar-row={roleRow + ":all"}
                                           data-sidebar-parent={roleRow}
                                           aria-expanded={all}
-                                          onClick={() =>
-                                            toggleExecutionRoleHistory(roleRow + ":all")
-                                          }
+                                          onClick={() => {
+                                            toggleExecutionRoleHistory(roleRow + ":all");
+                                            if (all) focusSidebarRow(roleRow, "nearest");
+                                          }}
                                         >
                                           {all
                                             ? gt("Show less history")

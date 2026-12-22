@@ -1,4 +1,5 @@
 import type { AgentFeedbackMode } from "@t3tools/contracts";
+import { coordinatorGuidance, type CoordinatorBand } from "./CoordinatorBudget.ts";
 import type { V2TurnStartParams__AdditionalContextEntry } from "effect-codex-app-server/schema";
 import { buildRuntimeInstructions } from "@t3tools/provider-core/server/runtimeInstructions";
 
@@ -34,6 +35,7 @@ const toolInstructions = (availability: boolean | T3CodeToolAvailability): strin
 };
 
 export interface CodexRuntimeInfo {
+  readonly coordinatorBudget?: CoordinatorBand | undefined;
   readonly agentFeedback?: AgentFeedbackMode;
   readonly assignedLeaf?: boolean | undefined;
   readonly model: string;
@@ -65,8 +67,10 @@ export function buildCodexAdditionalContext(
     // Each request re-reads the whole chat, so needless calls are the largest avoidable cost.
     t3_code_call_cost: {
       kind: "application",
-      value:
-        "Every tool call re-sends your whole context, so make few, complete calls. Omit `yield_time_ms`, or raise it for slow commands: a short yield saves no time and adds a `wait`. When you must `wait`, use at least 60000 ms; it returns when the command ends. Batch independent reads in one `exec`.",
+      value: runtime.assignedLeaf
+        ? "Every tool call re-sends your whole context, so make few, complete calls. Omit `yield_time_ms`, or raise it for slow commands: a short yield saves no time and adds a `wait`. When you must `wait`, use at least 60000 ms; it returns when the command ends. Batch independent reads in one `exec`."
+        : 'Batch independent reads and checks in one exec. Omit `yield_time_ms` or raise it. For long jobs use // @exec: {"yield_time_ms":180000} and drain the same session via write_stdin in that exec. Use at least 60000 ms for wait. Reuse verified results until inputs change. Never repeat a write on a lost receipt. ' +
+          coordinatorGuidance(runtime.coordinatorBudget ?? "unknown"),
     },
     t3_code_runtime: {
       kind: "application",

@@ -17,6 +17,9 @@ interface Assignment {
   readonly workstream?: string | undefined;
   readonly deliverable?: string | undefined;
   readonly role?: string | undefined;
+  readonly experimentLane?: DeliveryRequest["experimentLane"];
+  readonly reviewOf?: DeliveryRequest["reviewOf"];
+  readonly reviewKind?: DeliveryRequest["reviewKind"];
   readonly fresh?: boolean | undefined;
   readonly blind?: boolean | undefined;
   readonly handoff?: string | undefined;
@@ -51,6 +54,8 @@ export const deliveryRequest = Effect.fn("mcp.deliveryRequest")(function* (
     new OrchestratorMcpFailure({ code: "invalid_request", message });
   if (assignment.blind && (!advisory || !assignment.fresh || assignment.handoff))
     return yield* fail("Blind review requires an advisory role, fresh:true and no handoff.");
+  if (assignment.experimentLane && role !== "experiment")
+    return yield* fail("Only the experiment role accepts experimentLane.");
   if (!deliverable) {
     if (assignment.workstream)
       return yield* fail("Provide the current deliverable together with its workstream.");
@@ -79,6 +84,9 @@ export const deliveryRequest = Effect.fn("mcp.deliveryRequest")(function* (
     writePaths,
     resources,
     advisory,
+    ...(assignment.experimentLane ? { experimentLane: assignment.experimentLane } : {}),
+    ...(assignment.reviewOf ? { reviewOf: assignment.reviewOf } : {}),
+    ...(assignment.reviewKind ? { reviewKind: assignment.reviewKind } : {}),
     label: Array.from(title?.trim() || deliverable)
       .slice(0, 96)
       .join("")

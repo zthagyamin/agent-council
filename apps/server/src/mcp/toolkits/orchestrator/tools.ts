@@ -313,7 +313,7 @@ const ThreadSendTool = Tool.make("t3_thread_send", {
 
 const ThreadWaitTool = Tool.make("t3_thread_wait", {
   description:
-    "Wait for a thread's run to finish. No `runId`: latest. Idle: at once. Omit `timeoutMs`: it also returns when the run needs approval or someone writes to you, and every short wait re-reads your whole context. On timeout, with `next` end your turn; without, call again.",
+    "Wait for completion, approval or steering. Default latest run, idle returns immediately. `alsoWaitFor` returns first ready peer. Omit `timeoutMs`. On timeout end turn if `next`, else wait again.",
   parameters: OrchestratorMcpThreadWaitInput,
   success: OrchestratorMcpThreadWaitResult,
   failure: OrchestratorMcpFailure,

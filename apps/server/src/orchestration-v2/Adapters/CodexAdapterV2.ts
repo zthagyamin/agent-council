@@ -16,6 +16,14 @@ import {
   type CodexTurnTokenUsageState,
 } from "../../provider/CodexTurnTokenUsage.ts";
 import type { ManagedServerProvider } from "@t3tools/provider-core/server/snapshot";
+import { setCoordinatorHint, clearCoordinatorHint } from "../../provider/coordinatorPacing.ts";
+import {
+  coordinatorBand,
+  createCoordinatorBudget,
+  readCreditSample,
+  type CoordinatorBand,
+  type CreditSample,
+} from "../../provider/CoordinatorBudget.ts";
 import type { CodexEffectiveRuntime } from "../../provider/CodexManagedRuntime.ts";
 import { classifyCodexManagedError } from "../../provider/CodexManagedErrors.ts";
 import {
@@ -974,6 +982,7 @@ export const buildCodexTurnStartParams = Effect.fn("CodexAdapterV2.buildCodexTur
     readonly runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy;
     readonly modelSelection: ModelSelection;
     readonly hasT3Mcp?: boolean;
+    readonly coordinatorBudget?: CoordinatorBand;
     readonly agentFeedback?: AgentFeedbackMode;
     readonly browserToolsAvailable?: boolean;
     readonly deviceToolsAvailable?: boolean;
@@ -1044,6 +1053,7 @@ export const buildCodexTurnStartParams = Effect.fn("CodexAdapterV2.buildCodexTur
               reasoningEffort: effort ?? undefined,
               agentFeedback: input.agentFeedback ?? "off",
               assignedLeaf: input.runtimePolicy.assignedLeaf === true,
+              coordinatorBudget: input.coordinatorBudget,
             },
             {
               browser: input.browserToolsAvailable ?? true,
@@ -2105,7 +2115,7 @@ export const createCodexAdapterV2 = Effect.fn("CodexAdapterV2.createCodexAdapter
   { instanceId, environment, enabled, config }: ProviderAdapterDriverCreateInput<CodexSettings>,
   hooks: Pick<
     CodexAdapterV2Options,
-    "onUsageLimits" | "resolveRuntime" | "compatibility" | "models"
+    "onUsageLimits" | "resolveRuntime" | "compatibility" | "models" | "usageSnapshot"
   > = {},
 ) {
   const clientFactory = yield* CodexAppServerClientFactory;
@@ -2161,6 +2171,8 @@ export interface CodexAdapterV2Options {
   readonly environment: NodeJS.ProcessEnv;
   readonly clientFactory: CodexAppServerClientFactoryShape;
   readonly onUsageLimits?: ManagedServerProvider["applyUsageLimits"];
+  /** In-memory snapshot only. Never start an account probe to report controller cost. */
+  readonly usageSnapshot?: ManagedServerProvider["getSnapshot"];
   /** The provider's published models, read per turn for catalog defaults. */
   readonly models?: Effect.Effect<ReadonlyArray<ServerProviderModel>>;
   readonly resolveRuntime?: Effect.Effect<CodexEffectiveRuntime, ProviderSetupError, Scope.Scope>;
@@ -2395,6 +2407,29 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           now,
         });
         const rateLimitSnapshot = yield* Ref.make<CodexRateLimitSnapshot | undefined>(undefined);
+        const readBand = Effect.fnUntraced(function* () {
+          const snap = adapterOptions.usageSnapshot
+            ? yield* adapterOptions.usageSnapshot
+            : undefined;
+          if (
+            !snap ||
+            snap.auth.status !== "authenticated" ||
+            snap.auth.endpoint ||
+            snap.auth.type !== "chatgpt"
+          )
+            return "unknown" as const;
+          return coordinatorBand(snap.usageLimits, DateTime.toEpochMillis(yield* DateTime.now));
+        });
+        // All counters live on the actual turn. Nothing is copied to a subsequent run or a child.
+        const budgetByTurn = new WeakMap<
+          ActiveCodexTurnContext,
+          {
+            readonly guard: ReturnType<typeof createCoordinatorBudget>;
+            sample?: CreditSample | undefined;
+            lastMessage?: string;
+            session?: object;
+          }
+        >();
         const limitedTurnItems = yield* Ref.make(
           new Map<ProviderThreadId, Extract<OrchestrationV2TurnItem, { type: "error" }>>(),
         );
@@ -2420,6 +2455,13 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             state.byTurnId.clear();
             state.activeTurnId = context.nativeTurnId;
             getCodexTurnAccumulator(state, context.nativeTurnId);
+            if (
+              context.subagent === null &&
+              !context.input.runtimePolicy.assignedLeaf &&
+              context.projectionRunId !== null
+            ) {
+              budgetByTurn.set(context, { guard: createCoordinatorBudget() });
+            }
           }
         };
         const markSubagentUsage = (context: ActiveCodexTurnContext) => {
@@ -5401,8 +5443,81 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           }).pipe(Effect.orDie),
         );
 
+        // Updating one existing timeline notice cannot wake the model or start a turn.
+        const updateBudgetNotice = Effect.fnUntraced(function* (
+          context: ActiveCodexTurnContext,
+          finished: boolean,
+        ) {
+          const budget = budgetByTurn.get(context);
+          if (finished && budget?.session) clearCoordinatorHint(budget.session, budget);
+          const nativeId = context.providerThread.nativeThreadRef?.nativeId;
+          if (!budget || !nativeId) return;
+          const usage = usageStateForThread(nativeId).byTurnId.get(context.nativeTurnId);
+          if (!usage) return;
+          const note = finished
+            ? budget.guard.finish()
+            : budget.guard.observe(
+                yield* readBand(),
+                usage.inputTokens,
+                usage.outputTokens,
+                budget.sample,
+              );
+          if (!note || note.message === budget.lastMessage) return;
+          budget.lastMessage = note.message;
+          if (!finished) {
+            const session = yield* readMcpSession(context.projectionThreadId);
+            if (
+              session &&
+              session.providerSessionId === input.providerSessionId &&
+              session.providerInstanceId === adapterOptions.instanceId
+            ) {
+              budget.session = session;
+              setCoordinatorHint(session, budget, note.repeated);
+            }
+          }
+          const nativeItemId = "coordinator-budget:" + context.providerTurnId;
+          const now = yield* DateTime.now;
+          const { ordinal, startedAt } = yield* resolveItemPosition(context, nativeItemId, now);
+          yield* emitProviderEvent({
+            type: "turn_item.updated",
+            driver: CODEX_PROVIDER,
+            turnItem: {
+              id: idAllocator.derive.turnItemFromProviderItem({
+                driver: CODEX_PROVIDER,
+                nativeItemId,
+              }),
+              threadId: context.projectionThreadId,
+              runId: context.projectionRunId,
+              nodeId: context.providerNodeId,
+              providerThreadId: context.providerThread.id,
+              providerTurnId: context.providerTurnId,
+              nativeItemRef: { ...codexNativeItemRef(nativeItemId), strength: "weak" },
+              parentItemId: null,
+              ordinal,
+              type: "system_notice",
+              status: "completed",
+              level: "info",
+              title: "总控用量",
+              message: note.message,
+              startedAt,
+              completedAt: now,
+              updatedAt: now,
+            },
+          });
+        });
+
         yield* client.handleServerNotification("account/rateLimits/updated", (payload) =>
           Effect.gen(function* () {
+            if (!payload.rateLimits.limitId || payload.rateLimits.limitId === "codex") {
+              const sample = readCreditSample(
+                payload.rateLimits,
+                DateTime.toEpochMillis(yield* DateTime.now),
+              );
+              for (const context of (yield* Ref.get(activeTurns)).values()) {
+                const budget = budgetByTurn.get(context);
+                if (budget) budget.sample = sample;
+              }
+            }
             const previous = yield* Ref.getAndUpdate(rateLimitSnapshot, (previous) =>
               mergeCodexRateLimits(previous, payload.rateLimits),
             );
@@ -5463,6 +5578,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             if (context === undefined) {
               return;
             }
+            yield* updateBudgetNotice(context, false);
             const now = yield* DateTime.now;
             yield* emitProviderEvent({
               type: "provider_turn.updated",
@@ -6091,6 +6207,15 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 },
               );
               const artifacts = yield* buildCommandExecutionArtifacts(context, payload.item);
+              if (
+                !settledUnknown &&
+                !userStopped &&
+                artifacts.turnItem.type === "command_execution"
+              ) {
+                budgetByTurn
+                  .get(context)
+                  ?.guard.command(payload.item.id, artifacts.turnItem, payload.item.cwd);
+              }
               yield* emitProviderEvent({
                 type: "node.updated",
                 driver: CODEX_PROVIDER,
@@ -7431,6 +7556,8 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 (goalsByNativeThread.get(nativeThreadId)?.status === "active" ||
                   (activation !== undefined && !activation.stopped));
               const executedModel = reportedTurnModel(nativeThreadId ?? "", input.nativeTurnId);
+              yield* updateBudgetNotice(input.context, true);
+              budgetByTurn.delete(input.context);
               const completedTurn: OrchestrationV2ProviderTurn = {
                 id: input.context.providerTurnId,
                 providerThreadId: input.context.providerThread.id,
@@ -8159,6 +8286,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               runtimePolicy: turnInput.runtimePolicy,
               modelSelection: turnInput.modelSelection,
               hasT3Mcp: mcpSession !== undefined,
+              coordinatorBudget: yield* readBand(),
               agentFeedback: turnInput.agentFeedback ?? "off",
               browserToolsAvailable: mcpSession?.browserToolsAvailable ?? true,
               deviceToolsAvailable: mcpSession?.capabilities?.has("device") ?? false,

@@ -9881,7 +9881,9 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         AND t.project_id = ${peer.projectId}
         AND t.thread_id GLOB 'mcp:launch:*'
         AND ${shellLaunchOwner} = ${peer.owner}
-        AND ${indexedField("$.deliveryClaim.isolated")} IS NOT 1 AND (${indexedField("$.executionRole")} IS NOT NULL OR EXISTS (
+        AND (${indexedField("$.deliveryClaim.isolated")} IS NOT 1
+          OR (${indexedField("$.deliveryClaim.parallelSeat")} = 1 AND ${indexedField("$.deliveryClaim.blind")} IS NOT 1))
+        AND (${indexedField("$.executionRole")} IS NOT NULL OR EXISTS (
           SELECT 1 FROM orchestration_v2_projection_messages original
           WHERE original.message_id = t.thread_id AND original.thread_id = t.thread_id
             AND CASE WHEN json_valid(original.payload_json) THEN

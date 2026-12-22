@@ -103,7 +103,20 @@ describe("applyUsageLimitsUpdate", () => {
       resetCredits,
       zeroSpendCap: true,
       creditsAvailable: true,
+      creditsCheckedAt: published.checkedAt,
     });
+    const tick = applyUsageLimitsUpdate({
+      previous: next,
+      checkedAt: "2026-09-03T12:25:00.000Z",
+      update: { windows: [{ ...session, usedPercent: 62 }] },
+    });
+    expect(tick?.creditsCheckedAt).toBe(published.checkedAt);
+    const failed = resolveUsageLimitsAfterProbe({
+      published: tick,
+      probed: { checkedAt, windows: [], unavailable: { reason: "probeFailed" } },
+    });
+    expect(failed?.windows).toEqual(tick?.windows);
+    expect(failed?.creditsAvailable).not.toBe(true);
   });
 });
 

@@ -1,9 +1,12 @@
 import { McpAttachmentInput } from "../attachment/input.ts";
 import { PeerAssignment, PeerDecision } from "./peerCollaboration.ts";
+import { ReviewVerdict } from "./reviewRouting.ts";
+import * as Path from "effect/Path";
 import {
   clampedPositiveInt,
   NonNegativeInt,
   ModelSelection,
+  MessageId,
   TrimmedNonEmptyString,
   ThreadId,
   RunId,
@@ -134,6 +137,35 @@ const ProjectCloneTool = Tool.make("t3_project_clone", {
   .annotate(Tool.Destructive, true)
   .annotate(Tool.OpenWorld, true)
   .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromAssignedPeerThreads);
+const ReviewOutcomeTool = Tool.make("t3_review_outcome", {
+  failure: OrchestratorMcpFailure,
+  failureMode: "return",
+  description:
+    "Verify your own completed review locally. Judge the review, not the work: confirmed includes a reproduced defect or verified pass. Skip unverified results. Corrections need replaces.",
+  parameters: Schema.Struct({
+    threadId: ThreadId,
+    runId: RunId,
+    revision: MessageId,
+    outcome: ReviewVerdict,
+    replaces: Schema.optional(ReviewVerdict),
+  }),
+  success: Schema.Struct({
+    status: Schema.Literals(["recorded", "corrected", "duplicate", "already_scored"]),
+    attribution: Schema.optional(Schema.Literals(["reported", "assigned"])),
+  }),
+  dependencies: [
+    McpInvocationContext.McpInvocationContext,
+    ThreadManagementService.ThreadManagementService,
+    FileSystem.FileSystem,
+    Path.Path,
+    ServerConfig.ServerConfig,
+    Digest.Digest,
+  ],
+})
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.OpenWorld, false)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromAssignedPeers);
+
 const ThreadLaunchTool = Tool.make("t3_thread_launch", {
   ...shared,
   description:
@@ -195,6 +227,7 @@ const ThreadLaunchTool = Tool.make("t3_thread_launch", {
     ThreadLaunchService.ThreadLaunchService,
     ManagedProjectFolders.ManagedProjectFolders,
     GitVcsDriver.GitVcsDriver,
+    Path.Path,
     FileSystem.FileSystem,
     ServerConfig.ServerConfig,
     ServerSettings.ServerSettingsService,
@@ -209,6 +242,7 @@ const ThreadLaunchTool = Tool.make("t3_thread_launch", {
 
 export const ProjectToolkit = Toolkit.make(
   ThreadLaunchTool,
+  ReviewOutcomeTool,
   ProjectListTool,
   ProjectReadTool,
   ProjectCreateTool,

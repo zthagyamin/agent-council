@@ -60,6 +60,7 @@ import {
   selectPeerModel,
 } from "./peerCollaboration.ts";
 import { continuePeer, localPeer, replayPeerSend, serializePeerLaunch } from "./peerSessions.ts";
+import { recordReview, reviewHistory } from "./reviewOutcomes.ts";
 
 const isAboveCeilingError = Schema.is(OrchestratorRuntimeModeAboveCeilingError);
 
@@ -234,6 +235,9 @@ const withSavedProjectSettingsAfterCreate = withSavedProjectSettings.pipe(
 );
 
 export const layer = McpToolAccess.toLayer(ProjectToolkit, {
+  t3_review_outcome: McpToolAccess.actsAsCaller((input) =>
+    recordReview(input).pipe(serializePeerLaunch(true)),
+  ),
   t3_thread_launch: McpToolAccess.startsThreads(
     (input) => input,
     (input, { runtimeMode, interactionMode, linkOrigin }) =>
@@ -363,6 +367,7 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
           launched === null || launched.deletedAt !== null ? undefined : launched.modelSelection;
         const replaying = launchedModel !== undefined;
         let decision: typeof PeerDecision.Type | undefined;
+        let minimumRemaining: number | undefined;
         if (assignment && launchedModel) {
           // Several roles share a model. Check the actual accepted brief, including pre-upgrade launches.
           const original = yield* context.threads
@@ -433,11 +438,22 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
             ),
             input.modelSelection,
             caller?.modelSelection,
+            peerRequest &&
+              assignment.role === "reviewer" &&
+              !assignment.blind &&
+              !input.modelSelection &&
+              assignment.workstream &&
+              assignment.deliverable &&
+              peerRequest.context.caller.projectId === projectId
+              ? yield* reviewHistory(projectId, peerRequest.context.caller.id)
+              : [],
           );
           validatedModelSelection = choice.selection;
+          minimumRemaining = choice.minimumRemaining;
           decision = {
             role: assignment.role,
             quota: choice.quota,
+            ...(choice.routing ? { routing: choice.routing } : {}),
             ...(choice.budgetFallback ? { budgetFallback: choice.budgetFallback } : {}),
             session: assignment.blind ? "fresh" : "new",
           };
@@ -567,7 +583,15 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
             : runtimeMode;
         if (!replaying) {
           const providers = yield* (yield* ProviderRegistry.ProviderRegistry).getProviders;
-          yield* checkDispatchBudget(providers, modelSelection);
+          const quota = yield* checkDispatchBudget(
+            providers,
+            modelSelection,
+            undefined,
+            decision && minimumRemaining !== undefined
+              ? { ...decision, minimumRemaining }
+              : decision,
+          );
+          if (decision && quota) decision = { ...decision, quota };
           startedRuntimeMode = yield* resolveRuntimeMode(
             startedRuntimeMode,
             advisory ? "approval-required" : input.runtimeMode,
@@ -592,6 +616,7 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
             interactionMode: advisory ? "plan" : interactionMode,
             worktreePath: strategy?.type === "existing_worktree" ? strategy.worktreePath : null,
             quota: decision.quota,
+            ...(decision.routing ? { routing: decision.routing } : {}),
             ...(decision.budgetFallback ? { budgetFallback: decision.budgetFallback } : {}),
             outputSchema: input.outputSchema,
           }).pipe(
@@ -612,7 +637,12 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
                 input.title,
                 advisory,
               ));
-            if (claim) delivery = { ...claim, isolated: true };
+            if (claim)
+              delivery = {
+                ...claim,
+                isolated: true,
+                ...(peerRequest.assignment.deliverable ? { parallelSeat: true as const } : {}),
+              };
           }
         }
         if (decision && delivery)

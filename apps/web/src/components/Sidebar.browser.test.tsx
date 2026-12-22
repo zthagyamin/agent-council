@@ -413,7 +413,9 @@ describe("project folder activity order", () => {
     stack.defer(() => vi.unstubAllEnvs());
     const projectRow = project("Reports");
     const root = threadShell(projectRow.id, 810);
-    const baseMs = Date.now();
+    const baseMs = Date.parse("2026-03-10T12:00:00Z");
+    vi.setSystemTime(baseMs);
+    stack.defer(() => vi.useRealTimers());
     const sharedUpdatedAt = new Date(baseMs - 60_000).toISOString();
     const children = [26, 27, 28, 29, 30].map((phase, i) => {
       const orig = threadShell(projectRow.id, 811 + i);
@@ -479,7 +481,9 @@ describe("project folder activity order", () => {
     stack.defer(() => vi.unstubAllEnvs());
     const projectRow = project("Media");
     const root = { ...threadShell(projectRow.id, 910), title: "Content controller" };
-    const baseMs = Date.now();
+    const baseMs = Date.parse("2026-03-10T12:00:00Z");
+    vi.setSystemTime(baseMs);
+    stack.defer(() => vi.useRealTimers());
     const makePeer = (index: number, role: "backend" | "reviewer" | "paper", title: string) => {
       const orig = threadShell(projectRow.id, 911 + index);
       const stamp = new Date(baseMs - (index + 1) * 60_000).toISOString();
@@ -599,6 +603,8 @@ describe("project folder activity order", () => {
 
   it("keeps outstanding work visible and finds folded role history from search", async () => {
     using stack = new DisposableStack();
+    vi.setSystemTime(Date.parse("2026-03-10T12:00:00Z"));
+    stack.defer(() => vi.useRealTimers());
     const previous = getClientSettings();
     stack.defer(() => __setClientSettingsForTests(previous));
     vi.stubEnv("VITE_T3_SIDEBAR_AUTOMATIC_EXECUTION_SINCE", "2026-01-02T00:00:00Z");
@@ -677,6 +683,8 @@ describe("project folder activity order", () => {
         ...experiment,
         title: "First protocol",
         createdAt: "2026-01-07T00:00:00Z",
+        // A current team member must be inside the 72-hour idle window on any test date.
+        latestUserMessageAt: "2026-03-10T11:00:00Z",
         source: {
           ...experiment.source,
           status: "completed" as const,

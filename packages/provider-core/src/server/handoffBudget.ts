@@ -327,6 +327,53 @@ function fitOutline(turns: ReadonlyArray<OrchestrationV2HistoricalMessage>, budg
 
 const MAX_LISTED_OMITTED_ITEMS = 20;
 const CONVERSATION_KINDS = new Set(["user_message", "assistant_message", "proposed_plan", "error"]);
+const RECENT_WHOLE_TURNS = 5;
+const RECENT_INTERIM_ITEM_BYTES = 1_024;
+const RECENT_INTERIM_TOTAL_BYTES = 4_096;
+
+const isInstructionMessage = (message: OrchestrationV2HistoricalMessage) =>
+  message.kind === "user_message" && !message.usageLimitResume && !isCompactionCommand(message);
+
+const isCompletedMessage = (message: OrchestrationV2HistoricalMessage) =>
+  message.status === "completed" &&
+  (message.runStatus === undefined || message.runStatus === "completed");
+
+const isVerifiedFileChange = (message: OrchestrationV2HistoricalMessage) =>
+  message.kind === "file_change" && message.status === "completed";
+
+/** Track the last assistant answer per (runId, instruction-segment) so null runIds do not collapse. */
+function finalAnswerIndexSet(
+  messages: ReadonlyArray<OrchestrationV2HistoricalMessage>,
+): Set<number> {
+  const lastBySegment = new Map<string, number>();
+  let segment = 0;
+  for (let index = 0; index < messages.length; index++) {
+    const message = messages[index]!;
+    if (isInstructionMessage(message)) {
+      segment++;
+      continue;
+    }
+    if (message.kind === "assistant_message") {
+      lastBySegment.set(`${message.runId ?? "null"}:${segment}`, index);
+    }
+  }
+  return new Set(lastBySegment.values());
+}
+
+function turnSegmentBounds(messages: ReadonlyArray<OrchestrationV2HistoricalMessage>) {
+  const segments: Array<number> = [];
+  let segment = 0;
+  let lastRunId: string | null = null;
+  for (let index = 0; index < messages.length; index++) {
+    const message = messages[index]!;
+    if (isInstructionMessage(message) || (message.runId !== null && message.runId !== lastRunId)) {
+      segment++;
+    }
+    if (message.runId !== null) lastRunId = message.runId;
+    segments.push(segment);
+  }
+  return { segments, latestSegment: segment };
+}
 
 export function selectHistory(input: {
   readonly messages: ReadonlyArray<OrchestrationV2HistoricalMessage>;
@@ -383,29 +430,149 @@ export function selectHistory(input: {
   };
   const outlineBudget =
     input.outline !== undefined && (input.outline.length > 0 || overflows())
-      ? Math.floor(input.budget / OUTLINE_BUDGET_SHARE)
+      ? Math.min(Math.max(0, remaining), Math.floor(input.budget / OUTLINE_BUDGET_SHARE))
       : 0;
   remaining -= outlineBudget;
   const tryAdd = (index: number) => {
     const message = messages[index];
-    if (message === undefined || selected.has(index) || message.text.length > remaining) return;
+    if (message === undefined || selected.has(index) || message.text.length > remaining)
+      return false;
     const cost = itemCost(message);
-    if (cost > remaining) return;
+    if (cost > remaining) return false;
     selected.add(index);
     remaining -= cost;
+    return true;
   };
   // Tool items also carry role "assistant", so priority goes by kind. Conversation fills before
-  // tool activity, except the latest activity item (the newest outcome) and the latest file change.
+  // tool activity, except the latest command outcome and the latest verified file change.
   const isTurn = (message: OrchestrationV2HistoricalMessage) =>
     CONVERSATION_KINDS.has(message.kind);
-  // A usage-limit resume or a bare /compact is still history, but it carries no new user instruction.
-  const isInstruction = (message: OrchestrationV2HistoricalMessage) =>
-    message.kind === "user_message" && !message.usageLimitResume && !isCompactionCommand(message);
-  tryAdd(messages.findLastIndex(isInstruction));
-  tryAdd(messages.findLastIndex((message) => message.kind === "assistant_message"));
-  tryAdd(messages.findIndex(isInstruction));
-  tryAdd(messages.findLastIndex((message) => !isTurn(message)));
-  tryAdd(messages.findLastIndex((message) => message.kind === "file_change"));
+  const isHumanInstruction = (message: OrchestrationV2HistoricalMessage) =>
+    isInstructionMessage(message) && !message.relayed;
+  const finalAnswers = finalAnswerIndexSet(messages);
+  const { segments, latestSegment } = turnSegmentBounds(messages);
+
+  const findPreferredIndex = (
+    fromEnd: boolean,
+    primary: (message: OrchestrationV2HistoricalMessage, index: number) => boolean,
+    fallback: (message: OrchestrationV2HistoricalMessage, index: number) => boolean,
+  ) => {
+    const hit = fromEnd ? messages.findLastIndex(primary) : messages.findIndex(primary);
+    return hit !== -1
+      ? hit
+      : fromEnd
+        ? messages.findLastIndex(fallback)
+        : messages.findIndex(fallback);
+  };
+
+  // Defer any single oversized core anchor (>50% of message budget) until smaller core anchors are placed.
+  const monopolyLimit = Math.floor(Math.max(0, remaining) / 2);
+  const deferredCore: Array<number> = [];
+  const tryCore = (index: number) => {
+    if (index < 0 || selected.has(index)) return;
+    const message = messages[index]!;
+    if (message.text.length > monopolyLimit || itemCost(message) > monopolyLimit) {
+      deferredCore.push(index);
+      return;
+    }
+    tryAdd(index);
+  };
+
+  const latestInstruction = findPreferredIndex(true, isHumanInstruction, isInstructionMessage);
+  const originalGoal = findPreferredIndex(false, isHumanInstruction, isInstructionMessage);
+  const latestConclusion = messages.findLastIndex(
+    (message) => message.kind === "assistant_message" || message.kind === "proposed_plan",
+  );
+  tryCore(latestInstruction);
+  tryCore(originalGoal);
+  for (const index of deferredCore) tryAdd(index);
+  // With room for an outline, keep short evidence before a very long answer.
+  // Otherwise there would be no trace of the command or file in the handoff.
+  const latestConclusionSegment =
+    latestConclusion >= 0 ? segments[latestConclusion]! : latestSegment;
+  const supportingItems = [
+    messages.findLastIndex(
+      (message, index) =>
+        segments[index]! < latestConclusionSegment &&
+        (message.kind === "proposed_plan" || finalAnswers.has(index)),
+    ),
+    messages.findLastIndex((message) => message.kind === "proposed_plan"),
+    messages.findLastIndex(isVerifiedFileChange),
+    findPreferredIndex(
+      true,
+      (message) => message.kind === "command_execution",
+      (message) => !isTurn(message),
+    ),
+  ];
+  if (
+    latestConclusion >= 0 &&
+    outlineBudget >= jsonByteLength(OUTLINE_HEADER) + OUTLINE_EXCERPT_BYTES.min &&
+    (messages[latestConclusion]!.text.length > monopolyLimit ||
+      itemCost(messages[latestConclusion]!) > monopolyLimit)
+  ) {
+    for (const index of supportingItems) {
+      const item = messages[index];
+      if (
+        item &&
+        item.text.length <= RECENT_INTERIM_ITEM_BYTES &&
+        itemCost(item) <= RECENT_INTERIM_ITEM_BYTES
+      )
+        tryAdd(index);
+    }
+  }
+  tryAdd(latestConclusion);
+
+  if (
+    latestConclusion === -1 ||
+    !selected.has(latestConclusion) ||
+    !isCompletedMessage(messages[latestConclusion]!)
+  ) {
+    tryAdd(
+      findPreferredIndex(
+        true,
+        (message, index) =>
+          (message.kind === "proposed_plan" ||
+            (message.kind === "assistant_message" && finalAnswers.has(index))) &&
+          isCompletedMessage(message),
+        (message) => message.kind === "assistant_message" && isCompletedMessage(message),
+      ),
+    );
+  }
+  for (const index of supportingItems) tryAdd(index);
+
+  // Keep compact recent-turn interims whole before older history, without letting verbose dumps starve decisions.
+  const recentTurnFloor = Math.max(0, latestSegment - RECENT_WHOLE_TURNS + 1);
+  let recentInterimAllowance = Math.min(RECENT_INTERIM_TOTAL_BYTES, Math.floor(input.budget / 16));
+  for (let index = messages.length - 1; index >= 0; index--) {
+    const message = messages[index]!;
+    if (segments[index]! < recentTurnFloor) break;
+    if (
+      !isTurn(message) ||
+      message.relayed ||
+      isCompactionCommand(message) ||
+      isInstructionMessage(message) ||
+      message.kind === "proposed_plan" ||
+      finalAnswers.has(index)
+    )
+      continue;
+    const cost = message.text.length > RECENT_INTERIM_ITEM_BYTES ? Infinity : itemCost(message);
+    if (cost <= RECENT_INTERIM_ITEM_BYTES && cost <= recentInterimAllowance && tryAdd(index)) {
+      recentInterimAllowance -= cost;
+    }
+  }
+
+  for (let index = messages.length - 1; index >= 0; index--) {
+    const message = messages[index]!;
+    if (
+      isHumanInstruction(message) ||
+      message.kind === "proposed_plan" ||
+      finalAnswers.has(index) ||
+      message.kind === "error" ||
+      message.usageLimitResume
+    ) {
+      tryAdd(index);
+    }
+  }
   for (let index = messages.length - 1; index >= 0; index--) {
     if (isTurn(messages[index]!)) tryAdd(index);
   }
@@ -415,11 +582,6 @@ export function selectHistory(input: {
     .map((message) => message.itemId);
   const omittedItems = maxOmitted - selected.size;
   const priorOutline = input.outline ?? [];
-  const lastAnswers = new Map(
-    [...messages, ...priorOutline]
-      .filter((message) => message.kind === "assistant_message")
-      .map((message) => [message.runId, message.itemId]),
-  );
   const outline =
     outlineBudget === 0
       ? []
@@ -429,7 +591,9 @@ export function selectHistory(input: {
             ...messages.filter(
               (message, index) =>
                 !selected.has(index) &&
-                (isInstruction(message) || lastAnswers.get(message.runId) === message.itemId),
+                (isInstructionMessage(message) ||
+                  message.kind === "proposed_plan" ||
+                  finalAnswers.has(index)),
             ),
           ],
           outlineBudget,
@@ -448,18 +612,55 @@ const WORK_STATE_BYTES = 2_200;
 const OPEN_STEPS_BYTES = 800;
 const MAX_REQUESTS_AFTER_TASK_LIST = 5;
 
-/** Open steps of the last task list, unless later requests moved on from it. */
+/** Open steps of the last task list, unless later activity superseded or moved on from it. */
 function openStepsLine(items: ReadonlyArray<OrchestrationV2TurnItem>): string {
   const index = items.findLastIndex((item) => item.type === "todo_list");
   const list = items[index];
   if (list?.type !== "todo_list") return "";
-  const laterRequests = items.slice(index).filter((item) => item.type === "user_message").length;
+  if (list.status === "cancelled" || list.status === "failed") return "";
+  if (
+    list.parentItemId !== null &&
+    items.some(
+      (item) =>
+        item.id === list.parentItemId &&
+        item.type === "subagent" &&
+        item.status !== "running" &&
+        item.status !== "waiting" &&
+        item.status !== "pending" &&
+        item.status !== "idle",
+    )
+  ) {
+    return "";
+  }
+  if (
+    items
+      .slice(index + 1)
+      .some(
+        (item) =>
+          item.type === "proposed_plan" &&
+          item.planId !== list.planId &&
+          item.status !== "cancelled" &&
+          item.status !== "failed",
+      )
+  ) {
+    return "";
+  }
+  const laterRequests = items
+    .slice(index + 1)
+    .filter(
+      (item) =>
+        item.type === "user_message" &&
+        !(
+          isCompactionCommandMessage({ role: "user", text: item.text }) &&
+          item.attachments.length === 0
+        ),
+    ).length;
   const open = list.steps.filter((step) => step.status !== "completed");
   if (open.length === 0 || laterRequests > MAX_REQUESTS_AFTER_TASK_LIST) return "";
   const steps: Array<string> = [];
   let remaining = OPEN_STEPS_BYTES;
   for (const step of open) {
-    const text = `[${step.status}] ${step.text}`;
+    const text = `[${step.status}] ${step.text.replace(/\s+/gu, " ").trim()}`;
     remaining -= jsonByteLength(text);
     if (remaining < 0) break;
     steps.push(text);
@@ -471,7 +672,11 @@ function openStepsLine(items: ReadonlyArray<OrchestrationV2TurnItem>): string {
 /** Changed files by folder, newest first: whole file-change items rarely fit next to conversation. */
 function changedFilesLine(items: ReadonlyArray<OrchestrationV2TurnItem>, budget: number): string {
   const paths = new Set(
-    items.toReversed().flatMap((item) => (item.type === "file_change" ? changedPaths(item) : [])),
+    items
+      .toReversed()
+      .flatMap((item) =>
+        item.type === "file_change" && item.status === "completed" ? changedPaths(item) : [],
+      ),
   );
   const folders = new Map<string, Array<string>>();
   let remaining = budget;

@@ -1212,7 +1212,16 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
     ) : null;
 
   const assignmentLabel = props.inExecutionFolder ? thread.source.delivery?.label : undefined;
-  const memberRole = props.teamMember ? props.taskRole : undefined;
+  const lane = thread.source.delivery?.experimentLane;
+  const taskRole =
+    lane === "prediction"
+      ? gt("Prediction")
+      : lane === "scoring"
+        ? gt("Scoring")
+        : lane === "analysis"
+          ? gt("Analysis")
+          : props.taskRole;
+  const memberRole = props.teamMember ? taskRole : undefined;
   const standby =
     memberRole &&
     thread.source.status === "completed" &&
@@ -1573,7 +1582,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
               {props.taskRole ? (
                 <span className="flex min-w-0 flex-1 items-center gap-1 text-xs leading-4 text-sidebar-muted-foreground">
                   <span className="truncate">
-                    {memberRole ? (assignmentLabel ?? thread.title) : props.taskRole}
+                    {memberRole ? (assignmentLabel ?? thread.title) : taskRole}
                   </span>
                   {thread.source.delivery?.isolated && (
                     <span className="shrink-0 rounded bg-sidebar-row-hover px-1">

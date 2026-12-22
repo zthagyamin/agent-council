@@ -1954,7 +1954,63 @@ describe("OrchestratorMcpService provider resolution", () => {
     readonly driver: string;
     readonly lastMessageAt?: number;
     readonly blocks?: boolean;
+    readonly ready?: ThreadId;
+    readonly visible?: "current" | "stale" | "blind" | "commentary" | "foreign";
   }) {
+    const revision = MessageId.make("review-revision");
+    const messageId = MessageId.make("review-answer");
+    const runId = RunId.make("run:sibling");
+    const now = DateTime.makeUnsafe(1000);
+    const claim = {
+      owner: input.visible === "foreign" ? childThreadId : parentThreadId,
+      workstream: "test",
+      deliverable: "result",
+      role: "reviewer",
+      label: "review",
+      revision,
+      writePaths: [],
+      resources: [],
+      advisory: true,
+      ...(input.visible === "blind" ? { blind: true as const } : {}),
+    };
+    const visible = (id: ThreadId) => input.visible !== undefined && id === input.ready;
+    const projection = (id: ThreadId) =>
+      visible(id)
+        ? ({
+            ...idleThreadProjection(liveThreadShell(id)),
+            thread: {
+              ...liveThreadShell(id),
+              projectId,
+              deliveryClaim: claim,
+              createdBy: "agent",
+              creationSource: "mcp",
+            },
+            runs: [
+              {
+                id: runId,
+                status: "completed",
+                ordinal: 1,
+                providerInstanceId: codexInstanceId,
+                modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
+                requestedAt: now,
+                startedAt: now,
+                completedAt: now,
+                deliverySnapshot: claim,
+              },
+            ],
+            messages: [
+              {
+                id: messageId,
+                runId,
+                text: "verified from file",
+                role: "assistant",
+                createdBy: "agent",
+                creationSource: "provider",
+                streaming: false,
+              },
+            ],
+          } as unknown as OrchestrationV2ThreadProjection)
+        : childProjection;
     const events = yield* Queue.unbounded<OrchestrationV2StoredEvent>();
     const budgets = yield* Ref.make<ReadonlyArray<number>>([]);
     const dependencies = Layer.mergeAll(
@@ -1962,23 +2018,71 @@ describe("OrchestratorMcpService provider resolution", () => {
       NodeCrypto.layer,
       Layer.mock(ThreadManagementService.ThreadManagementService)({
         getThreadRecords: (threadId) =>
-          Effect.succeed(threadId === parentThreadId ? parentProjection([]) : childProjection),
-        getProjectThreadRecords: () => Effect.succeed(childProjection),
+          Effect.succeed(threadId === parentThreadId ? parentProjection([]) : projection(threadId)),
+        getProjectThreadRecords: ({ threadId }) =>
+          Effect.succeed({
+            ...projection(threadId),
+            thread: { ...projection(threadId).thread, id: threadId, projectId },
+          }),
+        getRunCount: () => Effect.succeed(1),
+        getTimelinePage: (id) =>
+          Effect.succeed({
+            totalItems: 1,
+            hasEarlier: false,
+            hasMore: false,
+            items: [
+              {
+                sourceThreadId: id,
+                sourceItemId: "answer-item",
+                position: 0,
+                visibility: "local",
+                item: {
+                  type: "assistant_message",
+                  messageId,
+                  runId,
+                  phase: input.visible === "commentary" ? "commentary" : "final_answer",
+                  title: null,
+                  updatedAt: now,
+                  status: "completed",
+                  text: "verified from file",
+                },
+              },
+            ],
+          } as never),
         getThreadShell: (threadId) =>
           Effect.succeed({
             ...liveThreadShell(threadId),
+            ...(visible(threadId)
+              ? {
+                  delivery: {
+                    ...claim,
+                    revision: input.visible === "stale" ? MessageId.make("superseded") : revision,
+                  },
+                  latestRunId: runId,
+                  status: "completed" as const,
+                  activeRunId: null,
+                }
+              : {}),
             latestUserMessageAt:
               input.lastMessageAt === undefined ? null : DateTime.makeUnsafe(input.lastMessageAt),
           }),
         getThreadEventSequence: () => Effect.succeed(0),
         streamStoredEventsFrom: () => Stream.fromQueue(events),
-        waitForThread: ({ timeoutMs }) =>
+        waitForThread: ({ timeoutMs, threadId, runId }) =>
           Ref.update(budgets, (seen) => [...seen, timeoutMs]).pipe(
-            Effect.andThen(input.blocks && timeoutMs > 1 ? Effect.never : Effect.void),
+            Effect.andThen(
+              input.blocks && timeoutMs > 1 && threadId !== input.ready
+                ? Effect.never
+                : Effect.void,
+            ),
             Effect.as({
-              threadId: childThreadId,
-              run: { id: "run:mcp-wait-child", status: "running" } as never,
-              timedOut: true,
+              threadId,
+              run: {
+                id: runId ?? "run:mcp-wait-child",
+                status: threadId === input.ready ? "completed" : "running",
+                ...(visible(threadId) ? { deliverySnapshot: claim } : {}),
+              } as never,
+              timedOut: threadId !== input.ready,
             }),
           ),
       }),
@@ -1997,11 +2101,15 @@ describe("OrchestratorMcpService provider resolution", () => {
       Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
     );
     const layer = layerOrchestratorService.pipe(Layer.provide(dependencies));
-    const wait = (timeoutMs?: number) =>
+    const wait = (
+      timeoutMs?: number,
+      alsoWaitFor?: ReadonlyArray<{ threadId: ThreadId; runId: RunId }>,
+    ) =>
       OrchestratorMcpService.OrchestratorMcpService.pipe(
         Effect.flatMap((service) =>
           service.waitForThread(scope, {
             threadId: childThreadId,
+            ...(alsoWaitFor ? { runId: RunId.make("run:first"), alsoWaitFor } : {}),
             ...(timeoutMs === undefined ? {} : { timeoutMs }),
           }),
         ),
@@ -2009,6 +2117,43 @@ describe("OrchestratorMcpService provider resolution", () => {
       );
     return { budgets, events, wait };
   });
+
+  it.effect("only folds a current, complete, owned answer into a grouped wait", () =>
+    Effect.gen(function* () {
+      const ready = ThreadId.make("mcp:launch:visible");
+      const sibling = { threadId: ready, runId: RunId.make("run:sibling") };
+      for (const visible of ["current", "stale", "blind", "commentary", "foreign"] as const) {
+        const h = yield* threadWaitHarness({ driver: "codex", ready, visible, blocks: true });
+        const result = yield* h.wait(undefined, [sibling]);
+        assert.equal(result.threadId, ready);
+        if (visible === "current")
+          assert.deepEqual(result.peerReply, {
+            text: "verified from file",
+            messageId: "review-answer",
+            revision: "review-revision",
+          });
+        else assert.isUndefined(result.peerReply, visible);
+      }
+    }),
+  );
+
+  it.effect(
+    "returns the exact finished sibling from one wait and rejects duplicate or self targets",
+    () =>
+      Effect.gen(function* () {
+        const ready = ThreadId.make("sibling");
+        const { budgets, wait } = yield* threadWaitHarness({ driver: "codex", ready });
+        const sibling = { threadId: ready, runId: RunId.make("run:sibling") };
+        for (const id of [parentThreadId, childThreadId]) {
+          const fail = yield* Effect.flip(wait(undefined, [{ ...sibling, threadId: id }]));
+          assert.isTrue("code" in fail && fail.code === "invalid_request");
+        }
+        assert.deepEqual(yield* Ref.get(budgets), []);
+        const blocking = yield* threadWaitHarness({ driver: "codex", blocks: true, ready });
+        const result = yield* blocking.wait(undefined, [sibling]).pipe(Effect.timeout("3 seconds"));
+        assert.include(result, { ...sibling, status: "completed", timedOut: false });
+      }),
+  );
 
   it.effect.each([
     { caller: "Codex", driver: "codex", now: 3_600_000, omitted: 270_000, capped: 270_000 },

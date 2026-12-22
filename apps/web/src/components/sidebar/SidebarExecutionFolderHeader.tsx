@@ -59,6 +59,7 @@ export function SidebarExecutionFolderHeader({
   expanded,
   count,
   threads,
+  historyCount,
   loadThreadKeys,
   onToggle,
   roleView,
@@ -73,6 +74,7 @@ export function SidebarExecutionFolderHeader({
   expanded: boolean;
   count: number;
   threads: readonly EnvironmentThreadShell[];
+  historyCount: number;
   loadThreadKeys: string;
   onToggle: () => void;
   roleView: boolean | undefined;
@@ -94,7 +96,15 @@ export function SidebarExecutionFolderHeader({
   const running = activity.running.length;
   const attentionLabel = gt("Need attention: {count}", { count: attention });
   const runningLabel = gt("{count} running", { count: running });
-  const loadedLabel = gt("{count} loaded", { count: threads.length });
+  const current = threads.length - historyCount;
+  const splitLabel = gt("Current: {current}. In history: {history}.", {
+    current,
+    history: historyCount,
+  });
+  const loadedLabel =
+    count > threads.length
+      ? gt("{loaded} of {count} loaded", { loaded: threads.length, count })
+      : gt("{count} loaded", { count: threads.length });
   const members =
     teamCount === undefined ? undefined : gt("Team members: {count}", { count: teamCount });
   const showViews = expanded && roleView !== undefined;
@@ -154,12 +164,14 @@ export function SidebarExecutionFolderHeader({
                     >
                       <UsersRoundIcon className="size-3.5" />
                       {teamCount}
-                      {count > threads.length ? "+" : null}
                     </span>
                   ) : (
-                    <span className="border-s border-sidebar-border ps-1">
-                      {threads.length}
-                      {count > threads.length ? `/${count}` : null}
+                    <span
+                      data-testid="execution-current-count"
+                      className="border-s border-sidebar-border ps-1"
+                    >
+                      {current}
+                      {count > threads.length ? "+" : null}
                     </span>
                   )}
                 </span>
@@ -167,6 +179,7 @@ export function SidebarExecutionFolderHeader({
               <TooltipPopup side="right">
                 <div className="flex flex-col gap-1">
                   {members && <span>{members}</span>}
+                  <span>{splitLabel}</span>
                   <span>{loadedLabel}</span>
                   <span>{attentionLabel}</span>
                   <span>{runningLabel}</span>
@@ -225,7 +238,7 @@ export function SidebarExecutionFolderHeader({
               </div>
             )}
             <span id={descriptionId} className="sr-only">
-              {members}
+              {members} {splitLabel}{" "}
               {gt("Loaded threads: {loaded}. Need attention: {attention}. Running: {running}.", {
                 loaded: threads.length,
                 attention,

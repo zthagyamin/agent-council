@@ -3372,6 +3372,87 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         event.type === "message.updated" && event.message.role === "assistant",
     );
 
+  it.effect("updates a single coordinator budget notice without another model turn", () =>
+    Effect.gen(function* () {
+      const nativeThreadId = "coordinator-budget-thread";
+      const nativeTurnId = "coordinator-budget-turn";
+      const usage = {
+        totalTokens: 1005,
+        inputTokens: 1000,
+        cachedInputTokens: 900,
+        outputTokens: 5,
+        reasoningOutputTokens: 1,
+      };
+      const entries: CodexReplay.CodexAppServerReplayEntry[] = [
+        ...codexReplayPreamble({ nativeThreadId, nativeTurnId, prompt: "Verify the result." }),
+      ];
+      for (let i = 1; i <= 35; i++) {
+        const total = {
+          inputTokens: 1000 * i,
+          cachedInputTokens: 900 * i,
+          outputTokens: 5 * i,
+          reasoningOutputTokens: i,
+          totalTokens: 1005 * i,
+        };
+        entries.push({
+          type: "emit_inbound",
+          label: "usage-" + i,
+          frame: {
+            method: "thread/tokenUsage/updated",
+            params: {
+              threadId: nativeThreadId,
+              turnId: nativeTurnId,
+              tokenUsage: { last: usage, total, modelContextWindow: 200000 },
+            },
+          },
+        });
+      }
+      entries.push({
+        type: "emit_inbound",
+        label: "complete",
+        frame: {
+          method: "turn/completed",
+          params: {
+            threadId: nativeThreadId,
+            turn: makeCodexReplayTurn({ id: nativeTurnId, status: "completed" }),
+          },
+        },
+      });
+      const harness = yield* makeCodexReplayHarness(
+        makeCodexReplayTranscript({ scenario: "coordinator-budget-notice", entries }),
+      );
+      yield* harness.runtime.startTurn(
+        makeCodexTestTurnInput({
+          threadId: harness.threadId,
+          providerThread: harness.providerThread,
+          now: yield* DateTime.now,
+          attemptId: RunAttemptId.make("budget-attempt"),
+          text: "Verify the result.",
+        }),
+      );
+      yield* harness.firstTerminal;
+      const items = harness.events.flatMap((e) =>
+        e.type === "turn_item.updated" && e.turnItem.type === "system_notice" ? [e.turnItem] : [],
+      );
+      assert.deepEqual(
+        items.map((item) => item.message.match(/(\d+) 次/)?.[1]),
+        ["16", "32", "35"],
+      );
+      assert.equal(new Set(items.map((item) => item.id)).size, 1);
+      assert.equal(items.at(-1)?.level, "info");
+      assert.isEmpty(assistantMessages(harness.events));
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          IdAllocator.layer,
+          McpProviderSessions.layer,
+          NodeServices.layer,
+          NodeCrypto.layer,
+        ),
+      ),
+    ),
+  );
+
   it.effect("keeps an asynchronous Codex question actionable after the turn completes", () =>
     Effect.gen(function* () {
       const nativeThreadId = "async-question-thread";

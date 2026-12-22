@@ -67,6 +67,46 @@ describe("UsageLimitsPooled ChatGPT usage card", () => {
 });
 
 describe("UsageLimitsPooled next refill", () => {
+  it("warns only on eligible weekly credit use, including the short-window and stale cases", async () => {
+    const view = (weekly: number, age = 0) => {
+      const provider: ServerProvider = {
+        ...managedChatGpt("account", "Personal"),
+        auth: { status: "authenticated", type: "chatgpt" },
+        usageLimits: {
+          checkedAt,
+          creditsAvailable: true,
+          windows: [
+            { id: "primary", kind: "session", label: "Session", usedPercent: 100 },
+            { id: "secondary", kind: "weekly", label: "Weekly", usedPercent: weekly },
+          ],
+        },
+      };
+      return (
+        <UsageLimitsPooled
+          presentations={
+            new Map([
+              [
+                EnvironmentId.make("desk"),
+                {
+                  entry: { target: { label: "Desk" } },
+                  serverConfig: { providers: [provider] },
+                },
+              ],
+            ])
+          }
+          now={Date.parse(checkedAt) + age}
+        />
+      );
+    };
+    await using screen = await render(view(100));
+    expect(screen.container.textContent).toContain("New Codex assignments may use credits");
+    await screen.rerender(view(60));
+    expect(screen.container.textContent).toContain("Short window exhausted");
+    expect(screen.container.textContent).not.toContain("may use credits");
+    await screen.rerender(view(100, 901_000));
+    expect(screen.container.textContent).toContain("Awaiting a fresh quota reading");
+    expect(screen.container.textContent).not.toContain("may use credits");
+  });
   it("skips elapsed resets while waiting for refreshed account data", async () => {
     function account(instanceId: string, usedPercent: number, resetsAt: string): ServerProvider {
       return {

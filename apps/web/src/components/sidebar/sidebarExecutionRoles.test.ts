@@ -3,6 +3,7 @@ import { expect, it } from "vite-plus/test";
 import {
   foldSidebarSubagents,
   groupSidebarExecutionRoles,
+  looseIdleOverflow,
   sidebarExecutionRole,
   groupSidebarTasks,
   recurringTeam,
@@ -18,7 +19,13 @@ type Peer = {
     executionRole: string;
     advisory?: true;
     status: string;
-    delivery?: { deliverable?: string; workstream?: string; isolated?: true; blind?: true };
+    delivery?: {
+      deliverable?: string;
+      workstream?: string;
+      isolated?: true;
+      blind?: true;
+      experimentLane?: "prediction" | "scoring" | "analysis";
+    };
   };
   providerInstanceId: string;
   modelSelection: { model: string; options?: readonly { id: string; value: unknown }[] };
@@ -83,6 +90,19 @@ const sidebarView = (rows: readonly Peer[]) => {
   const history = entries.flatMap((e) => (e.kind === "thread" ? [] : e.history));
   return { team, current: current.map(keyOf), history: history.map(keyOf) };
 };
+
+it("keeps prediction and scoring seats visible even with a common study workstream", () => {
+  const seats = (["prediction", "scoring"] as const).map((experimentLane) =>
+    peer(experimentLane, "experiment", "gpt-6.3-astra", {
+      source: {
+        executionRole: "experiment",
+        status: "completed",
+        delivery: { experimentLane, workstream: "study", deliverable: experimentLane },
+      },
+    }),
+  );
+  expect(teamOf(seats)).toEqual(new Set(["prediction", "scoring"]));
+});
 
 it("converges a 24-member multi-workstream roster to bounded role seats without losing threads", () => {
   const ws = (workstream: string, deliverable: string) => ({
@@ -470,10 +490,12 @@ it("folds idle native subagents into history in team and task views while keepin
   const deliverableOf = (x: Peer) => x.source.delivery?.deliverable;
   const roles = groupSidebarExecutionRoles({
     threads: rows,
-    automatic: rows.filter((x) => x.key !== "manual-pin").map((x) => ({
-      childKey: x.key,
-      createdAtMs: updatedAt(x),
-    })),
+    automatic: rows
+      .filter((x) => x.key !== "manual-pin")
+      .map((x) => ({
+        childKey: x.key,
+        createdAtMs: updatedAt(x),
+      })),
     keyOf,
     roleOf: (x) => sidebarExecutionRole(x.source),
     deliverableOf,
@@ -622,4 +644,23 @@ it("handles subagent-only folders and legacy Roles view with foldSidebarSubagent
     { kind: "thread", key: "manual" },
     { kind: "tasks", current: [], history: ["sub-1", "sub-2"] },
   ]);
+});
+
+it("folds only the idle excess of 100 roleless rows and honors a hand-sorted top", () => {
+  const rows = Array.from({ length: 100 }, (_, i) => ({ key: "t" + i, updated: i }));
+  const protectedKeys = new Set(["t1", "t2"]);
+  const visible = (manualOrder: boolean, threads = rows) => {
+    const overflow = looseIdleOverflow(threads, {
+      keyOf: (row) => row.key,
+      isLoose: () => true,
+      keepVisible: (row) => protectedKeys.has(row.key),
+      updatedAt: (row) => row.updated,
+      manualOrder,
+    });
+    return threads.filter((row) => !overflow.has(row.key)).map((row) => row.key);
+  };
+  const recent = ["t95", "t96", "t97", "t98", "t99"];
+  expect(visible(false)).toEqual(["t1", "t2", ...recent]);
+  expect(visible(true)).toEqual(["t0", "t1", "t2", "t3", "t4", "t5", "t6", ...recent]);
+  expect(visible(false, rows.slice(0, 7))).toHaveLength(7);
 });

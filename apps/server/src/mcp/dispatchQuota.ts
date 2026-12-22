@@ -4,25 +4,72 @@ import {
   type ServerProvider,
   type ModelSelection,
 } from "@t3tools/contracts";
-import { exhaustedUsageWindow } from "@t3tools/shared/usageLimits";
+import {
+  codexDispatchState,
+  dispatchReadingCurrent,
+  exhaustedUsageWindow,
+} from "@t3tools/shared/usageLimits";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import { windowLimitsModel } from "../provider/claudeUsageLimits.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 
-const READING_TTL = 15 * 60_000;
+const STALE_CODEX_QUOTA_MESSAGE =
+  "Codex needs a current weekly allowance and credit reading. No new work was dispatched.";
 const GEMINI_RESERVE = 5;
 export const STALE_GEMINI_QUOTA_MESSAGE =
   "Gemini needs fresh 5-hour and weekly readings. Wait for the usage monitor to confirm capacity.";
 
+export function isClaudeProSubscription(provider: ServerProvider) {
+  return (
+    provider.driver === "claudeAgent" &&
+    provider.auth.status === "authenticated" &&
+    !provider.auth.endpoint &&
+    /^(?:claude)?pro(?:subscription)?$/i.test(provider.auth.type?.replace(/[ _-]/g, "") ?? "")
+  );
+}
+
+// Optional Claude reviewers require headroom in both plan windows. A catalog
+// entry alone does not establish that Fable is included in this subscription.
+export function reviewAllowance(
+  provider: ServerProvider,
+  model: string,
+  budget: ReturnType<typeof dispatchBudget>,
+) {
+  if (provider.driver !== "claudeAgent" || !/^claude-(sonnet|fable)-/i.test(model)) return true;
+  const windows =
+    provider.usageLimits?.windows.filter(
+      (w) =>
+        (!w.modelIds || w.modelIds.includes(model)) &&
+        (!w.providerIds || w.providerIds.includes(model.split("/")[0]!)) &&
+        windowLimitsModel(w, model),
+    ) ?? [];
+  return (
+    isClaudeProSubscription(provider) &&
+    budget.quota === "available" &&
+    budget.remaining >= 25 &&
+    windows.some((w) => w.kind === "session" && w.id === "five_hour") &&
+    windows.some((w) => w.kind === "weekly" && w.id === "seven_day") &&
+    (!/^claude-fable-/i.test(model) ||
+      windows.some(
+        (w) =>
+          w.kind === "weekly" &&
+          (w.id === "seven_day_fable" ||
+            w.id ===
+              "seven_day_" + model.toLowerCase().slice("claude-".length).replaceAll("-", "_")),
+      ))
+  );
+}
+
 export function dispatchBudget(provider: ServerProvider, model: string, now: number) {
   const gemini = provider.driver === "antigravity" && !/^(claude|gpt)-/i.test(model);
   const limits = provider.usageLimits;
+  const codex = provider.driver === "codex" && provider.auth.type === "chatgpt";
   const unknown = {
     quota: "unknown" as const,
     remaining: 0,
-    blocked: gemini ? STALE_GEMINI_QUOTA_MESSAGE : undefined,
+    blocked: gemini ? STALE_GEMINI_QUOTA_MESSAGE : codex ? STALE_CODEX_QUOTA_MESSAGE : undefined,
   };
   if (!limits) return unknown;
   const windows = limits.windows.filter(
@@ -34,6 +81,47 @@ export function dispatchBudget(provider: ServerProvider, model: string, now: num
         (gemini ? !/^3p-/i.test(w.id) : !/^gemini-/i.test(w.id))),
   );
   const applicable = windows.filter((w) => w.kind === "session" || w.kind === "weekly");
+  const stale =
+    limits.unavailable ||
+    !dispatchReadingCurrent(limits.checkedAt, now) ||
+    !applicable.length ||
+    applicable.some(
+      (w) =>
+        !Number.isFinite(w.usedPercent) ||
+        w.usedPercent < 0 ||
+        w.usedPercent > 100 ||
+        (w.resetsAt !== undefined && !(Date.parse(w.resetsAt) > now)),
+    );
+  if (provider.driver === "codex") {
+    switch (codexDispatchState({ ...limits, windows }, now)) {
+      case "stale":
+        return { ...unknown, blocked: STALE_CODEX_QUOTA_MESSAGE };
+      case "session":
+        return {
+          ...unknown,
+          blocked:
+            "Codex short window exhausted. Credits are only approved after weekly exhaustion.",
+        };
+      case "credits":
+        if (
+          provider.auth.status === "authenticated" &&
+          !provider.auth.endpoint &&
+          provider.auth.type === "chatgpt"
+        )
+          return { quota: "credits" as const, remaining: 0, blocked: undefined };
+        return {
+          ...unknown,
+          blocked: "Existing credits are only approved for the Codex subscription.",
+        };
+      case "blocked":
+        return {
+          ...unknown,
+          blocked: "Codex weekly allowance exhausted. No confirmed usable credits.",
+        };
+    }
+  }
+  // An old 100% reading must be rechecked just like an old positive balance.
+  if (gemini && stale) return unknown;
   if (
     exhaustedUsageWindow(
       {
@@ -44,30 +132,12 @@ export function dispatchBudget(provider: ServerProvider, model: string, now: num
       model,
     )
   ) {
-    // The user approved spending existing Codex credits past the plan limit (2026-12-22).
-    // No other provider may continue on paid use.
-    if (provider.driver === "codex" && limits.creditsAvailable)
-      return { quota: "credits" as const, remaining: 0, blocked: undefined };
     return {
       ...unknown,
       blocked: "The applicable subscription limit was reached. Wait for confirmed recovery.",
     };
   }
-  const age = now - Date.parse(limits.checkedAt);
-  if (
-    limits.unavailable ||
-    !Number.isFinite(age) ||
-    age < -60_000 ||
-    age > READING_TTL ||
-    !applicable.length ||
-    applicable.some(
-      (w) =>
-        !Number.isFinite(w.usedPercent) ||
-        w.usedPercent < 0 ||
-        (w.resetsAt !== undefined && !(Date.parse(w.resetsAt) > now)),
-    )
-  )
-    return unknown;
+  if (stale) return unknown;
   // Both Gemini windows must be identified. Neither the unrelated 3p pool
   // nor a reset timestamp alone constitutes evidence of recovered capacity.
   if (
@@ -115,7 +185,34 @@ export function needsGeminiUsageRefresh(
   );
 }
 
-export const refreshStaleGeminiUsage = Effect.fn("mcp.refreshStaleGeminiUsage")(function* (
+export function needsDispatchRefresh(provider: ServerProvider, model: string, now: number) {
+  if (provider.driver === "claudeAgent" && /^claude-(sonnet|fable|opus)-/i.test(model)) {
+    const limits = provider.usageLimits;
+    const budget = dispatchBudget(provider, model, now);
+    return (
+      provider.enabled &&
+      provider.installed &&
+      provider.status === "ready" &&
+      isClaudeProSubscription(provider) &&
+      limits?.unavailable?.reason !== "unsupported" &&
+      (!limits ||
+        !!limits.unavailable ||
+        !dispatchReadingCurrent(limits.checkedAt, now) ||
+        (budget.quota === "unknown" && !budget.blocked))
+    );
+  }
+  if (provider.driver !== "codex") return needsGeminiUsageRefresh(provider, model, now);
+  return (
+    provider.enabled &&
+    provider.installed &&
+    provider.status === "ready" &&
+    provider.auth.status === "authenticated" &&
+    provider.auth.type === "chatgpt" &&
+    provider.usageLimits?.unavailable?.reason !== "unsupported" &&
+    dispatchBudget(provider, model, now).blocked === STALE_CODEX_QUOTA_MESSAGE
+  );
+}
+export const refreshDispatchUsage = Effect.fn("mcp.refreshDispatchUsage")(function* (
   providers: ReadonlyArray<ServerProvider>,
   instanceId: ProviderInstanceId,
   model: string,
@@ -124,7 +221,7 @@ export const refreshStaleGeminiUsage = Effect.fn("mcp.refreshStaleGeminiUsage")(
   const target = providers.find((row) => row.instanceId === instanceId);
   if (!target) return providers;
   const now = yield* Clock.currentTimeMillis;
-  if (!needsGeminiUsageRefresh(target, model, now)) return providers;
+  if (!needsDispatchRefresh(target, model, now)) return providers;
   const registry =
     explicitRegistry ??
     Option.getOrUndefined(yield* Effect.serviceOption(ProviderRegistry.ProviderRegistry));
@@ -135,15 +232,27 @@ export const refreshStaleGeminiUsage = Effect.fn("mcp.refreshStaleGeminiUsage")(
     .refreshUsage(instanceId)
     .pipe(Effect.catchCause(() => Effect.succeed(providers)));
   const updated = refreshed.find((row) => row.instanceId === instanceId);
+  // Keep the workspace model list, but never graft usage from another plan
+  // onto a previously eligible Claude instance.
+  if (
+    target.driver === "claudeAgent" &&
+    (!updated ||
+      !isClaudeProSubscription(updated) ||
+      !updated.enabled ||
+      !updated.installed ||
+      updated.status !== "ready")
+  ) {
+    return providers.map((row) =>
+      row.instanceId === instanceId ? { ...row, usageLimits: undefined } : row,
+    );
+  }
   if (!updated) return providers;
   return providers.map((row) =>
     row.instanceId === instanceId
       ? {
           ...row,
           checkedAt: updated.checkedAt,
-          ...(updated.usageLimits !== undefined
-            ? { usageLimits: updated.usageLimits }
-            : {}),
+          ...(updated.usageLimits !== undefined ? { usageLimits: updated.usageLimits } : {}),
         }
       : row,
   );
@@ -153,23 +262,64 @@ export const checkDispatchBudget = Effect.fn("mcp.checkDispatchBudget")(function
   providers: ReadonlyArray<ServerProvider>,
   selection: ModelSelection,
   registry?: ProviderRegistry.ProviderRegistry["Service"],
+  decision?: {
+    readonly quota: string;
+    readonly budgetFallback?: "gemini" | undefined;
+    readonly minimumRemaining?: number | undefined;
+    readonly role?: string | undefined;
+    readonly routing?: { readonly reason: string } | undefined;
+  },
 ) {
-  const resolvedProviders = yield* refreshStaleGeminiUsage(
+  const resolvedProviders = yield* refreshDispatchUsage(
     providers,
     selection.instanceId,
     selection.model,
     registry,
   );
   const provider = resolvedProviders.find((row) => row.instanceId === selection.instanceId);
-  const blocked = provider
-    ? dispatchBudget(provider, selection.model, yield* Clock.currentTimeMillis).blocked
-    : /^gemini-/i.test(selection.model)
-      ? "Gemini instance has no quota reading."
-      : undefined;
+  const budget =
+    provider && dispatchBudget(provider, selection.model, yield* Clock.currentTimeMillis);
+  let blocked = budget?.blocked;
+  if (!provider && (decision || /^gemini-/i.test(selection.model))) {
+    blocked = "The selected instance has no quota reading.";
+  }
+  // Never silently upgrade the cost of an already selected task between
+  // choosing a route and sending the request, including an automatic alternate.
+  if (decision && budget && !blocked) {
+    if (
+      decision.role === "reviewer" &&
+      provider &&
+      ((provider.driver === "claudeAgent" && !isClaudeProSubscription(provider)) ||
+        !reviewAllowance(provider, selection.model, budget) ||
+        (decision.routing &&
+          (budget.quota === "unknown" ||
+            (decision.quota === "available" && budget.quota !== "available"))))
+    )
+      blocked = "Review allowance changed before dispatch. Select again with a fresh plan reading.";
+    if (
+      decision.budgetFallback &&
+      (budget.quota !== "available" ||
+        budget.remaining < (decision.minimumRemaining ?? 0) ||
+        !provider?.enabled ||
+        !provider.installed ||
+        provider.status !== "ready" ||
+        (provider.driver === "codex" &&
+          (provider.auth.type !== "chatgpt" ||
+            provider.auth.endpoint ||
+            provider.auth.status !== "authenticated")) ||
+        (provider.driver === "claudeAgent" &&
+          (!isClaudeProSubscription(provider) || budget.remaining < 25)))
+    ) {
+      blocked = "The alternate no longer has the required subscription allowance.";
+    } else if (budget.quota === "credits" && decision.quota !== "credits") {
+      blocked = "The selected plan allowance changed before dispatch. Credits were not used.";
+    }
+  }
   if (blocked)
     return yield* new OrchestratorMcpFailure({
       code: "model_unavailable",
       message:
         blocked + " No new work was dispatched. Do not retry via another account or paid endpoint.",
     });
+  return budget?.quota;
 });

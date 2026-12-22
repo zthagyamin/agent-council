@@ -20,6 +20,7 @@ import {
   collectExternalUsageLinks,
   collectLimitPools,
   elapsedShare,
+  codexDispatchState,
   exhaustedUsageWindow,
   paceOf,
   paceRemainingPercent,
@@ -38,6 +39,34 @@ const window = {
   windowDurationMins: 300,
   resetsAt: "2026-09-03T14:00:00.000Z",
 } as const;
+
+it("uses the same account snapshot for the credit warning and dispatch decision", () => {
+  const weekly = { id: "secondary", kind: "weekly", label: "Weekly", usedPercent: 100 } as const;
+  const account = {
+    checkedAt: "2026-09-03T12:00:00.000Z",
+    windows: [window, weekly],
+    creditsAvailable: true,
+  };
+  expect(codexDispatchState(account, now)).toBe("credits");
+  expect(codexDispatchState({ ...account, creditsAvailable: false }, now)).toBe("blocked");
+  expect(codexDispatchState({ ...account, zeroSpendCap: true }, now)).toBe("blocked");
+  expect(codexDispatchState(account, now + 901_000)).toBe("stale");
+  expect(
+    codexDispatchState(
+      {
+        ...account,
+        windows: [
+          { ...window, usedPercent: 100 },
+          { ...weekly, usedPercent: 60 },
+        ],
+      },
+      now,
+    ),
+  ).toBe("session");
+  expect(
+    codexDispatchState({ ...account, windows: [window, { ...weekly, usedPercent: 60 }] }, now),
+  ).toBe("plan");
+});
 
 function provider(overrides: Partial<ServerProvider>): ServerProvider {
   return {

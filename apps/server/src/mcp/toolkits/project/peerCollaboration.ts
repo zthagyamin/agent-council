@@ -4,15 +4,22 @@ import {
   OrchestratorMcpDeliveryFields,
   MessageId,
   DeliveryKey,
+  ExperimentLane,
+  PeerReviewKind,
+  ReviewAuthorFamily,
   type ModelSelection,
   type ServerProvider,
   TrimmedNonEmptyString,
 } from "@t3tools/contracts";
 import {
   dispatchBudget,
-  needsGeminiUsageRefresh,
-  refreshStaleGeminiUsage,
+  isClaudeProSubscription,
+  needsDispatchRefresh,
+  refreshDispatchUsage,
+  reviewAllowance,
+  STALE_GEMINI_QUOTA_MESSAGE,
 } from "../../dispatchQuota.ts";
+import { chooseReview, type Observation, RoutingExplanation } from "./reviewRouting.ts";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
@@ -35,6 +42,9 @@ const opus = {
   preferredModel: "claude-opus-5-5",
   family: "claude",
 } as const;
+const ALTERNATE_RESERVE_PERCENT = 25;
+const LOW_IMPLEMENTATION_MARGIN_PERCENT = 15;
+
 export const routes = {
   planning: neon,
   backend: astra,
@@ -49,6 +59,10 @@ export const routes = {
   paper: opus,
 } as const;
 const reviewers = [opus, neon, astra] as const;
+const specialties = {
+  verification: { ...opus, tier: "sonnet", preferredModel: "claude-sonnet" },
+  editorial: { ...opus, tier: "fable", preferredModel: "claude-fable" },
+} as const;
 const peerRole = Schema.Literals([
   ...(Object.keys(routes) as Array<keyof typeof routes>),
   "reviewer",
@@ -56,6 +70,11 @@ const peerRole = Schema.Literals([
 export const PeerAssignment = Schema.Struct({
   ...OrchestratorMcpDeliveryFields,
   role: peerRole,
+  experimentLane: Schema.optional(
+    ExperimentLane.annotate({
+      description: "Separate experiment seats by data access, including fresh runs.",
+    }),
+  ),
   context: Schema.optional(Schema.Literals(["continue", "reset"])),
   blind: Schema.optional(
     Schema.Boolean.annotate({
@@ -65,19 +84,23 @@ export const PeerAssignment = Schema.Struct({
   ),
   handoff: Schema.optional(
     TrimmedNonEmptyString.check(Schema.isMaxLength(1200)).annotate({
-      description:
-        "Compact verified progress, decisions and open checks for related work. Saved with the brief so it survives rotation. No secrets or transcripts.",
+      description: "Verified progress, decisions and open checks. No secrets or transcripts.",
     }),
   ),
   fresh: Schema.optional(
     Schema.Boolean.annotate({
-      description: "Reset an idle seat in place or allow isolated parallel overflow when busy.",
+      description: "Reset in place. If busy, use a blank parallel seat.",
     }),
   ),
   reviewOf: Schema.optional(
-    Schema.Literals(["codex", "gemini", "claude"]).annotate({
+    ReviewAuthorFamily.annotate({
+      description: "Reviewer only. Required author model family, regardless of provider.",
+    }),
+  ),
+  reviewKind: Schema.optional(
+    PeerReviewKind.annotate({
       description:
-        "Required for reviewer only. Name the family that produced the work, even when it used another provider.",
+        "Optional narrow reviewer only. Reproduce a regression or check wording. Omit for general, critical or blind review.",
     }),
   ),
   scope: TrimmedNonEmptyString.check(Schema.isMaxLength(2000)).annotate({
@@ -88,6 +111,7 @@ export const PeerAssignment = Schema.Struct({
 });
 
 export const PeerDecision = Schema.Struct({
+  routing: Schema.optional(RoutingExplanation),
   workstream: Schema.optional(DeliveryKey),
   deliverable: Schema.optional(DeliveryKey),
   revision: Schema.optional(MessageId),
@@ -109,6 +133,7 @@ export const PeerDecision = Schema.Struct({
     Schema.Array(
       Schema.Struct({
         role: Schema.String,
+        experimentLane: Schema.optional(ExperimentLane),
         state: Schema.String,
         threadId: Schema.String,
         workstream: Schema.NullOr(Schema.String),
@@ -133,10 +158,10 @@ export const advisoryRole = (role: Assignment["role"]) =>
   role === "methods" ||
   role === "statistics" ||
   role === "paper";
-type Route = (typeof routes)[keyof typeof routes];
+type Route = (typeof routes)[keyof typeof routes] | (typeof specialties)[keyof typeof specialties];
 
 function explicitRoute(slug: string, route: Route, role: Assignment["role"]) {
-  return role === "reviewer"
+  return role === "reviewer" && route.driver !== "claudeAgent"
     ? Object.values(routes).some(
         (other) => other.driver === route.driver && matchesTier(slug, other, true),
       )
@@ -151,12 +176,18 @@ function matchesTier(slug: string, route: Route, explicit = false) {
   );
 }
 export function resolveCatalogModelForTier(
-  models: ReadonlyArray<{ slug: string; isCustom?: boolean }>,
+  models: ReadonlyArray<{ slug: string; isCustom?: boolean; isLegacy?: boolean | undefined }>,
   route: Route,
 ) {
   const version = (slug: string) => slug.match(/\d+/g)?.map(Number) ?? [];
   return models
-    .filter((m) => !m.isCustom && matchesTier(m.slug, route))
+    .filter(
+      (m) =>
+        !m.isCustom &&
+        matchesTier(m.slug, route) &&
+        (route.driver !== "claudeAgent" ||
+          (!m.isLegacy && /^claude-(opus|sonnet|fable)-\d+(?:-\d+)*$/i.test(m.slug))),
+    )
     .sort((a, b) => {
       const x = version(a.slug),
         y = version(b.slug);
@@ -179,7 +210,7 @@ function subscription(provider: ServerProvider) {
     case "antigravity":
       return auth.type === "oauth-personal";
     case "claudeAgent":
-      return /^(?:claude)?pro(?:subscription)?$/i.test(auth.type?.replace(/[ _-]/g, "") ?? "");
+      return isClaudeProSubscription(provider);
     default:
       return false;
   }
@@ -190,10 +221,27 @@ export const selectPeerModel = Effect.fn("mcp.selectPeerModel")(function* (
   providers: ReadonlyArray<ServerProvider>,
   selection: ModelSelection | undefined,
   caller: ModelSelection | undefined,
+  observations: readonly Observation[] | null = [],
 ) {
   const { role, reviewOf } = assignment;
+  if (
+    assignment.reviewKind &&
+    (role !== "reviewer" || assignment.blind || !assignment.deliverable || !assignment.workstream)
+  )
+    return yield* new OrchestratorMcpFailure({
+      code: "invalid_request",
+      message: "reviewKind needs a non-blind reviewer, workstream and deliverable.",
+    });
+  const specialty =
+    assignment.reviewKind && (observations !== null || selection)
+      ? specialties[assignment.reviewKind]
+      : undefined;
   const eligible: readonly Route[] =
-    role === "reviewer" ? reviewers.filter((route) => route.family !== reviewOf) : [routes[role]];
+    role === "reviewer"
+      ? [...(specialty ? [specialty] : []), ...reviewers].filter(
+          (route) => route.family !== reviewOf,
+        )
+      : [routes[role]];
   if (
     (role === "reviewer") !== (reviewOf !== undefined) ||
     (selection && !eligible.some((route) => explicitRoute(selection.model, route, role)))
@@ -210,9 +258,14 @@ export const selectPeerModel = Effect.fn("mcp.selectPeerModel")(function* (
     selection: ModelSelection;
     quota: Exclude<typeof PeerDecision.Type.quota, "replay">;
     budgetFallback?: "gemini";
+    minimumRemaining?: number;
+    routing?: RoutingExplanation;
   }> = [];
   let ambiguous = false;
+  let specialtyModel: string | undefined;
   let blocked: string | undefined;
+  let lowImplementationRemaining: number | undefined;
+  let unconfirmedImplementation = false;
   // Only an unpinned automatic role can use an alternate. Independent
   // methods checks, named providers and blind reviews retain their identity.
   const alternates: readonly Route[] =
@@ -228,7 +281,8 @@ export const selectPeerModel = Effect.fn("mcp.selectPeerModel")(function* (
     const backup = alternates.includes(route);
     if (
       backup &&
-      (choices.some((c) => c.quota === "available") ||
+      (unconfirmedImplementation ||
+        choices.some((c) => c.quota === "available") ||
         (!blocked && !choices.some((c) => c.quota === "low")))
     )
       continue;
@@ -256,21 +310,45 @@ export const selectPeerModel = Effect.fn("mcp.selectPeerModel")(function* (
       !match.models.some((entry) => entry.slug === model && !entry.isCustom)
     )
       continue;
-    if (
-      !refreshedInstances.has(match.instanceId) &&
-      needsGeminiUsageRefresh(match, model, now)
-    ) {
+    if (!refreshedInstances.has(match.instanceId) && needsDispatchRefresh(match, model, now)) {
       refreshedInstances.add(match.instanceId);
-      currentProviders = yield* refreshStaleGeminiUsage(currentProviders, match.instanceId, model);
+      currentProviders = yield* refreshDispatchUsage(currentProviders, match.instanceId, model);
       match = currentProviders.find((row) => row.instanceId === match!.instanceId) ?? match;
       now = yield* Clock.currentTimeMillis;
     }
     const budget = dispatchBudget(match, model, now);
     const { quota } = budget;
-    // Preserve Opus capacity for its primary product and paper assignments.
+    if (!backup && role === "implementation" && !selection && !assignment.blind) {
+      if (budget.blocked === STALE_GEMINI_QUOTA_MESSAGE) {
+        unconfirmedImplementation = true;
+      } else if (!budget.blocked && quota === "low") {
+        lowImplementationRemaining = budget.remaining;
+      }
+    }
+    if (role === "reviewer" && assignment.deliverable && quota === "unknown" && !budget.blocked) {
+      blocked = "Review needs a current subscription reading.";
+      continue;
+    }
+    if (role === "reviewer" && !reviewAllowance(match, model, budget)) {
+      blocked = "Specialist review requires confirmed Claude plan capacity.";
+      continue;
+    }
+    if (route === specialty) specialtyModel = model;
+    // Preserve Opus capacity for its primary product and paper assignments,
+    // and keep low-quota implementation on Hydrogen unless Sol has ample fresh headroom.
+    const minimumRemaining =
+      lowImplementationRemaining !== undefined && backup
+        ? Math.max(
+            ALTERNATE_RESERVE_PERCENT,
+            lowImplementationRemaining + LOW_IMPLEMENTATION_MARGIN_PERCENT,
+          )
+        : undefined;
     if (
       backup &&
-      (quota !== "available" || budget.blocked || (route === opus && budget.remaining < 25))
+      (quota !== "available" ||
+        budget.blocked ||
+        (route === opus && budget.remaining < ALTERNATE_RESERVE_PERCENT) ||
+        (minimumRemaining !== undefined && budget.remaining < minimumRemaining))
     )
       continue;
     if (budget.blocked) {
@@ -280,6 +358,7 @@ export const selectPeerModel = Effect.fn("mcp.selectPeerModel")(function* (
     choices.push({
       selection: selection ?? { instanceId: match.instanceId, model },
       quota,
+      ...(minimumRemaining === undefined ? {} : { minimumRemaining }),
       ...(backup ? { budgetFallback: "gemini" as const } : {}),
     });
   }
@@ -298,6 +377,31 @@ export const selectPeerModel = Effect.fn("mcp.selectPeerModel")(function* (
           ? blocked + " No thread was created."
           : "No eligible subscription advertises a ready model for this role. No thread was created.",
     });
+  if (
+    role === "reviewer" &&
+    !assignment.blind &&
+    !selection &&
+    assignment.workstream &&
+    assignment.deliverable
+  ) {
+    if (observations === null)
+      return { ...choice, routing: { reason: "unavailable" as const, samples: 0, confirmed: 0 } };
+    const ranked = chooseReview({
+      topic: assignment,
+      choices,
+      primary: choice,
+      observations,
+      now,
+      specialty: specialtyModel,
+    });
+    if (!ranked)
+      return yield* new OrchestratorMcpFailure({
+        code: "model_unavailable",
+        message:
+          "The reviewer of this deliverable is no longer eligible. Keep its owner or explicitly reassign.",
+      });
+    return ranked;
+  }
   return choice;
 });
 
@@ -306,7 +410,9 @@ export function peerRoleHeader(assignment: Assignment) {
     `Assigned peer: ${assignment.role}. Do not create or delegate other threads.`,
     ...(assignment.reviewOf
       ? [
-          `Review of: ${assignment.reviewOf}. Independently reproduce concrete failures. Separate blockers from suggestions.`,
+          assignment.reviewKind === "editorial"
+            ? `Review of: ${assignment.reviewOf}. Wording only. Quote specific issues, preserve the author's meaning and flag any claim that requires a separate check.`
+            : `Review of: ${assignment.reviewOf}. Independently reproduce concrete failures. Separate blockers from suggestions.`,
         ]
       : []),
     ...(advisoryRole(assignment.role)
@@ -322,6 +428,8 @@ export function peerBrief(assignment: Assignment, task: string): string {
     peerRoleHeader(assignment),
     ...(assignment.deliverable ? ["Deliverable: " + assignment.deliverable] : []),
     ...(assignment.workstream ? ["Workstream: " + assignment.workstream] : []),
+    ...(assignment.experimentLane ? ["Experiment lane: " + assignment.experimentLane] : []),
+    ...(assignment.reviewKind ? ["Review focus: " + assignment.reviewKind] : []),
     ...(assignment.fresh ? ["Isolated assignment. Do not reuse this context."] : []),
     ...(assignment.context === "reset" ? ["Reset context for this assignment."] : []),
     ...(assignment.blind

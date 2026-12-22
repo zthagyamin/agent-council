@@ -37,6 +37,10 @@ export function deliverySummary(delivery: ThreadDelivery): DeliverySummary {
     revision,
     label,
     ...(delivery.blind ? { blind: true as const } : {}),
+    ...(delivery.experimentLane ? { experimentLane: delivery.experimentLane } : {}),
+    ...(delivery.reviewOf ? { reviewOf: delivery.reviewOf } : {}),
+    ...(delivery.reviewKind ? { reviewKind: delivery.reviewKind } : {}),
+    ...(delivery.parallelSeat ? { parallelSeat: true as const } : {}),
     ...(isolated ? { isolated } : {}),
   };
 }

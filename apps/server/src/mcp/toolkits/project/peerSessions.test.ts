@@ -57,6 +57,287 @@ const layer = ThreadManagement.layer.pipe(
 );
 
 it.effect(
+  "keeps review evidence with its run and resets the same seat when the focus changes",
+  () =>
+    Effect.gen(function* () {
+      const orch = yield* Orchestrator.OrchestratorV2;
+      const threads = yield* ThreadManagement.ThreadManagementService;
+      const parent = ThreadId.make("controller"),
+        id = ThreadId.make("mcp:launch:check");
+      const projectId = ProjectId.make("review-test");
+      const role = "reviewer" as const;
+      const first = {
+        workstream: "demo",
+        deliverable: "check",
+        role,
+        reviewOf: "claude" as const,
+        reviewKind: "verification" as const,
+        scope: "test",
+        acceptance: "reproduce",
+      };
+      for (const threadId of [parent, id]) {
+        const actor =
+          threadId === parent
+            ? { createdBy: "user" as const, creationSource: "web" as const }
+            : { createdBy: "agent" as const, creationSource: "mcp" as const };
+        const commandId = CommandId.make(threadId);
+        const delivery =
+          threadId === parent
+            ? undefined
+            : yield* deliveryRequest(first, parent, commandId, "check", true);
+        yield* orch.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make("create-" + threadId),
+          threadId,
+          projectId,
+          title: "Review",
+          modelSelection,
+          ...modes,
+          branch: null,
+          worktreePath: null,
+          ...actor,
+        });
+        yield* orch
+          .dispatch({
+            type: "message.dispatch",
+            commandId,
+            threadId,
+            messageId: MessageId.make(threadId),
+            ...(threadId === id ? { senderThreadId: parent } : {}),
+            text: peerBrief(first, "test"),
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+            ...actor,
+          })
+          .pipe(
+            Effect.provideService(DeliveryIntent, delivery),
+            Effect.provideService(
+              PeerExecutionIntent,
+              threadId === id ? { role, owner: parent, commandId, advisory: true } : undefined,
+            ),
+          );
+      }
+      const run = (yield* orch.getThreadRecords(id, ["runs"])).runs[0]!;
+      const at = yield* DateTime.now;
+      yield* (yield* EventSink.EventSinkV2).write({
+        events: [
+          {
+            type: "run.updated",
+            threadId: id,
+            id: EventId.make("done-review"),
+            occurredAt: at,
+            payload: { ...run, completedAt: at, status: "completed", activeAttemptId: null },
+          },
+        ],
+      });
+      const caller = yield* threads.getThreadShell(parent);
+      assert.ok(caller);
+      const assignment = { ...first, deliverable: "copy", reviewKind: "editorial" as const };
+      const commandId = CommandId.make("mcp:launch:copy");
+      const scope = {
+        issuedAt: 0,
+        requestNamespace: "owner",
+        environmentId: EnvironmentId.make("environment"),
+        capabilities: new Set(["orchestration" as const]),
+        thread: { threadId: parent, providerInstanceId: instanceId, providerSessionId: "s" },
+        client: undefined,
+      };
+      const delivery = yield* deliveryRequest(assignment, parent, commandId, "copy", true);
+      const hired = yield* continuePeer(
+        {
+          context: { caller, threads, limits: modes, scope },
+          projectId,
+          assignment,
+          commandId,
+          messageId: MessageId.make(commandId),
+          text: peerBrief(assignment, "test"),
+        },
+        {
+          modelSelection,
+          ...modes,
+          worktreePath: null,
+          quota: "available",
+          routing: { reason: "verified", samples: 5, confirmed: 5 },
+        },
+      ).pipe(
+        Effect.provideService(DeliveryIntent, delivery),
+        Effect.provideService(PeerExecutionIntent, {
+          role,
+          owner: parent,
+          commandId,
+          advisory: true,
+        }),
+      );
+      assert.equal(hired.result?.threadId, id);
+      assert.equal(hired.result?.collaboration.resetReason, "review_changed");
+      assert.equal(hired.result?.collaboration.routing?.samples, 5);
+      const after = yield* orch.getThreadRecords(id, ["runs"]);
+      assert.equal(after.runs[0]?.deliverySnapshot?.reviewKind, "verification");
+      assert.equal(after.runs[1]?.deliverySnapshot?.reviewKind, "editorial");
+      assert.equal(after.runs[1]?.deliverySnapshot?.reviewOf, "claude");
+      assert.equal(after.runs[1]?.freshContext, true);
+      assert.equal(after.thread.deliveryClaim?.revision, MessageId.make(commandId));
+    }).pipe(Effect.provide(layer)),
+);
+
+it.effect("reuses only resettable overflow in the same experiment lane and caps live work", () =>
+  Effect.gen(function* () {
+    const orch = yield* Orchestrator.OrchestratorV2;
+    const threads = yield* ThreadManagement.ThreadManagementService;
+    const sink = yield* EventSink.EventSinkV2;
+    const parent = ThreadId.make("pool-parent");
+    const projectId = ProjectId.make("pool-project");
+    const makeSeat = Effect.fn(function* (
+      name: string,
+      lane: "prediction" | "scoring",
+      parallel: boolean,
+      idle: boolean,
+      legacy = false,
+    ) {
+      const id = name === "parent" ? parent : ThreadId.make("mcp:launch:" + name);
+      const actor =
+        id === parent
+          ? { createdBy: "user" as const, creationSource: "web" as const }
+          : { createdBy: "agent" as const, creationSource: "mcp" as const };
+      yield* orch.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("create-" + name),
+        threadId: id,
+        projectId,
+        title: name,
+        modelSelection,
+        ...modes,
+        branch: null,
+        worktreePath: null,
+        ...actor,
+      });
+      yield* orch
+        .dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make(id),
+          threadId: id,
+          messageId: MessageId.make(id),
+          ...(id === parent ? {} : { senderThreadId: parent }),
+          text: "Assigned peer: experiment\n" + name,
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          ...actor,
+        })
+        .pipe(
+          Effect.provideService(
+            DeliveryIntent,
+            id === parent
+              ? undefined
+              : {
+                  commandId: CommandId.make(id),
+                  owner: parent,
+                  role: "experiment",
+                  experimentLane: lane,
+                  label: name,
+                  workstream: "study",
+                  deliverable: name,
+                  resources: [],
+                  writePaths: [name],
+                  advisory: false,
+                  ...(parallel
+                    ? {
+                        isolated: true as const,
+                        ...(legacy ? {} : { parallelSeat: true as const }),
+                      }
+                    : {}),
+                },
+          ),
+        );
+      if (idle) {
+        const run = (yield* orch.getThreadRecords(id, ["runs"])).runs[0]!;
+        const at = yield* DateTime.now;
+        yield* sink.write({
+          events: [
+            {
+              type: "run.updated",
+              id: EventId.make("done-" + name),
+              threadId: id,
+              occurredAt: at,
+              payload: { ...run, completedAt: at, status: "completed", activeAttemptId: null },
+            },
+          ],
+        });
+      }
+      return id;
+    });
+    yield* makeSeat("parent", "scoring", false, false);
+    const main = yield* makeSeat("main", "scoring", false, false);
+    const standby = yield* makeSeat("spare", "scoring", true, true);
+    yield* makeSeat("prediction", "prediction", false, true);
+    yield* makeSeat("legacy", "scoring", true, true, true);
+    const caller = yield* threads.getThreadShell(parent);
+    assert.ok(caller);
+    const launch = (key: string, fresh = true) => {
+      const assignment = {
+        role: "experiment" as const,
+        workstream: "study",
+        deliverable: key,
+        experimentLane: "scoring" as const,
+        writePaths: [key],
+        scope: "score",
+        acceptance: "verify",
+        fresh,
+      };
+      const commandId = CommandId.make("mcp:launch:" + key);
+      const request = {
+        context: {
+          caller,
+          threads,
+          limits: modes,
+          scope: {
+            issuedAt: 0,
+            requestNamespace: "owner",
+            environmentId: EnvironmentId.make("environment"),
+            capabilities: new Set(["orchestration" as const]),
+            thread: { threadId: parent, providerInstanceId: instanceId, providerSessionId: "s" },
+            client: undefined,
+          },
+        },
+        projectId,
+        assignment,
+        commandId,
+        messageId: MessageId.make(commandId),
+        text: peerBrief(assignment, "check"),
+      };
+      return continuePeer(request, {
+        modelSelection,
+        ...modes,
+        worktreePath: null,
+        quota: "available",
+      }).pipe(
+        Effect.provideService(DeliveryIntent, {
+          commandId,
+          owner: parent,
+          ...assignment,
+          label: key,
+          resources: [],
+          advisory: false,
+        }),
+      );
+    };
+    assert.include(String(yield* Effect.flip(launch("continue", false))), String(main));
+    const hired = yield* launch("new-score");
+    assert.equal(hired.result?.threadId, standby);
+    assert.equal(hired.result?.collaboration.session, "reset");
+    const after = yield* orch.getThreadRecords(standby, ["runs"]);
+    assert.equal(after.runs.length, 2);
+    assert.equal(after.runs[1]?.freshContext, true);
+    assert.equal(after.runs[1]?.deliverySnapshot?.experimentLane, "scoring");
+    assert.equal(after.thread.deliveryClaim?.parallelSeat, true);
+    assert.equal(after.thread.deliveryClaim?.isolated, true);
+    assert.deepEqual(after.thread.deliveryClaim?.writePaths, ["new-score"]);
+    assert.isTrue((yield* launch("another")).parallel);
+    for (const k of ["extra1", "extra2", "extra3"]) yield* makeSeat(k, "scoring", true, false);
+    assert.include(String(yield* Effect.flip(launch("too-many"))), "t3_thread_wait");
+  }).pipe(Effect.provide(layer)),
+);
+
+it.effect(
   "handles 71 execution sessions and a nested worker without reviving independently archived work",
   () =>
     Effect.gen(function* () {

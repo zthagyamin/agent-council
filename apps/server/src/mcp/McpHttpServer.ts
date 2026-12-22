@@ -59,6 +59,7 @@ import * as McpWebhookTransport from "./McpWebhookTransport.ts";
 import { HTML_RENDER_TOOL_NAME } from "@t3tools/shared/htmlRender";
 import { compactT3McpToolOutput } from "@t3tools/shared/toolOutput";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
+import { takeCoordinatorHint } from "../provider/coordinatorPacing.ts";
 import { MCP_TOOL_EXPOSURE_HEADER } from "@t3tools/provider-core/server/mcpSession";
 import * as OrchestratorMcpService from "./OrchestratorMcpService.ts";
 import { PreviewControlsToolkit } from "./toolkits/previewControls/tools.ts";
@@ -1274,6 +1275,40 @@ const withToolResultCapture = Effect.fn("McpHttpServer.withToolResultCapture")(f
                     epoch,
                   });
             }),
+            Effect.flatMap(
+              Effect.fnUntraced(function* (result) {
+                if (
+                  !thread ||
+                  thread.assignedPeer ||
+                  thread.subagent ||
+                  result instanceof McpSchema.InputRequired ||
+                  result.isError ||
+                  ![
+                    "t3_thread_wait",
+                    "t3_thread_read",
+                    "t3_thread_list",
+                    "t3_thread_peek",
+                    "t3_thread_launch",
+                    "orchestrator_capabilities",
+                  ].includes(toolName)
+                )
+                  return result;
+                const session = yield* mcpSessions.value.read(thread.threadId);
+                if (
+                  !session ||
+                  session.providerSessionId !== thread.providerSessionId ||
+                  session.providerInstanceId !== thread.providerInstanceId
+                )
+                  return result;
+                const hint = takeCoordinatorHint(session);
+                return hint
+                  ? new McpSchema.CallToolResult({
+                      ...result,
+                      content: [...result.content, { type: "text", text: hint }],
+                    })
+                  : result;
+              }),
+            ),
           );
         }),
       });
