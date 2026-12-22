@@ -1384,6 +1384,15 @@ function makeLocalCommandHarness(input: {
       projection.runs.find((candidate) => candidate.id === id),
     ),
   );
+  const failHistoryRead =
+    input.sideChat !== undefined || input.previousTurn !== undefined
+      ? Effect.void
+      : Effect.fail(
+          new ProjectionStore.ProjectionStoreReadError({
+            threadId,
+            cause: input.historyReadFailureAfterFallback,
+          }),
+        );
   const recreatedBeforeDispatch = { pending: input.recreatedBeforeDispatch === true };
   const layer = ProviderTurnStart.layer.pipe(
     Layer.provide(
@@ -1446,15 +1455,10 @@ function makeLocalCommandHarness(input: {
           getTurnStartContext,
           getRuntimeRecoveryProjection,
           getRun,
-          getTurnStartHistory: () =>
-            input.sideChat !== undefined || input.previousTurn !== undefined
-              ? Effect.succeed([])
-              : Effect.fail(
-                  new ProjectionStore.ProjectionStoreReadError({
-                    threadId,
-                    cause: input.historyReadFailureAfterFallback,
-                  }),
-                ),
+          getTurnStartHistory: () => Effect.as(failHistoryRead, []),
+          getHandoffItems: (id) =>
+            getThreadRecords(id, ["turnItems"]).pipe(Effect.map((records) => records.turnItems)),
+          sumTurnStartHistory: () => Effect.as(failHistoryRead, 0),
         }),
         Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({
           open,

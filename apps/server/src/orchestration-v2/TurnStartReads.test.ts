@@ -19,6 +19,7 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as SqlClient from "effect/sql/SqlClient";
+import { limitCommandOutput } from "@t3tools/provider-core/server/handoffBudget";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 
@@ -181,7 +182,7 @@ it.effect.each(["sqlite"] as const)(
         updatedAt: now,
         type: "command_execution" as const,
         input: "echo history",
-        output: "historical result",
+        output: "old output\n".repeat(10_000) + "historical result",
       };
       yield* store.apply({
         id: EventId.make("item-event"),
@@ -284,8 +285,17 @@ it.effect.each(["sqlite"] as const)(
       assert.equal(context.messages.find((m) => m.id === messageId)?.text, "Continue");
       assert.isTrue(context.hasConversation);
       assert.deepEqual(context.turnItems, []);
-      assert.deepEqual(yield* store.getTurnStartHistory(threadId), [item]);
-      assert.deepEqual(yield* store.getTurnStartHistory(threadId, [oldRunId]), [item]);
+      const [history] = yield* store.getTurnStartHistory(threadId);
+      assert.ok(history?.type === "command_execution" && history.output !== undefined);
+      assert.isBelow(history.output.length, 3_000);
+      assert.deepEqual(limitCommandOutput(history), limitCommandOutput(item));
+      assert.deepEqual(yield* store.getTurnStartHistory(threadId, [oldRunId]), [history]);
+      assert.equal(
+        yield* store.sumTurnStartHistory(threadId, (row) =>
+          row.type === "command_execution" ? (row.output?.length ?? 0) : 0,
+        ),
+        item.output.length,
+      );
       assert.deepEqual(yield* store.getTurnStartHistory(threadId, [runId]), []);
       assert.deepEqual(yield* store.getTurnStartHistory(threadId, []), []);
       const resultId = TurnItemId.make("interrupt-result");
@@ -387,6 +397,49 @@ it.effect.each(["sqlite"] as const)(
       yield* putThread({ ...thread, id: other });
       assert.deepEqual((yield* store.getTurnStartContext(other, runId)).messages, []);
       assert.deepEqual(yield* store.getTurnStartHistory(other, [oldRunId]), []);
+      // Each row fills most of a page, and rows arrive newest first.
+      const bulky = "x".repeat(2_500_000);
+      const firstRun = RunId.make("run:paged-1");
+      const lastRun = RunId.make("run:paged-2");
+      const command = { ...item, threadId: other, output: bulky };
+      const paged = [
+        { ...command, id: TurnItemId.make("paged:last"), runId: lastRun, ordinal: 3 },
+        {
+          ...command,
+          id: TurnItemId.make("paged:tool"),
+          runId: firstRun,
+          ordinal: 2,
+          type: "dynamic_tool" as const,
+          toolName: "Read",
+          input: bulky,
+        },
+        { ...command, id: TurnItemId.make("paged:imported"), runId: null, ordinal: 1 },
+      ];
+      for (const payload of paged) {
+        yield* store.apply({
+          id: EventId.make(`${payload.id}-event`),
+          type: "turn-item.updated",
+          threadId: other,
+          occurredAt: now,
+          payload,
+        });
+      }
+      const handoffIds = (runIds?: ReadonlyArray<RunId | null>) =>
+        store.getHandoffItems(other, runIds).pipe(Effect.map((items) => items.map((i) => i.id)));
+      assert.deepEqual(yield* handoffIds(), ["paged:imported", "paged:tool", "paged:last"]);
+      assert.deepEqual(yield* handoffIds([null]), ["paged:imported"]);
+      assert.deepEqual(yield* handoffIds([lastRun, null]), ["paged:imported", "paged:last"]);
+      assert.deepEqual(yield* handoffIds([firstRun]), ["paged:tool"]);
+      assert.deepEqual(yield* handoffIds([]), []);
+      assert.isBelow(JSON.stringify(yield* store.getHandoffItems(other)).length, 10_000);
+      assert.deepEqual(
+        (yield* store.getTurnStartHistory(other)).map((i) => i.id),
+        ["paged:imported", "paged:last"],
+      );
+      assert.instanceOf(
+        yield* store.getHandoffItems(ThreadId.make("missing"), []).pipe(Effect.flip),
+        ProjectionStore.ProjectionStoreThreadNotFoundError,
+      );
       assert.isFalse((yield* store.getTurnStartContext(other, runId)).hasConversation);
       assert.instanceOf(
         yield* store.getTurnStartContext(ThreadId.make("missing"), runId).pipe(Effect.flip),
