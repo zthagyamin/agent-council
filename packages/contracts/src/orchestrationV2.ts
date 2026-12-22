@@ -1359,6 +1359,9 @@ export const OrchestrationV2HistoricalMessage = Schema.Struct({
   usageLimitResume: Schema.optional(Schema.Boolean),
   /** Set when the text is a compaction command: false when it was sent with attachments. */
   compactionCommand: Schema.optional(Schema.Boolean),
+  /** Another agent or a schedule sent this; the user did not type it here. */
+  relayed: Schema.optional(Schema.Boolean),
+  runOrdinal: Schema.optional(PositiveInt),
   threadId: ThreadId,
   runId: Schema.NullOr(RunId),
   itemId: TurnItemId,
@@ -1395,6 +1398,8 @@ export const OrchestrationV2ContextHandoff = Schema.Struct({
       coverage: Schema.String,
       omittedItems: NonNegativeInt,
       omittedItemIds: Schema.optional(Schema.Array(TurnItemId)),
+      /** Omitted turns, shortened to their opening words. */
+      outline: Schema.optional(Schema.Array(OrchestrationV2HistoricalMessage)),
     }),
   ),
   delivery: Schema.optional(

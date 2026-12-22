@@ -567,11 +567,13 @@ const makeContextHandoffService = Effect.fn("orchestrationV2.ContextHandoffServi
             {
               ...message,
               runStatus: run.status,
+              runOrdinal: run.ordinal,
               ...(usageLimitResume ? { usageLimitResume: true } : {}),
             },
           ];
         }),
         coverage,
+        outline: [],
         budget: historyBudget,
       });
       return {
@@ -591,6 +593,7 @@ const makeContextHandoffService = Effect.fn("orchestrationV2.ContextHandoffServi
           coverage,
           omittedItems: selected.omittedItems,
           omittedItemIds: selected.omittedItemIds,
+          outline: selected.outline,
         },
         createdByProviderInstanceId: null,
         createdAt: input.createdAt,

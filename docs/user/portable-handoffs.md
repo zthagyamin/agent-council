@@ -12,6 +12,10 @@ Codex receives historical messages directly when its installed version supports 
 Other providers receive the same selection as attributed conversation context. A handoff does not
 copy the outgoing provider's reasoning, tool-call state, or attachments.
 
+When a long conversation does not fit, the handoff adds an outline: the opening words of your earlier
+requests and of the answer to each one. It also names the files changed most recently and any steps
+still open in the last task list.
+
 The handoff includes references to omitted history. The agent can use T3 Code's thread-reading tool
 to retrieve saved messages and activity, including the remainder of a long item. For an important
 constraint, you can still repeat it in your next message. A handoff is a budgeted selection, not an

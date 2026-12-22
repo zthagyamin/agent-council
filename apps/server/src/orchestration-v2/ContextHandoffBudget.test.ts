@@ -4,6 +4,7 @@ import {
   type ChatAttachment,
   ContextHandoffId,
   MessageId,
+  PlanId,
   PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
   ProviderDriverKind,
   ProviderInstanceId,
@@ -14,6 +15,7 @@ import {
   OrchestrationV2ContextHandoff,
   type OrchestrationV2HistoricalMessage,
   type OrchestrationV2ProviderThread,
+  type OrchestrationV2TurnItem,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -77,6 +79,20 @@ const messages = [
   message("item:one", "user", "Preserve every line.\n\n  And this indentation.\n"),
   message("item:two", "assistant", "Partial work: 日本語 🧪 مرحبا\n" + "x".repeat(600)),
 ];
+/** Runs that each hold a request, an interim reply and a final answer. */
+const longThread = (runCount: number) =>
+  Array.from({ length: runCount }, (_, index) => index + 1).flatMap((run) =>
+    [
+      message(`item:request-${run}`, "user", `request ${run} ${"界".repeat(400)}`),
+      message(`item:interim-${run}`, "assistant", `interim ${run} ${"x".repeat(200)}`),
+      message(`item:answer-${run}`, "assistant", `answer ${run} ${"x".repeat(1_500)}`),
+    ].map((item) => ({
+      ...item,
+      runId: RunId.make(`run:${run}`),
+      runOrdinal: run,
+      runStatus: run === 2 ? "interrupted" : "completed",
+    })),
+  );
 const handoff: OrchestrationV2ContextHandoff = {
   id: ContextHandoffId.make("handoff:one"),
   threadId,
@@ -269,17 +285,17 @@ describe("handoff budget", () => {
     });
 
     it("classifies /compact before history drops its attachments", () => {
+      const prompt = {
+        ...item("u203", 203),
+        type: "user_message" as const,
+        createdBy: "user" as const,
+        creationSource: "web" as const,
+        messageId: MessageId.make("m203"),
+        inputIntent: "turn_start" as const,
+        text: "/compact",
+      };
       const compact = (attachments: ReadonlyArray<ChatAttachment>) =>
-        historicalMessage({
-          ...item("u203", 203),
-          type: "user_message",
-          createdBy: "user",
-          creationSource: "web",
-          messageId: MessageId.make("m203"),
-          inputIntent: "turn_start",
-          text: "/compact",
-          attachments,
-        })!;
+        historicalMessage({ ...prompt, attachments })!;
       const image: ChatAttachment = {
         type: "image",
         id: "image-1",
@@ -289,6 +305,12 @@ describe("handoff budget", () => {
       };
       assert.isTrue(compact([]).compactionCommand);
       assert.isFalse(compact([image]).compactionCommand);
+      // The same step tells the user's words from another agent's.
+      const typed = { ...prompt, text: "Go on", attachments: [] };
+      assert.isUndefined(historicalMessage(typed)?.relayed);
+      assert.isTrue(
+        historicalMessage({ ...typed, createdBy: "agent", senderThreadId: threadId })?.relayed,
+      );
     });
 
     it("keeps the last file change when a later command and conversation fill the budget", () => {
@@ -312,6 +334,77 @@ describe("handoff budget", () => {
       assert.isAtMost(historyCost(selected.messages, selected.context), budget);
     });
 
+    it("names the open steps of the last task list until later requests move on", () => {
+      const list = (
+        n: number,
+        ...statuses: ReadonlyArray<"running" | "pending" | "completed">
+      ) => ({
+        ...item(`t${n}`, n),
+        type: "todo_list" as const,
+        planId: PlanId.make(`plan-${n}`),
+        steps: statuses.map((status, index) => ({
+          id: `${index}`,
+          text: `Step ${index + 1} ${"界".repeat(n)}`,
+          status,
+        })),
+      });
+      const ask = (n: number) => ({
+        ...item(`u${n}`, n),
+        type: "user_message" as const,
+        createdBy: "user" as const,
+        creationSource: "web" as const,
+        messageId: MessageId.make(`m${n}`),
+        inputIntent: "turn_start" as const,
+        text: "Continue",
+        attachments: [],
+      });
+      const coverage = (...items: ReadonlyArray<OrchestrationV2TurnItem>) =>
+        handoffCoverage({ threadId, coveredRunOrdinals: { from: 1, to: 1 }, items });
+      const open = list(1, "completed", "running", "pending");
+      assert.include(
+        coverage(list(1, "running"), open),
+        "\nUnfinished steps of the last task list (1 of 3 done): [running] Step 2 界; [pending] Step 3 界.\n",
+      );
+      assert.notInclude(coverage(open, list(2, "completed")), "Unfinished steps");
+      const later = Array.from({ length: 6 }, (_, n) => ask(n));
+      assert.include(coverage(open, ...later.slice(1)), "Unfinished steps");
+      assert.notInclude(coverage(open, ...later), "Unfinished steps");
+      const long = coverage(
+        ...Array.from({ length: 500 }, (_, n) => ({
+          ...item(`f${n}`, n),
+          type: "file_change" as const,
+          fileName: `/app/src/file-${n}.ts`,
+        })),
+        list(100, ...Array.from({ length: 20 }, () => "pending" as const)),
+      );
+      assert.match(long, /; 18 more\.\nFiles changed .* Not listed: 3\d\d older\.\n/u);
+      assert.isAtMost(historyCost([], long), 4_000);
+    });
+    it("lists changed files once by folder, newest first, within a fixed size", () => {
+      const change = (n: number, ...paths: ReadonlyArray<string>) => ({
+        ...item(`f${n}`, 1),
+        type: "file_change" as const,
+        fileName: paths[0]!,
+        changes: paths.map((path) => ({ operation: "update", path })),
+      });
+      const coverage = (items: ReadonlyArray<ReturnType<typeof change>>) =>
+        handoffCoverage({ threadId, coveredRunOrdinals: { from: 1, to: 1 }, items });
+      assert.include(
+        coverage([
+          change(1, "C:\\app\\src\\a.ts", "C:\\app\\docs\\guide.md"),
+          change(2, "C:\\app\\src\\b.ts"),
+          change(3, "C:\\app\\src\\a.ts"),
+        ]),
+        "newest first: C:\\app\\src\\: a.ts, b.ts; C:\\app\\docs\\: guide.md.\n",
+      );
+      const long = coverage(
+        Array.from({ length: 500 }, (_, n) => change(n, `/app/src/file-${n}.ts`)),
+      );
+      assert.include(long, "/app/src/: file-499.ts, file-498.ts");
+      assert.match(long, /\. Not listed: 3\d\d older\.\n/);
+      assert.isAtMost(historyCost([], long), 4_000);
+      assert.notInclude(coverage([]), "Files changed");
+    });
 
     it("keeps the latest assistant reply when the thread ends on command output", () => {
       const candidates = [
@@ -373,6 +466,52 @@ describe("handoff budget", () => {
     });
     assert.deepEqual(selected.omittedItemIds, [omitted.itemId]);
     assert.include(selected.context, omitted.itemId);
+  });
+
+  it("outlines every request and answer that does not fit, keeping recent turns whole", () => {
+    const thread = longThread(40);
+    const budget = handoffByteCap(DEFAULT_HANDOFF_TOKEN_CAP);
+    const selected = selectHistory({
+      messages: thread,
+      coverage: "runs 1-40",
+      outline: [],
+      budget,
+    });
+    const whole = new Set(selected.messages.map((item) => item.itemId));
+    assert.isTrue(thread.slice(-15).every((item) => whole.has(item.itemId)));
+    assert.deepEqual(
+      selected.outline.map((item) => item.itemId),
+      thread
+        .filter((item) => !whole.has(item.itemId) && !item.text.startsWith("interim"))
+        .map((item) => item.itemId),
+    );
+    assert.include(selected.context, "\nRun 2 (interrupted) user: request 2 界");
+    assert.include(selected.context, "\nRun 3 assistant: answer 3 x");
+    assert.isAtMost(historyCost(selected.messages, selected.context), budget);
+  });
+
+  it("outlines what the user typed before answers and other agents' messages", () => {
+    const thread = longThread(60).map((item) =>
+      item.role === "user" && item.runOrdinal % 2 === 0 ? { ...item, relayed: true } : item,
+    );
+    const budget = 32_000;
+    const selected = selectHistory({
+      messages: thread,
+      coverage: "runs 1-60",
+      outline: [],
+      budget,
+    });
+    const kept = new Set([...selected.messages, ...selected.outline].map((item) => item.itemId));
+    const isTyped = (item: OrchestrationV2HistoricalMessage) =>
+      item.role === "user" && item.relayed !== true;
+    assert.isTrue(thread.filter(isTyped).every((item) => kept.has(item.itemId)));
+    assert.isFalse(thread.every((item) => item.role === "assistant" || kept.has(item.itemId)));
+    assert.isAtMost(historyCost(selected.messages, selected.context), budget);
+  });
+
+  it("leaves a history that fits without an outline", () => {
+    const input = { messages, coverage: "thread:handoff runs 1-2", budget: 3_000 };
+    assert.deepEqual(selectHistory({ ...input, outline: [] }), selectHistory(input));
   });
 
   it("uses singular wording for one selected, omitted or unlisted item", () => {
@@ -1000,6 +1139,8 @@ describe("handoff delivery", () => {
                 message("item:ask", "user", `Reply with exactly: ${line}`),
                 message("item:reply", "assistant", line),
               ],
+              coverage: `Unfinished steps: [pending] ${line}`,
+              outline: [message("item:earlier", "user", `Earlier request: ${line}`)],
             },
           },
         ],
@@ -1009,7 +1150,33 @@ describe("handoff delivery", () => {
         persist: () => Effect.void,
       });
       assert.include(result.context, "Agent teams");
+      assert.include(result.context, "\nuser: Earlier request:");
       assert.notMatch(result.context, /(?:^|\s)\/(?:goal|swarm|teamwork)\b/u);
+    }),
+  );
+
+  it.effect("shortens a prepared outline to fit a smaller delivery budget", () =>
+    Effect.gen(function* () {
+      const coverage = "runs 1-40";
+      const { messages: kept, ...prepared } = selectHistory({
+        messages: longThread(40),
+        coverage,
+        outline: [],
+        budget: 64_000,
+      });
+      const deliver = (alreadyDeliveredItemIds: ReadonlySet<string>) =>
+        deliverContextHandoffs({
+          handoffs: [{ ...handoff, history: { ...prepared, messages: kept, coverage } }],
+          providerThread,
+          budget: 40_000,
+          alreadyDeliveredItemIds,
+          persist: () => Effect.void,
+        });
+      const { context } = yield* deliver(new Set());
+      for (let run = 1; run <= 40; run++) assert.include(context, `request ${run} 界`);
+      assert.isAtMost(Buffer.byteLength(yield* encodeJson(context)), 40_000);
+      const resumed = yield* deliver(new Set(["item:request-1"]));
+      assert.notInclude(resumed.context, "request 1 界");
     }),
   );
 });

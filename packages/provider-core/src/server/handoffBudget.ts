@@ -145,6 +145,9 @@ export function limitCommandOutput(item: OrchestrationV2TurnItem): Orchestration
   return { ...item, output: `[truncated]\n${tail}` };
 }
 
+const changedPaths = (item: Extract<OrchestrationV2TurnItem, { type: "file_change" }>) =>
+  item.changes?.length ? item.changes.map((change) => change.path) : [item.fileName];
+
 /** A bare /compact only asks the old provider to compact; it carries no user instruction. */
 const isCompactionCommand = (message: OrchestrationV2HistoricalMessage): boolean =>
   message.compactionCommand ?? isCompactionCommandMessage(message);
@@ -174,7 +177,7 @@ export function historicalMessage(
       text = item.message;
       break;
     case "file_change":
-      text = `File change: ${item.changes?.length ? item.changes.map((change) => change.path).join(", ") : item.fileName}`;
+      text = `File change: ${changedPaths(item).join(", ")}`;
       break;
     case "proposed_plan":
       text = item.markdown;
@@ -196,6 +199,7 @@ export function historicalMessage(
     isCompactionCommandMessage({ role: "user", text: item.text })
       ? { compactionCommand: item.attachments.length === 0 }
       : {}),
+    ...(item.type === "user_message" && text !== item.text ? { relayed: true } : {}),
   };
 }
 
@@ -257,6 +261,70 @@ export function historyCost(
   );
 }
 
+const OUTLINE_BUDGET_SHARE = 6;
+const OUTLINE_EXCERPT_BYTES = { min: 120, max: 600 };
+const OUTLINE_HEADER =
+  '\nTurns that did not fit, oldest first, shortened to their opening words; the oldest may be missing. To read one in full, page t3_thread_read with view:"messages" and afterPosition:-1 until its run.\n';
+const SENDER_NOTE = /^\[T3 Code: [^\]]*\]\s*/u;
+
+function shortenForOutline(
+  message: OrchestrationV2HistoricalMessage,
+  maxBytes: number,
+): OrchestrationV2HistoricalMessage {
+  const full = message.text.replace(SENDER_NOTE, "");
+  // Slice first: pasted logs run to megabytes, and only the opening survives.
+  const opening = full.slice(0, maxBytes * 2);
+  const bytes = Buffer.from(opening.replace(/\s+/gu, " ").trim());
+  if (opening.length === full.length && bytes.length <= maxBytes) {
+    return { ...message, text: bytes.toString() };
+  }
+  const text = bytes
+    .subarray(0, maxBytes)
+    .toString()
+    .replace(/\uFFFD+$/u, "");
+  return { ...message, text: `${text.trimEnd()}…` };
+}
+
+function outlineLine(message: OrchestrationV2HistoricalMessage): string {
+  const status =
+    message.runStatus === undefined || message.runStatus === "completed"
+      ? ""
+      : ` (${message.runStatus})`;
+  const run = message.runOrdinal === undefined ? "" : `Run ${message.runOrdinal}${status} `;
+  const sender = message.role === "assistant" ? "assistant" : message.relayed ? "agent" : "user";
+  return `${run}${sender}: ${message.text}`;
+}
+
+/** Every turn gets the same excerpt length, the longest that fits. */
+function fitOutline(turns: ReadonlyArray<OrchestrationV2HistoricalMessage>, budget: number) {
+  // Quotes around the JSON string cost the same two bytes as the escaped newline between lines.
+  const cost = (message: OrchestrationV2HistoricalMessage, maxBytes: number) =>
+    jsonByteLength(outlineLine(shortenForOutline(message, maxBytes)));
+  // What the user typed outranks answers, and answers outrank relayed messages; then newest first.
+  const rank = (message: OrchestrationV2HistoricalMessage) =>
+    message.role === "assistant" ? 1 : message.relayed ? 2 : 0;
+  let remaining = budget - jsonByteLength(OUTLINE_HEADER);
+  const total = remaining;
+  const kept = turns
+    .map((message, index) => ({ message, index }))
+    .toSorted((a, b) => rank(a.message) - rank(b.message) || b.index - a.index)
+    .filter(({ message }) => {
+      const minimum = cost(message, OUTLINE_EXCERPT_BYTES.min);
+      if (minimum > remaining) return false;
+      remaining -= minimum;
+      return true;
+    })
+    .toSorted((a, b) => a.index - b.index)
+    .map(({ message }) => message);
+  let maxBytes = OUTLINE_EXCERPT_BYTES.max;
+  while (
+    maxBytes > OUTLINE_EXCERPT_BYTES.min &&
+    kept.reduce((sum, message) => sum + cost(message, maxBytes), 0) > total
+  )
+    maxBytes = Math.max(OUTLINE_EXCERPT_BYTES.min, Math.floor(maxBytes * 0.9));
+  return kept.map((message) => shortenForOutline(message, maxBytes));
+}
+
 const MAX_LISTED_OMITTED_ITEMS = 20;
 const CONVERSATION_KINDS = new Set(["user_message", "assistant_message", "proposed_plan", "error"]);
 
@@ -265,6 +333,8 @@ export function selectHistory(input: {
   readonly coverage: string;
   readonly omittedItems?: number;
   readonly omittedItemIds?: ReadonlyArray<string>;
+  /** The earlier selection's outline. Passing one, even empty, outlines the turns omitted here. */
+  readonly outline?: ReadonlyArray<OrchestrationV2HistoricalMessage>;
   readonly budget: number;
 }) {
   const messages = input.messages;
@@ -298,14 +368,28 @@ export function selectHistory(input: {
     input.budget -
     // Reserve both counters and the ID list at maximum width so the final context cannot exceed the budget.
     historyCost([], contextFor(messages.length, maxOmitted, widestIds, true));
-  const tryAdd = (index: number) => {
-    const message = messages[index];
-    if (message === undefined || selected.has(index) || message.text.length > remaining) return;
-    // Selection visits items out of order. Reserve full IDs until we know which items are adjacent.
-    const cost = Math.max(
+  // Selection visits items out of order. Reserve full IDs until we know which items are adjacent.
+  const itemCost = (message: OrchestrationV2HistoricalMessage) =>
+    Math.max(
       Buffer.byteLength(JSON.stringify(historyResponseItems([message], "")[1])) + 1,
       Buffer.byteLength(JSON.stringify(renderHistoricalMessage(message))) + 4,
     );
+  const overflows = () => {
+    let total = 0;
+    return messages.some((message) => {
+      total += message.text.length > remaining ? message.text.length : itemCost(message);
+      return total > remaining;
+    });
+  };
+  const outlineBudget =
+    input.outline !== undefined && (input.outline.length > 0 || overflows())
+      ? Math.floor(input.budget / OUTLINE_BUDGET_SHARE)
+      : 0;
+  remaining -= outlineBudget;
+  const tryAdd = (index: number) => {
+    const message = messages[index];
+    if (message === undefined || selected.has(index) || message.text.length > remaining) return;
+    const cost = itemCost(message);
     if (cost > remaining) return;
     selected.add(index);
     remaining -= cost;
@@ -330,12 +414,83 @@ export function selectHistory(input: {
     .filter((_, index) => !selected.has(index))
     .map((message) => message.itemId);
   const omittedItems = maxOmitted - selected.size;
+  const priorOutline = input.outline ?? [];
+  const lastAnswers = new Map(
+    [...messages, ...priorOutline]
+      .filter((message) => message.kind === "assistant_message")
+      .map((message) => [message.runId, message.itemId]),
+  );
+  const outline =
+    outlineBudget === 0
+      ? []
+      : fitOutline(
+          [
+            ...priorOutline,
+            ...messages.filter(
+              (message, index) =>
+                !selected.has(index) &&
+                (isInstruction(message) || lastAnswers.get(message.runId) === message.itemId),
+            ),
+          ],
+          outlineBudget,
+        );
   return {
     messages: messages.filter((_, index) => selected.has(index)),
     omittedItemIds,
-    context: contextFor(selected.size, omittedItems, [...priorOmittedIds, ...omittedItemIds]),
+    outline,
+    context: `${contextFor(selected.size, omittedItems, [...priorOmittedIds, ...omittedItemIds])}${outline.length === 0 ? "" : `${OUTLINE_HEADER}${outline.map(outlineLine).join("\n")}`}`,
     omittedItems,
   };
+}
+
+// Delivery replaces coverage text above 4,000 bytes; everything but the work state takes about 1,200.
+const WORK_STATE_BYTES = 2_200;
+const OPEN_STEPS_BYTES = 800;
+const MAX_REQUESTS_AFTER_TASK_LIST = 5;
+
+/** Open steps of the last task list, unless later requests moved on from it. */
+function openStepsLine(items: ReadonlyArray<OrchestrationV2TurnItem>): string {
+  const index = items.findLastIndex((item) => item.type === "todo_list");
+  const list = items[index];
+  if (list?.type !== "todo_list") return "";
+  const laterRequests = items.slice(index).filter((item) => item.type === "user_message").length;
+  const open = list.steps.filter((step) => step.status !== "completed");
+  if (open.length === 0 || laterRequests > MAX_REQUESTS_AFTER_TASK_LIST) return "";
+  const steps: Array<string> = [];
+  let remaining = OPEN_STEPS_BYTES;
+  for (const step of open) {
+    const text = `[${step.status}] ${step.text}`;
+    remaining -= jsonByteLength(text);
+    if (remaining < 0) break;
+    steps.push(text);
+  }
+  if (steps.length < open.length) steps.push(`${open.length - steps.length} more`);
+  return `Unfinished steps of the last task list (${list.steps.length - open.length} of ${list.steps.length} done): ${steps.join("; ")}.`;
+}
+
+/** Changed files by folder, newest first: whole file-change items rarely fit next to conversation. */
+function changedFilesLine(items: ReadonlyArray<OrchestrationV2TurnItem>, budget: number): string {
+  const paths = new Set(
+    items.toReversed().flatMap((item) => (item.type === "file_change" ? changedPaths(item) : [])),
+  );
+  const folders = new Map<string, Array<string>>();
+  let remaining = budget;
+  let unlisted = paths.size;
+  for (const path of paths) {
+    const nameStart = Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\")) + 1;
+    const folder = path.slice(0, nameStart);
+    const names = folders.get(folder);
+    remaining -= jsonByteLength(names === undefined ? path : path.slice(nameStart));
+    if (remaining < 0) break;
+    if (names === undefined) folders.set(folder, [path.slice(nameStart)]);
+    else names.push(path.slice(nameStart));
+    unlisted--;
+  }
+  if (folders.size === 0) return "";
+  const listed = Array.from(folders, ([folder, names]) =>
+    folder === "" ? names.join(", ") : `${folder}: ${names.join(", ")}`,
+  ).join("; ");
+  return `Files changed in these runs, by folder, newest first: ${listed}.${unlisted === 0 ? "" : ` Not listed: ${unlisted} older.`}`;
 }
 
 export function handoffCoverage(input: {
@@ -343,9 +498,12 @@ export function handoffCoverage(input: {
   readonly coveredRunOrdinals: OrchestrationV2ContextHandoff["coveredRunOrdinals"];
   readonly items: ReadonlyArray<OrchestrationV2TurnItem>;
 }): string {
+  const openSteps = openStepsLine(input.items);
+  const changedFiles = changedFilesLine(input.items, WORK_STATE_BYTES - jsonByteLength(openSteps));
   return [
     `Provider context handoff. Thread: ${input.threadId}. Covered app runs: ${input.coveredRunOrdinals.from}-${input.coveredRunOrdinals.to}.`,
     `Source item range: ${input.items.at(0)?.id ?? "none"} through ${input.items.at(-1)?.id ?? "none"}.`,
+    ...[openSteps, changedFiles].filter((line) => line !== ""),
     `Recover an omitted item only when the request needs it, with t3_thread_read({threadId:"${input.threadId}",view:"activity",itemId:"<omitted item ID>",maxCharsPerItem:4000}); continue long text with textOffset=nextTextOffset until null. Items included below need no read. Run/item IDs identify historical activity; no foreign tool calls are replayed.`,
   ].join("\n");
 }

@@ -55,10 +55,10 @@ export const deliverContextHandoffs = Effect.fn("orchestrationV2.deliverContextH
     let coverage = pending
       .map(
         (handoff) =>
-          `Context handoff (${handoff.strategy === "fork_delta_summary" ? "merge_back / fork_delta_summary" : handoff.strategy}):\n${
+          `Context handoff (${handoff.strategy === "fork_delta_summary" ? "merge_back / fork_delta_summary" : handoff.strategy}):\n${quoteSlashCommands(
             handoff.history?.coverage ??
-            `From thread ${handoff.threadId}, runs ${handoff.coveredRunOrdinals.from}-${handoff.coveredRunOrdinals.to}. Recover history with t3_thread_read, view=activity, afterPosition=-1; paginate with afterPosition=nextPosition, and use itemId/textOffset for long items.`
-          }`,
+              `From thread ${handoff.threadId}, runs ${handoff.coveredRunOrdinals.from}-${handoff.coveredRunOrdinals.to}. Recover history with t3_thread_read, view=activity, afterPosition=-1; paginate with afterPosition=nextPosition, and use itemId/textOffset for long items.`,
+          )}`,
       )
       .join("\n");
     if (historyCost([], coverage) > Math.min(4_000, budget / 2)) {
@@ -82,6 +82,14 @@ export const deliverContextHandoffs = Effect.fn("orchestrationV2.deliverContextH
           : {}),
         text: quoteSlashCommands(message.text),
       }));
+    const outline = pending
+      .flatMap((handoff) => handoff.history?.outline ?? [])
+      .filter((message) => {
+        if (seen.has(message.itemId)) return false;
+        seen.add(message.itemId);
+        return true;
+      })
+      .map((message) => ({ ...message, text: quoteSlashCommands(message.text) }));
     const oldContext = quoteSlashCommands(
       pending
         .filter((handoff) => handoff.history === undefined)
@@ -97,6 +105,7 @@ export const deliverContextHandoffs = Effect.fn("orchestrationV2.deliverContextH
       coverage: fullCoverage,
       omittedItems: pending.reduce((sum, handoff) => sum + (handoff.history?.omittedItems ?? 0), 0),
       omittedItemIds: pending.flatMap((handoff) => handoff.history?.omittedItemIds ?? []),
+      outline,
       budget,
     });
     if (historyCost(selected.messages, selected.context) > budget) {
