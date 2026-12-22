@@ -2013,7 +2013,15 @@ describe("OrchestratorMcpService provider resolution", () => {
   it.effect.each([
     { caller: "Codex", driver: "codex", now: 3_600_000, omitted: 270_000, capped: 270_000 },
     { caller: "Claude", driver: "claudeAgent", now: 3_600_000, omitted: 270_000, capped: 270_000 },
-    { caller: "Gemini", driver: "antigravity", now: 3_600_000, omitted: 30_000, capped: 45_000 },
+    { caller: "Gemini", driver: "antigravity", now: 3_600_000, omitted: 165_000, capped: 165_000 },
+    // An agent whose own limit is unknown must get an answer before it gives up on the call.
+    {
+      caller: "another agent",
+      driver: "opencode",
+      now: 3_600_000,
+      omitted: 30_000,
+      capped: 45_000,
+    },
     // The caller may not have read this message yet, and it only sees it once a call returns.
     {
       caller: "Codex, 30 s after a message",
@@ -2028,8 +2036,9 @@ describe("OrchestratorMcpService provider resolution", () => {
       const { budgets, wait } = yield* threadWaitHarness({ driver, lastMessageAt: 0 });
       yield* wait();
       yield* wait(3_600_000);
-      yield* wait(500);
-      assert.deepEqual(yield* Ref.get(budgets), [omitted, capped, 500]);
+      yield* wait(120_000);
+      yield* wait(20_000);
+      assert.deepEqual(yield* Ref.get(budgets), [omitted, capped, capped, 20_000]);
     }),
   );
 

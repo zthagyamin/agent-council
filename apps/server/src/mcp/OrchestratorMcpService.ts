@@ -162,11 +162,17 @@ import * as RemoteDelegation from "../peer/RemoteDelegation.ts";
 // Return recoverable handles before common MCP client timeouts expire.
 const DEFAULT_WAIT_TIMEOUT_MS = 30_000;
 const MAX_WAIT_TIMEOUT_MS = 45_000;
-// T3 gives these agents an MCP timeout above an hour. Each wait that returns early makes them
-// read their whole context again, so they get one long wait instead of many short ones.
-const LONG_WAIT_DRIVERS: ReadonlySet<string> = new Set(["codex", "claudeAgent"]);
-// Below the 300 s at which Node's fetch drops a call that has sent nothing yet.
-const LONG_WAIT_TIMEOUT_MS = 270_000;
+// Each wait that returns early makes an agent read its whole context again, so an agent whose limit
+// is known gets one long wait instead of many short ones.
+const LONG_WAIT_TIMEOUT_MS: ReadonlyMap<string, number> = new Map([
+  // T3 sets their MCP timeout above an hour, but Node's fetch drops a call that sends nothing for 300 s.
+  ["codex", 270_000],
+  ["claudeAgent", 270_000],
+  // `agy` 1.5.31 gives up on every MCP call after 180 s (measured 2026-12-22).
+  ["antigravity", 165_000],
+]);
+// A caller that asks for this long wants the result, not a look, so it gets the longest wait.
+const LONG_WAIT_REQUEST_MS = 90_000;
 // A message sent just before the wait may still be unread, and only a returning call shows it.
 const RECENT_MESSAGE_MS = 60_000;
 const DEFAULT_SECRET_REQUEST_TIMEOUT_MS = 10 * 60 * 1_000;
@@ -1554,10 +1560,9 @@ const make = Effect.gen(function* () {
     const driver = (yield* providerRegistry.getProviders).find(
       (provider) => provider.instanceId === scope.thread?.providerInstanceId,
     )?.driver;
+    const timeoutMs = driver === undefined ? undefined : LONG_WAIT_TIMEOUT_MS.get(driver);
     const run = ThreadManagementService.latestActiveRun(parent);
-    if (driver === undefined || !LONG_WAIT_DRIVERS.has(driver) || run === undefined) {
-      return undefined;
-    }
+    if (timeoutMs === undefined || run === undefined) return undefined;
     const threadId = parent.thread.id;
     const readError = (error: unknown) =>
       failure("orchestration_error", `Unable to watch thread ${threadId}: ${errorMessage(error)}`);
@@ -1586,7 +1591,7 @@ const make = Effect.gen(function* () {
         Stream.runHead,
         Effect.mapError(readError),
       );
-    return { steered } as const;
+    return { steered, timeoutMs } as const;
   });
 
   /** Cross-thread writes require a live caller run; stale session credentials cannot authorize them. */
@@ -4125,10 +4130,9 @@ const make = Effect.gen(function* () {
             )
           : yield* Effect.raceFirst(
               wait(
-                Math.min(
-                  LONG_WAIT_TIMEOUT_MS,
-                  Math.max(1, input.timeoutMs ?? LONG_WAIT_TIMEOUT_MS),
-                ),
+                input.timeoutMs === undefined || input.timeoutMs >= LONG_WAIT_REQUEST_MS
+                  ? longWait.timeoutMs
+                  : Math.max(1, input.timeoutMs),
               ),
               // The caller reads a message sent into its turn only after this call returns.
               longWait.steered.pipe(Effect.andThen(wait(1))),
