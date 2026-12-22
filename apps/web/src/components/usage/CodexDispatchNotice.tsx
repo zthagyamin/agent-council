@@ -22,7 +22,7 @@ export function CodexDispatchNotice({
   if (state === "plan") return null;
   const notice =
     state === "credits"
-      ? gt("Weekly limit reached. New Codex assignments may use credits.")
+      ? gt("Weekly limit reached. Further Codex work would use credits.")
       : state === "session"
         ? gt("Short window exhausted. Automatic Codex assignments paused.")
         : state === "blocked"

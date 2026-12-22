@@ -1,4 +1,4 @@
-import { describe, it, expect } from "@effect/vitest";
+import { afterEach, beforeEach, describe, it, expect, vi } from "@effect/vitest";
 import { ProviderDriverKind, ProviderInstanceId, type ServerProvider } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -191,6 +191,10 @@ const implAssignment = (
   acceptance: "vp test run passes",
   ...overrides,
 });
+
+// These cases cover a server whose owner allowed credits.
+beforeEach(() => vi.stubEnv("AGENT_COUNCIL_ALLOW_CODEX_CREDITS", "1"));
+afterEach(() => vi.unstubAllEnvs());
 
 describe("bounded implementation quota routing", () => {
   it.effect(

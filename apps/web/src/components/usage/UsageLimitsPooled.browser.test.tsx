@@ -99,13 +99,13 @@ describe("UsageLimitsPooled next refill", () => {
       );
     };
     await using screen = await render(view(100));
-    expect(screen.container.textContent).toContain("New Codex assignments may use credits");
+    expect(screen.container.textContent).toContain("Further Codex work would use credits");
     await screen.rerender(view(60));
     expect(screen.container.textContent).toContain("Short window exhausted");
-    expect(screen.container.textContent).not.toContain("may use credits");
+    expect(screen.container.textContent).not.toContain("would use credits");
     await screen.rerender(view(100, 901_000));
     expect(screen.container.textContent).toContain("Awaiting a fresh quota reading");
-    expect(screen.container.textContent).not.toContain("may use credits");
+    expect(screen.container.textContent).not.toContain("would use credits");
   });
   it("skips elapsed resets while waiting for refreshed account data", async () => {
     function account(instanceId: string, usedPercent: number, resetsAt: string): ServerProvider {

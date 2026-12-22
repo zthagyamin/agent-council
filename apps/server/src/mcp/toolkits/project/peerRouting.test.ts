@@ -1,4 +1,4 @@
-import { describe, it, expect } from "@effect/vitest";
+import { afterEach, beforeEach, describe, it, expect, vi } from "@effect/vitest";
 import {
   ProviderDriverKind,
   ProviderInstanceId,
@@ -87,6 +87,10 @@ const verdicts = (model: string, outcome: "confirmed" | "missed_issue" | "false_
     revision: MessageId.make(model + "-" + i),
     outcome,
   }));
+// These cases cover a server whose owner allowed credits.
+beforeEach(() => vi.stubEnv("AGENT_COUNCIL_ALLOW_CODEX_CREDITS", "1"));
+afterEach(() => vi.unstubAllEnvs());
+
 describe("review routing", () => {
   it("keeps wording checks scoped to text in the brief the reviewer sees", () => {
     expect(peerBrief(edit, "Review the copy")).toContain("Wording only");

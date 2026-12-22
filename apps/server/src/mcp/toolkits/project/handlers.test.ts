@@ -2,7 +2,7 @@
 import * as NodeFSP from "node:fs/promises";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import * as ProviderRegistry from "../../../provider/ProviderRegistry.ts";
-import { expect, it } from "@effect/vitest";
+import { afterEach, beforeEach, expect, it, vi } from "@effect/vitest";
 import {
   EnvironmentId,
   MessageId,
@@ -54,6 +54,10 @@ import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import * as ProjectHandlers from "./handlers.ts";
 import { ProjectToolkit } from "./tools.ts";
+
+// These cases cover a server whose owner allowed credits.
+beforeEach(() => vi.stubEnv("AGENT_COUNCIL_ALLOW_CODEX_CREDITS", "1"));
+afterEach(() => vi.unstubAllEnvs());
 
 const clientLaunchHarness = (input: {
   readonly controller?: OrchestrationV2ThreadShell;

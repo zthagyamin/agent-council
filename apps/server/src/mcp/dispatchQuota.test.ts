@@ -1,4 +1,4 @@
-import { describe, it, expect } from "@effect/vitest";
+import { afterEach, beforeEach, describe, it, expect, vi } from "@effect/vitest";
 import { ProviderInstanceId, ProviderDriverKind, type ServerProvider } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -31,7 +31,36 @@ const gemini = (weekly: number, session: number): ServerProvider => ({
     ],
   },
 });
+// The server owner allowed credits here. The first case below covers the default.
+beforeEach(() => vi.stubEnv("AGENT_COUNCIL_ALLOW_CODEX_CREDITS", "1"));
+afterEach(() => vi.unstubAllEnvs());
 describe("subscription dispatch gate", () => {
+  it.effect("never spends credits unless the person running the server allowed it", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(now);
+      const provider: ServerProvider = {
+        ...gemini(0, 0),
+        driver: ProviderDriverKind.make("codex"),
+        auth: { status: "authenticated", type: "chatgpt" },
+        usageLimits: {
+          checkedAt: stamp,
+          creditsAvailable: true,
+          windows: [{ kind: "weekly", id: "secondary", label: "Weekly", usedPercent: 100 }],
+        },
+      };
+      const selection = { instanceId: id, model: "gpt-6.3-astra" };
+      for (const value of [undefined, "", "0", "true"]) {
+        vi.stubEnv("AGENT_COUNCIL_ALLOW_CODEX_CREDITS", value);
+        expect(dispatchBudget(provider, selection.model, now).quota).toBe("unknown");
+        const failure = yield* Effect.flip(
+          checkDispatchBudget([provider], selection, undefined, { quota: "credits" }),
+        );
+        expect(failure.message).toContain("Spending credits is off");
+      }
+      vi.stubEnv("AGENT_COUNCIL_ALLOW_CODEX_CREDITS", "1");
+      expect(yield* checkDispatchBudget([provider], selection)).toBe("credits");
+    }),
+  );
   it.effect("protects direct targets and resumes only after a confirmed reading", () =>
     Effect.gen(function* () {
       yield* TestClock.setTime(now);

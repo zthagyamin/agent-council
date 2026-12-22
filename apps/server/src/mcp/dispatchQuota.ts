@@ -18,6 +18,8 @@ import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 const STALE_CODEX_QUOTA_MESSAGE =
   "Codex needs a current weekly allowance and credit reading. No new work was dispatched.";
 const GEMINI_RESERVE = 5;
+// Credits are real money: only the person who starts the server can allow dispatch to spend them.
+const creditsAllowed = () => process.env.AGENT_COUNCIL_ALLOW_CODEX_CREDITS === "1";
 export const STALE_GEMINI_QUOTA_MESSAGE =
   "Gemini needs fresh 5-hour and weekly readings. Wait for the usage monitor to confirm capacity.";
 
@@ -103,6 +105,11 @@ export function dispatchBudget(provider: ServerProvider, model: string, now: num
             "Codex short window exhausted. Credits are only approved after weekly exhaustion.",
         };
       case "credits":
+        if (!creditsAllowed())
+          return {
+            ...unknown,
+            blocked: "Codex weekly allowance exhausted. Spending credits is off on this server.",
+          };
         if (
           provider.auth.status === "authenticated" &&
           !provider.auth.endpoint &&
