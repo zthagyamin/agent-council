@@ -224,4 +224,24 @@ describe("HostResources.layer", () => {
       ),
     ),
   );
+
+  it("bounds Windows available memory by virtual commit headroom when tighter than physical RAM", () => {
+    const valid = "FreeVirtualMemory=524288\r\nTotalVirtualMemorySize=16777216\r\n";
+    const commitBytes = HostResources.parseWindowsCommitHeadroomBytes(valid);
+    assert.strictEqual(commitBytes, 512 * MiB);
+    assert.strictEqual(
+      HostResources.effectiveWindowsAvailableMemoryBytes(3 * GiB, commitBytes),
+      512 * MiB,
+    );
+    assert.strictEqual(
+      HostResources.effectiveWindowsAvailableMemoryBytes(256 * MiB, commitBytes),
+      256 * MiB,
+    );
+    assert.isNull(
+      HostResources.parseWindowsCommitHeadroomBytes(
+        "FreeVirtualMemory=999999\r\nTotalVirtualMemorySize=100\r\n",
+      ),
+    );
+    assert.isNull(HostResources.parseWindowsCommitHeadroomBytes(""));
+  });
 });

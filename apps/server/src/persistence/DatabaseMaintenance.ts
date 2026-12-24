@@ -249,6 +249,11 @@ const make = Effect.gen(function* () {
         // VACUUM is required to enable incremental auto_vacuum on existing databases.
         yield* sql`PRAGMA auto_vacuum = INCREMENTAL`;
         yield* sql`VACUUM`;
+        // VACUUM renumbers rowids; clear the online turn-item compaction cursor so no rows are skipped.
+        yield* sql`
+          DELETE FROM orchestration_v2_projection_metadata
+          WHERE projection_name = ${ProjectionMaintenance.TURN_ITEM_STORAGE_BOUNDS_CURSOR}
+        `;
         yield* onStep("rebuild-search");
         yield* rebuildMessageSearch(sql);
         yield* onStep("checkpoint");

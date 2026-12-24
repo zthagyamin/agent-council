@@ -1226,3 +1226,325 @@ it.effect("a run interrupted right after it reserves the task does not block the
     }).pipe(Effect.provide(layer));
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
+
+it.effect("auto-settles a completed scheduled run whose reply is NO_REPLY, but leaves prose active", () =>
+  Effect.gen(function* () {
+    const projectId = ProjectId.make("project:quiet");
+    const runReplies = new Map<string, string>([
+      ["run:quiet", "  **NO_REPLY**  "],
+      ["run:alert", "Found 2 errors in nightly job."],
+    ]);
+    const settledCommands: Array<{ readonly threadId: string; readonly expectedLatestRunId?: string }> =
+      [];
+    const quietSettled = yield* Deferred.make<void>();
+    const alertChecked = yield* Deferred.make<void>();
+    let quietMessageId = "";
+    let alertMessageId = "";
+    const capturingLayer = ScheduledTaskService.layer.pipe(
+      Layer.provide(
+        Layer.mergeAll(
+          ManagedPolicy.layerTest(),
+          Layer.mock(ThreadLaunchService.ThreadLaunchService)({
+            launch: (input) => {
+              const initialMessageId = String(input.initialMessage?.messageId ?? "");
+              if (input.title === "Quiet") quietMessageId = initialMessageId;
+              else alertMessageId = initialMessageId;
+              return Effect.succeed({
+                threadId: ThreadId.make(
+                  input.title === "Quiet" ? "thread:quiet" : "thread:alert",
+                ),
+                resumed: false,
+              } as never);
+            },
+          }),
+          Layer.mock(ThreadManagementService.ThreadManagementService)({
+            getThreadShell: (threadId) =>
+              Effect.succeed({
+                projectId,
+                threadId,
+                archivedAt: null,
+                deletedAt: null,
+                pinnedAt: null,
+                snoozedUntil: null,
+                autoSettleDisabledAt: null,
+                pendingRuntimeRequest: null,
+                hasActionableProposedPlan: false,
+                pendingGuestMessageCount: 0,
+                pendingBackgroundTasks: [],
+                pullRequests: [],
+              } as never),
+            getProjectThreadRecords: (thread, fields) =>
+              Effect.gen(function* () {
+                const isQuiet = thread.threadId === "thread:quiet";
+                const runId = isQuiet ? "run:quiet" : "run:alert";
+                if ((fields as ReadonlyArray<string>).includes("runs")) {
+                  return {
+                    runs: [{ id: runId, userMessageId: isQuiet ? quietMessageId : alertMessageId }],
+                  } as never;
+                }
+                if (!isQuiet) yield* Deferred.succeed(alertChecked, undefined);
+                return {
+                  runtimeRequests: [],
+                  messages: [
+                    {
+                      role: "assistant",
+                      runId,
+                      streaming: false,
+                      text: runReplies.get(runId) ?? "",
+                    },
+                  ],
+                } as never;
+              }),
+            waitForThread: (input) =>
+              Effect.succeed({ run: { id: input.runId, status: "completed" } } as never),
+            dispatch: (command) =>
+              Effect.gen(function* () {
+                if (command.type === "thread.settle") {
+                  settledCommands.push({
+                    threadId: command.threadId,
+                    ...(command.expectedLatestRunId === undefined
+                      ? {}
+                      : { expectedLatestRunId: command.expectedLatestRunId }),
+                  });
+                  yield* Deferred.succeed(quietSettled, undefined);
+                }
+                return { sequence: 1 } as never;
+              }),
+          }),
+          Layer.mock(SecretRequests.SecretRequests)({}),
+          Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+            namedProjectsRoot: "/projects",
+            isScratchProject: () => Effect.succeed(false),
+          }),
+          NodeCrypto.layer,
+          Layer.succeed(Scheduler.Scheduler, { register: () => Effect.void }),
+        ),
+      ),
+    );
+
+    yield* Effect.gen(function* () {
+      const service = yield* ScheduledTaskService.ScheduledTaskService;
+      for (const title of ["Quiet", "Alert"]) {
+        const { task } = yield* service.upsert({
+          id: ScheduledTaskId.make(`task:${title.toLowerCase()}`),
+          title,
+          prompt: "Check health",
+          enabled: true,
+          schedule: { type: "interval", everyMs: 60_000 },
+          projectId,
+          workspaceStrategy: { type: "root" },
+          modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+        });
+        yield* service.runNow({ id: task.id });
+      }
+      yield* Deferred.await(quietSettled);
+      yield* Deferred.await(alertChecked);
+      yield* Effect.yieldNow;
+      assert.deepEqual(settledCommands, [
+        { threadId: "thread:quiet", expectedLatestRunId: "run:quiet" },
+      ]);
+    }).pipe(Effect.provide(capturingLayer));
+  }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
+it.effect(
+  "does not auto-settle NO_REPLY when thread is pinned, auto-settle disabled, or has an earlier unread alert",
+  () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse("2026-11-01T07:00:00.000Z"));
+      const projectId = ProjectId.make("project:quiet-guards");
+      const now = DateTime.makeUnsafe("2026-11-01T07:00:00.000Z");
+      const earlier = DateTime.makeUnsafe("2026-11-01T06:00:00.000Z");
+      const visited = DateTime.makeUnsafe("2026-11-01T06:30:00.000Z");
+      const baseShell = (threadId: ThreadId, overrides: Record<string, unknown> = {}) =>
+        ({
+          projectId,
+          threadId,
+          archivedAt: null,
+          deletedAt: null,
+          pinnedAt: null,
+          snoozedUntil: null,
+          autoSettleDisabledAt: null,
+          pendingRuntimeRequest: null,
+          hasActionableProposedPlan: false,
+          pendingGuestMessageCount: 0,
+          pendingBackgroundTasks: [],
+          pullRequests: [],
+          settledOverride: null,
+          unsettledAt: null,
+          latestRunId: null,
+          lastVisitedAt: null,
+          latestRunCompletedAt: null,
+          ...overrides,
+        }) as never;
+
+      const pinnedId = ThreadId.make("thread:pinned");
+      const optOutId = ThreadId.make("thread:opt-out");
+      const unreadAlertId = ThreadId.make("thread:unread-alert");
+      const settledBoundId = ThreadId.make("thread:settled-bound");
+      const visitedBoundId = ThreadId.make("thread:visited-bound");
+
+      const shells = new Map<ThreadId, never>([
+        [pinnedId, baseShell(pinnedId, { pinnedAt: now, unsettledAt: now })],
+        [optOutId, baseShell(optOutId, { autoSettleDisabledAt: now, unsettledAt: now })],
+        [
+          unreadAlertId,
+          baseShell(unreadAlertId, {
+            settledOverride: null,
+            unsettledAt: null,
+            latestRunId: "run:earlier-alert",
+            lastVisitedAt: null,
+            latestRunCompletedAt: earlier,
+          }),
+        ],
+        [
+          settledBoundId,
+          baseShell(settledBoundId, {
+            // Simulates Orchestrator message.dispatch waking a previously-settled thread at dispatch time.
+            settledOverride: null,
+            unsettledAt: now,
+            latestRunId: `run:${settledBoundId}`,
+            lastVisitedAt: null,
+            latestRunCompletedAt: earlier,
+          }),
+        ],
+        [
+          visitedBoundId,
+          baseShell(visitedBoundId, {
+            settledOverride: null,
+            unsettledAt: null,
+            latestRunId: `run:${visitedBoundId}`,
+            lastVisitedAt: visited,
+            latestRunCompletedAt: earlier,
+          }),
+        ],
+      ]);
+
+      const messageIdsByThread = new Map<string, string>();
+      const waitedCount = yield* Ref.make(0);
+      const allWaited = yield* Deferred.make<void>();
+      const settledDone = yield* Deferred.make<void>();
+      const settledCommands: Array<{
+        readonly threadId: string;
+        readonly expectedLatestRunId?: string;
+      }> = [];
+
+      const layer = ScheduledTaskService.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            ManagedPolicy.layerTest(),
+            Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
+            Layer.mock(ThreadManagementService.ThreadManagementService)({
+              getThreadShell: (threadId) => Effect.succeed(shells.get(threadId) ?? null),
+              sendToThread: (input) =>
+                Effect.sync(() => {
+                  messageIdsByThread.set(input.threadId, input.messageId);
+                }).pipe(Effect.as({} as never)),
+              getProjectThreadRecords: (thread, fields) =>
+                Effect.sync(() => {
+                  const runId = `run:${thread.threadId}`;
+                  if ((fields as ReadonlyArray<string>).includes("runs")) {
+                    const earlierRun =
+                      thread.threadId === unreadAlertId ||
+                      thread.threadId === settledBoundId ||
+                      thread.threadId === visitedBoundId
+                        ? [
+                            {
+                              id: `run:earlier:${thread.threadId}`,
+                              userMessageId: "msg:earlier",
+                              completedAt: earlier,
+                            },
+                          ]
+                        : [];
+                    return {
+                      runs: [
+                        ...earlierRun,
+                        { id: runId, userMessageId: messageIdsByThread.get(thread.threadId) },
+                      ],
+                    } as never;
+                  }
+                  return {
+                    runtimeRequests: [],
+                    messages: [
+                      {
+                        role: "assistant",
+                        runId,
+                        streaming: false,
+                        text: "NO_REPLY",
+                      },
+                    ],
+                  } as never;
+                }),
+              waitForThread: (input) =>
+                Ref.updateAndGet(waitedCount, (n) => n + 1).pipe(
+                  Effect.tap((count) =>
+                    count >= 5 ? Deferred.succeed(allWaited, undefined) : Effect.void,
+                  ),
+                  Effect.as({ run: { id: input.runId, status: "completed" } } as never),
+                ),
+              dispatch: (command) =>
+                Effect.gen(function* () {
+                  if (command.type === "thread.settle") {
+                    settledCommands.push({
+                      threadId: command.threadId,
+                      ...(command.expectedLatestRunId === undefined
+                        ? {}
+                        : { expectedLatestRunId: command.expectedLatestRunId }),
+                    });
+                    if (settledCommands.length >= 2) {
+                      yield* Deferred.succeed(settledDone, undefined);
+                    }
+                  }
+                  return { sequence: 1 } as never;
+                }),
+            }),
+            Layer.mock(SecretRequests.SecretRequests)({}),
+            Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+              namedProjectsRoot: "/projects",
+              isScratchProject: () => Effect.succeed(false),
+            }),
+            NodeCrypto.layer,
+            Layer.succeed(Scheduler.Scheduler, { register: () => Effect.void }),
+          ),
+        ),
+      );
+
+      yield* Effect.gen(function* () {
+        const service = yield* ScheduledTaskService.ScheduledTaskService;
+        for (const [id, threadId] of [
+          ["task:pinned", pinnedId],
+          ["task:opt-out", optOutId],
+          ["task:unread-alert", unreadAlertId],
+          ["task:settled-bound", settledBoundId],
+          ["task:visited-bound", visitedBoundId],
+        ] as const) {
+          const { task } = yield* service.upsert({
+            id: ScheduledTaskId.make(id),
+            title: id,
+            prompt: "Check health",
+            enabled: true,
+            schedule: { type: "interval", everyMs: 60_000 },
+            projectId,
+            threadId,
+            workspaceStrategy: { type: "root" },
+            modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
+            runtimeMode: "full-access",
+            interactionMode: "default",
+          });
+          yield* service.runNow({ id: task.id });
+        }
+        yield* Deferred.await(allWaited);
+        yield* Deferred.await(settledDone);
+        yield* Effect.yieldNow;
+        assert.deepEqual(
+          settledCommands.toSorted((a, b) => a.threadId.localeCompare(b.threadId)),
+          [
+            { threadId: settledBoundId, expectedLatestRunId: `run:${settledBoundId}` },
+            { threadId: visitedBoundId, expectedLatestRunId: `run:${visitedBoundId}` },
+          ],
+        );
+      }).pipe(Effect.provide(layer));
+    }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);

@@ -1,6 +1,7 @@
-// @effect-diagnostics nodeBuiltinImport:off - only node:perf_hooks exposes the event loop delay histogram, and node:os the load average.
+// @effect-diagnostics nodeBuiltinImport:off - only node:perf_hooks exposes the event loop delay histogram, node:os the load average, and node:worker_threads the independent hang watchdog.
 import * as NodeOS from "node:os";
 import * as NodePerfHooks from "node:perf_hooks";
+import * as NodeWorkerThreads from "node:worker_threads";
 
 import type { ServerEventLoopStall } from "@t3tools/contracts";
 import { RotatingFileSink, RotatingFileSinkError } from "@t3tools/shared/logging";
@@ -27,6 +28,173 @@ const STALL_LOG_MAX_BYTES = 256 * 1024;
 const NOTICEABLE_STALL_MS = 5000;
 // Clients show what they get, so an old stall must not explain a new drop.
 const NOTICEABLE_STALL_MAX_AGE_MS = 5 * 60_000;
+const WATCHDOG_HEARTBEAT_INTERVAL_MS = 1000;
+const WATCHDOG_CHECK_INTERVAL_MS = 1000;
+const WATCHDOG_STALL_THRESHOLD_MS = 5000;
+const WATCHDOG_HARD_HANG_THRESHOLD_MS = 15_000;
+const WATCHDOG_SLEEP_GAP_MS = 3000;
+
+// Inline worker source so bundled bin.mjs and tests run without external worker file resolution.
+const hangWatchdogWorkerSource = `
+const fs = require("node:fs");
+const path = require("node:path");
+const { parentPort, workerData } = require("node:worker_threads");
+
+const shared = new Int32Array(workerData.heartbeatBuffer);
+const checkMs = workerData.checkIntervalMs;
+const stallThresholdMs = workerData.stallThresholdMs;
+const hardHangThresholdMs = workerData.hardHangThresholdMs;
+const sleepGapMs = workerData.sleepGapMs;
+const filePath = workerData.filePath;
+const maxBytes = workerData.maxBytes;
+const parentPid = workerData.parentPid;
+
+const appendRecord = (record) => {
+  try {
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    try {
+      const st = fs.statSync(filePath);
+      if (st.size >= maxBytes) {
+        try { fs.renameSync(filePath, filePath + ".1"); } catch {}
+      }
+    } catch {}
+    fs.appendFileSync(filePath, JSON.stringify(record) + "\\n", "utf8");
+  } catch {}
+};
+
+let prevTickAt = Date.now();
+let lastSeq = Atomics.load(shared, 0);
+let staleMs = 0;
+let stalled = false;
+let hardHangReported = false;
+
+const timer = setInterval(() => {
+  const now = Date.now();
+  const stepElapsed = Math.max(0, now - prevTickAt);
+  prevTickAt = now;
+
+  // If the watchdog worker itself woke up far past its tick interval, the OS suspended/slept.
+  if (stepElapsed > checkMs + sleepGapMs) {
+    lastSeq = Atomics.load(shared, 0);
+    staleMs = 0;
+    stalled = false;
+    hardHangReported = false;
+    return;
+  }
+
+  const seq = Atomics.load(shared, 0);
+  if (seq !== lastSeq) {
+    if (stalled) {
+      appendRecord({
+        time: new Date(now).toISOString(),
+        source: "hang-watchdog",
+        phase: "recovered",
+        stalledMs: staleMs,
+        pid: parentPid,
+      });
+    }
+    lastSeq = seq;
+    staleMs = 0;
+    stalled = false;
+    hardHangReported = false;
+    return;
+  }
+
+  staleMs += stepElapsed;
+  if (!stalled && staleMs >= stallThresholdMs) {
+    stalled = true;
+    appendRecord({
+      time: new Date(now).toISOString(),
+      source: "hang-watchdog",
+      phase: "stalled",
+      stalledMs: staleMs,
+      pid: parentPid,
+    });
+  } else if (stalled && !hardHangReported && staleMs >= hardHangThresholdMs) {
+    hardHangReported = true;
+    appendRecord({
+      time: new Date(now).toISOString(),
+      source: "hang-watchdog",
+      phase: "hard-hang",
+      stalledMs: staleMs,
+      pid: parentPid,
+    });
+  }
+}, checkMs);
+Atomics.store(shared, 1, 1);
+parentPort?.postMessage({ type: "ready" });
+`;
+
+export interface HangWatchdogOptions {
+  readonly filePath: string;
+  readonly maxBytes: number;
+  readonly heartbeatIntervalMs?: number;
+  readonly checkIntervalMs?: number;
+  readonly stallThresholdMs?: number;
+  readonly hardHangThresholdMs?: number;
+  readonly sleepGapMs?: number;
+}
+
+/**
+ * Spawns an independent lightweight worker thread watching main-thread heartbeat updates via
+ * SharedArrayBuffer so hard stalls or deadlocks leave an immediate on-disk record even if the
+ * main thread never recovers to flush EventLoopMonitor.
+ */
+export const startHangWatchdog = (options: HangWatchdogOptions) =>
+  Effect.acquireRelease(
+    Effect.sync(() => {
+      const heartbeatIntervalMs = options.heartbeatIntervalMs ?? WATCHDOG_HEARTBEAT_INTERVAL_MS;
+      const checkIntervalMs = options.checkIntervalMs ?? WATCHDOG_CHECK_INTERVAL_MS;
+      const stallThresholdMs = options.stallThresholdMs ?? WATCHDOG_STALL_THRESHOLD_MS;
+      const hardHangThresholdMs = options.hardHangThresholdMs ?? WATCHDOG_HARD_HANG_THRESHOLD_MS;
+      const sleepGapMs = options.sleepGapMs ?? WATCHDOG_SLEEP_GAP_MS;
+      const heartbeatBuffer = new SharedArrayBuffer(16);
+      const shared = new Int32Array(heartbeatBuffer);
+      Atomics.store(shared, 0, 1);
+      // @effect-diagnostics-next-line globalTimersInEffect:off - raw Node timer is required so the heartbeat tracks the real event loop independently of Effect's clock.
+      const heartbeatTimer = setInterval(() => {
+        Atomics.add(shared, 0, 1);
+      }, heartbeatIntervalMs);
+      heartbeatTimer.unref?.();
+      try {
+        const worker = new NodeWorkerThreads.Worker(hangWatchdogWorkerSource, {
+          eval: true,
+          workerData: {
+            heartbeatBuffer,
+            filePath: options.filePath,
+            maxBytes: options.maxBytes,
+            checkIntervalMs,
+            stallThresholdMs,
+            hardHangThresholdMs,
+            sleepGapMs,
+            parentPid: process.pid,
+          },
+          resourceLimits: {
+            maxYoungGenerationSizeMb: 2,
+            maxOldGenerationSizeMb: 32,
+            codeRangeSizeMb: 16,
+          },
+        });
+        const ready = new Promise<void>((resolve) => {
+          worker.once("message", () => resolve());
+          worker.once("error", () => resolve());
+          worker.once("exit", () => resolve());
+        });
+        worker.unref();
+        return { heartbeatTimer, worker, ready } as const;
+      } catch {
+        clearInterval(heartbeatTimer);
+        return undefined;
+      }
+    }),
+    (handle) =>
+      handle === undefined
+        ? Effect.void
+        : Effect.promise(async () => {
+            clearInterval(handle.heartbeatTimer);
+            await handle.worker.terminate().catch(() => undefined);
+          }),
+  );
 
 export class EventLoopMonitor extends Context.Reference<{
   /**
@@ -133,17 +301,25 @@ const encodeStallLine = Schema.encodeUnknownEffect(Schema.fromJsonString(Schema.
 
 export interface StallLogOptions {
   readonly filePath: string;
+  readonly watchdogFilePath?: string;
   readonly maxBytes: number;
 }
 
 const layerWith = (
   makeSampler: Effect.Effect<Effect.Effect<EventLoopReadings>, never, Scope.Scope>,
   stallLog: StallLogOptions,
+  options?: { readonly enableWatchdog?: boolean },
 ) =>
   Layer.effect(
     EventLoopMonitor,
     Effect.gen(function* () {
       const sample = yield* makeSampler;
+      if (options?.enableWatchdog !== false) {
+        yield* startHangWatchdog({
+          filePath: stallLog.watchdogFilePath ?? stallLog.filePath,
+          maxBytes: stallLog.maxBytes,
+        });
+      }
       // Clients sample on connect as well as the timer, and the sampler resets shared state.
       const sampling = yield* Semaphore.make(1);
       const warmedUp = yield* Ref.make(false);
@@ -253,6 +429,8 @@ export const layer = Layer.unwrap(
     const path = yield* Path.Path;
     return layerWith(makeNodeSampler, {
       filePath: path.join(path.dirname(serverTracePath), "event-loop-stalls.ndjson"),
+      // Separate file avoids concurrent rotation races with RotatingFileSink's cached byte count.
+      watchdogFilePath: path.join(path.dirname(serverTracePath), "hang-watchdog.ndjson"),
       maxBytes: STALL_LOG_MAX_BYTES,
     });
   }),

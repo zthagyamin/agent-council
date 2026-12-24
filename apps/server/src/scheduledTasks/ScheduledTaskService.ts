@@ -36,6 +36,7 @@ import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import { splitsSurrogatePair } from "@t3tools/shared/assistantCitations";
+import { isQuietTurnResult } from "@t3tools/shared/quietResult";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Exit from "effect/Exit";
 import * as Duration from "effect/Duration";
@@ -940,6 +941,71 @@ export const layer = Layer.effect(
           RETURNING task_id
         `;
         if (removed.length > 0) yield* notifyChanged;
+        // Quiet NO_REPLY suppression: settle silent scheduled monitoring runs only when no
+        // user protection (pin, snooze, auto-settle opt-out, manual active override, PR watch,
+        // pending work) or earlier unread alert would be overwritten.
+        yield* Effect.gen(function* () {
+          const currentShell = yield* threadManagement.getThreadShell(threadId);
+          if (
+            currentShell === null ||
+            currentShell.archivedAt != null ||
+            currentShell.deletedAt != null ||
+            currentShell.pinnedAt != null ||
+            currentShell.snoozedUntil != null ||
+            currentShell.autoSettleDisabledAt != null ||
+            currentShell.settledOverride === "active" ||
+            currentShell.pendingRuntimeRequest != null ||
+            currentShell.hasActionableProposedPlan === true ||
+            (currentShell.pendingGuestMessageCount ?? 0) > 0 ||
+            (currentShell.pendingBackgroundTasks?.length ?? 0) > 0 ||
+            currentShell.pullRequests?.some((pr) => pr.watch != null) === true
+          ) {
+            return;
+          }
+          const earlierRuns = runs.filter((candidate) => candidate.id !== run.id);
+          if (earlierRuns.length > 0) {
+            const startedAtMs = DateTime.toEpochMillis(DateTime.makeUnsafe(startedAtIso));
+            const wokeFromSettled =
+              currentShell.unsettledAt != null &&
+              DateTime.toEpochMillis(currentShell.unsettledAt) >= startedAtMs;
+            const lastVisitedMs =
+              currentShell.lastVisitedAt == null
+                ? null
+                : DateTime.toEpochMillis(currentShell.lastVisitedAt);
+            const allEarlierVisited =
+              lastVisitedMs !== null &&
+              earlierRuns.every(
+                (candidate) =>
+                  candidate.completedAt != null &&
+                  lastVisitedMs >= DateTime.toEpochMillis(candidate.completedAt),
+              );
+            if (!wokeFromSettled && !allEarlierVisited) {
+              return;
+            }
+          }
+          const latest = yield* threadManagement.getProjectThreadRecords(
+            thread,
+            ["messages", "runtimeRequests"],
+            { messageRoles: ["assistant"], messageRunIds: [run.id] },
+          );
+          if (latest.runtimeRequests.some((request) => request.status === "pending")) return;
+          const completedReplies = latest.messages.filter(
+            (message) =>
+              message.role === "assistant" && message.runId === run.id && !message.streaming,
+          );
+          if (
+            completedReplies.length === 0 ||
+            !completedReplies.every((message) => isQuietTurnResult(message.text))
+          ) {
+            return;
+          }
+          yield* threadManagement.dispatch({
+            type: "thread.settle",
+            commandId: CommandId.make(`scheduled-task-quiet-settle:${run.id}`),
+            threadId,
+            expectedLatestRunId: run.id,
+          });
+        }).pipe(Effect.ignore);
         return;
       }
       // Only the run's failed errors feed latestRootProviderFailure; a long-lived task

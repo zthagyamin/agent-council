@@ -372,10 +372,10 @@ export const selectPeerModel = Effect.fn("mcp.selectPeerModel")(function* (
     return yield* new OrchestratorMcpFailure({
       code: ambiguous ? "invalid_request" : "model_unavailable",
       message: ambiguous
-        ? "Multiple instances. Specify the intended modelSelection.instanceId and model. No thread was created."
+        ? "Multiple instances. Specify the intended modelSelection.instanceId and model. No thread was created. Next: call orchestrator_capabilities to inspect available instanceIds, then retry with an explicit modelSelection."
         : blocked
-          ? blocked + " No thread was created."
-          : "No eligible subscription advertises a ready model for this role. No thread was created.",
+          ? `${blocked} No thread was created. Next: report the quota/capacity gap to the user, continue permitted independent work, and do not retry in a loop.`
+          : "No eligible subscription advertises a ready model for this role. No thread was created. Next: verify provider readiness via orchestrator_capabilities or ask the user before switching providers.",
     });
   if (
     role === "reviewer" &&
@@ -398,7 +398,7 @@ export const selectPeerModel = Effect.fn("mcp.selectPeerModel")(function* (
       return yield* new OrchestratorMcpFailure({
         code: "model_unavailable",
         message:
-          "The reviewer of this deliverable is no longer eligible. Keep its owner or explicitly reassign.",
+          "The reviewer of this deliverable is no longer eligible. Keep its owner or explicitly reassign. Next: pass an explicit modelSelection for the replacement reviewer or start a new deliverable.",
       });
     return ranked;
   }

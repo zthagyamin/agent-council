@@ -1,6 +1,7 @@
 import * as NodeOS from "node:os";
 import type { HostResourcesSnapshot } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { windowsSystem32Path } from "@t3tools/shared/windowsSystem";
 import * as Cache from "effect/Cache";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -70,10 +71,61 @@ function cgroupNumber(text: string, pattern: RegExp): number | null {
   return value === undefined ? null : Number(value);
 }
 
+export function parseWindowsCommitHeadroomBytes(output: string): number | null {
+  const freeKbRaw = /^FreeVirtualMemory=(\d+)/im.exec(output)?.[1];
+  const totalKbRaw = /^TotalVirtualMemorySize=(\d+)/im.exec(output)?.[1];
+  if (!freeKbRaw || !totalKbRaw) return null;
+  const freeKb = Number(freeKbRaw);
+  const totalKb = Number(totalKbRaw);
+  if (
+    !Number.isFinite(freeKb) ||
+    !Number.isFinite(totalKb) ||
+    totalKb <= 0 ||
+    freeKb < 0 ||
+    freeKb > totalKb
+  ) {
+    return null;
+  }
+  return freeKb * 1024;
+}
+
+/**
+ * On Windows, allocations OOM when virtual commit headroom nears zero even while gigabytes of
+ * physical RAM remain free; report the tighter of physical free and virtual commit headroom.
+ */
+export function effectiveWindowsAvailableMemoryBytes(
+  physicalFreeBytes: number,
+  commitHeadroomBytes: number | null,
+): number {
+  if (commitHeadroomBytes === null || !Number.isFinite(commitHeadroomBytes)) {
+    return physicalFreeBytes;
+  }
+  return Math.min(physicalFreeBytes, Math.max(0, commitHeadroomBytes));
+}
+
 const make = Effect.fn("makeHostResources")(function* () {
   const fs = yield* FileSystem.FileSystem;
   const platform = yield* HostProcess.Platform;
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+  const env = yield* Effect.serviceOption(HostProcess.Environment);
+  const windowsCommitCache = yield* Cache.make({
+    capacity: 1,
+    lookup: (_key: "commit") =>
+      spawner
+        .string(
+          ChildProcess.make(
+            windowsSystem32Path(env._tag === "Some" ? env.value : process.env, "wbem\\WMIC.exe"),
+            ["OS", "get", "FreeVirtualMemory,TotalVirtualMemorySize", "/VALUE"],
+            { stdin: "ignore", stderr: "ignore" },
+          ),
+        )
+        .pipe(
+          Effect.timeout("1 second"),
+          Effect.map(parseWindowsCommitHeadroomBytes),
+          Effect.orElseSucceed(() => null),
+        ),
+    timeToLive: "30 seconds",
+  });
 
   const readFile = (path: string) => fs.readFileString(path).pipe(Effect.orElseSucceed(() => ""));
 
@@ -153,6 +205,12 @@ const make = Effect.fn("makeHostResources")(function* () {
           Effect.orElseSucceed(() => ""),
         );
       availableMemoryBytes = darwinAvailableMemory(output) ?? availableMemoryBytes;
+    } else if (platform === "win32") {
+      const commitHeadroom = yield* Cache.get(windowsCommitCache, "commit");
+      availableMemoryBytes = effectiveWindowsAvailableMemoryBytes(
+        availableMemoryBytes,
+        commitHeadroom,
+      );
     }
     const memoryMax = cgroup
       ? cgroupNumber(yield* readFile(`${cgroup}/memory.max`), /^(\d+)$/m)

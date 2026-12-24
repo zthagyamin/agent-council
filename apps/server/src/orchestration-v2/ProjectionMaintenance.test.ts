@@ -661,3 +661,67 @@ it.effect("an interrupted purge leaves a stream that still decodes", () =>
     assert.equal(Array.from(stream).at(-1)?.event.type, "thread.deleted");
   }).pipe(Effect.provide(layerTest)),
 );
+
+it.effect(
+  "bounds oversized settled turn items online by cursor while leaving running items untouched",
+  () =>
+    Effect.gen(function* () {
+      const maintenance = yield* ProjectionMaintenance.ProjectionMaintenanceV2;
+      const sql = yield* SqlClient.SqlClient;
+      const now = yield* DateTime.now;
+      const threadId = ThreadId.make("thread:online-bound");
+      const nowIso = DateTime.formatIso(now);
+      const bigOutput = `START_MARKER\n${"x".repeat(260_000)}\nEND_MARKER`;
+      const makeCommandJson = (id: string, status: "completed" | "running") =>
+        JSON.stringify({
+          id,
+          threadId,
+          runId: null,
+          nodeId: null,
+          providerThreadId: null,
+          providerTurnId: null,
+          nativeItemRef: null,
+          parentItemId: null,
+          ordinal: 1,
+          type: "command_execution",
+          status,
+          title: "npm test",
+          input: "npm test",
+          output: bigOutput,
+          exitCode: status === "completed" ? 0 : undefined,
+          startedAt: nowIso,
+          completedAt: status === "completed" ? nowIso : null,
+          updatedAt: nowIso,
+        });
+      yield* sql`
+        INSERT INTO orchestration_v2_projection_turn_items (
+          turn_item_id, thread_id, run_id, node_id, provider_thread_id, provider_turn_id,
+          parent_item_id, ordinal, type, status, updated_at, payload_json
+        ) VALUES
+          ('item:settled-big', ${threadId}, NULL, NULL, NULL, NULL, NULL, 1, 'command_execution', 'completed', ${nowIso}, ${makeCommandJson("item:settled-big", "completed")}),
+          ('item:running-big', ${threadId}, NULL, NULL, NULL, NULL, NULL, 2, 'command_execution', 'running', ${nowIso}, ${makeCommandJson("item:running-big", "running")})
+      `;
+
+      const first = yield* maintenance.pruneEventStore();
+      assert.equal(first.boundedTurnItemCount, 1);
+
+      const settledRow = yield* sql<{ readonly payload_json: string }>`
+        SELECT payload_json FROM orchestration_v2_projection_turn_items WHERE turn_item_id = 'item:settled-big'
+      `;
+      const settledParsed = JSON.parse(settledRow[0]!.payload_json) as { output: string };
+      assert.isBelow(Buffer.byteLength(settledParsed.output, "utf8"), 132_000);
+      assert.include(settledParsed.output, "START_MARKER");
+      assert.include(settledParsed.output, "END_MARKER");
+      assert.include(settledParsed.output, "bytes omitted for storage");
+
+      const runningRow = yield* sql<{ readonly payload_json: string }>`
+        SELECT payload_json FROM orchestration_v2_projection_turn_items WHERE turn_item_id = 'item:running-big'
+      `;
+      const runningParsed = JSON.parse(runningRow[0]!.payload_json) as { output: string };
+      assert.equal(runningParsed.output.length, bigOutput.length);
+
+      // Second pass respects persisted cursor and does not rescan or rewrite.
+      const second = yield* maintenance.pruneEventStore();
+      assert.equal(second.boundedTurnItemCount, 0);
+    }).pipe(Effect.provide(layerTest)),
+);

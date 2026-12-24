@@ -1,10 +1,11 @@
-import type { ThreadId } from "@t3tools/contracts";
+import { OrchestrationV2TurnItemJson, type ThreadId } from "@t3tools/contracts";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import type * as SqlError from "effect/sql/SqlError";
@@ -14,6 +15,7 @@ import {
   EVENT_LOG_PRUNED_THROUGH,
 } from "../persistence/OrchestrationEventStore.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
+import { boundTurnItemForStorage, MAX_STORED_COMMAND_OUTPUT_BYTES } from "./WireProjection.ts";
 
 export class ProjectionMaintenanceError extends Schema.TaggedError<ProjectionMaintenanceError>()(
   "ProjectionMaintenanceError",
@@ -33,6 +35,7 @@ export interface ProjectionMaintenanceV2Shape {
       readonly deletedEventCount: number;
       readonly deletedReceiptCount: number;
       readonly purgedRowCount: number;
+      readonly boundedTurnItemCount?: number;
       readonly reclaimableBytes: number;
     },
     ProjectionMaintenanceError
@@ -61,6 +64,15 @@ const REFERENCE_SCAN_WINDOW = 1000;
 const PURGE_BATCH_SIZE = 50;
 // Titles default to the first message, so a tombstone cannot keep the real one.
 export const DELETED_THREAD_TITLE = "Deleted thread";
+/** Last turn-item rowid examined by online oversized-payload compaction; never rescans behind it. */
+export const TURN_ITEM_STORAGE_BOUNDS_CURSOR = "turn-item-storage-bounds-cursor";
+const TURN_ITEM_BOUND_SCAN_PAGE_SIZE = 256;
+const TURN_ITEM_BOUND_MIN_BYTES = MAX_STORED_COMMAND_OUTPUT_BYTES;
+const BOUNDABLE_TURN_ITEM_TYPES = new Set(["command_execution", "dynamic_tool", "subagent"]);
+const SETTLED_TURN_ITEM_STATUSES = new Set(["completed", "failed", "interrupted", "cancelled"]);
+const decodeTurnItemPayloadOption = Schema.decodeUnknownOption(
+  Schema.fromJsonString(OrchestrationV2TurnItemJson),
+);
 
 // Every thread_id table that holds conversation text. The thread row stays as the tombstone, and
 // the metadata that storage cleanup and usage history still read (checkpoints, provider sessions,
@@ -521,6 +533,92 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
         ),
       );
 
+    // Online cursor-based historical compaction: bounds settled pre-cap oversized turn items in
+    // small read-only header pages so overflow pages of normal rows stay cold and freed pages
+    // return to the OS via DatabaseStorage's incremental_vacuum pass.
+    const boundOversizedTurnItems = Effect.fnUntraced(function* (
+      savedCursor: number,
+      now: DateTime.Utc,
+      betweenPages: Effect.Effect<void>,
+    ) {
+      const bounds = yield* sql<{ readonly max_rowid: number }>`
+        SELECT COALESCE(MAX(rowid), 0) AS max_rowid
+        FROM orchestration_v2_projection_turn_items
+      `.pipe(NodeSqliteClient.readOnly);
+      const headRowId = bounds[0]?.max_rowid ?? 0;
+      if (headRowId === 0) return 0;
+
+      // Offline VACUUM renumbers rowids; reset if the saved cursor sits past the table head.
+      let cursor = savedCursor > headRowId ? 0 : savedCursor;
+      let boundedCount = 0;
+      while (cursor < headRowId) {
+        const rows = yield* sql<{
+          readonly rowid: number;
+          readonly turn_item_id: string;
+          readonly type: string;
+          readonly status: string;
+          readonly payload_bytes: number;
+        }>`
+          SELECT
+            rowid,
+            turn_item_id,
+            type,
+            status,
+            octet_length(payload_json) AS payload_bytes
+          FROM orchestration_v2_projection_turn_items
+          WHERE rowid > ${cursor} AND rowid <= ${headRowId}
+          ORDER BY rowid ASC
+          LIMIT ${TURN_ITEM_BOUND_SCAN_PAGE_SIZE}
+        `.pipe(NodeSqliteClient.readOnly);
+        if (rows.length === 0) break;
+
+        const candidates = rows.filter(
+          (row) =>
+            row.payload_bytes > TURN_ITEM_BOUND_MIN_BYTES &&
+            BOUNDABLE_TURN_ITEM_TYPES.has(row.type) &&
+            SETTLED_TURN_ITEM_STATUSES.has(row.status),
+        );
+        yield* Effect.yieldNow;
+
+        for (const candidate of candidates) {
+          const payloadRows = yield* sql<{ readonly payload_json: string }>`
+            SELECT payload_json
+            FROM orchestration_v2_projection_turn_items
+            WHERE rowid = ${candidate.rowid}
+          `.pipe(NodeSqliteClient.readOnly);
+          const payloadJson = payloadRows[0]?.payload_json;
+          if (payloadJson === undefined) continue;
+          const decoded = decodeTurnItemPayloadOption(payloadJson);
+          if (Option.isNone(decoded)) continue;
+          const bounded = boundTurnItemForStorage(decoded.value);
+          if (bounded === decoded.value) continue;
+          const encoded = yield* ProjectionStore.encodeTurnItemPayload(bounded).pipe(
+            Effect.option,
+          );
+          if (Option.isNone(encoded)) continue;
+          const nextJson = encoded.value;
+          if (Buffer.byteLength(nextJson, "utf8") >= candidate.payload_bytes) continue;
+          const updated = yield* sql<{ readonly changed: number }>`
+            UPDATE orchestration_v2_projection_turn_items
+            SET payload_json = ${nextJson}
+            WHERE rowid = ${candidate.rowid}
+              AND turn_item_id = ${candidate.turn_item_id}
+              AND octet_length(payload_json) = ${candidate.payload_bytes}
+              AND status IN ('completed', 'failed', 'interrupted', 'cancelled')
+            RETURNING 1 AS changed
+          `;
+          if (updated.length > 0) boundedCount += 1;
+          yield* Effect.yieldNow;
+        }
+
+        cursor = rows.at(-1)?.rowid ?? headRowId;
+        yield* writeMetadata(TURN_ITEM_STORAGE_BOUNDS_CURSOR, cursor, now);
+        yield* betweenPages;
+        if (rows.length < TURN_ITEM_BOUND_SCAN_PAGE_SIZE) break;
+      }
+      return boundedCount;
+    });
+
     // A pass prunes through the mark the previous pass left once that mark is a day old, so
     // at least RETAINED_EVENT_HISTORY of events always remains. Receipts stay for idempotency.
     const pruneEventStore = Effect.fn("ProjectionMaintenance.pruneEventStore")(
@@ -530,19 +628,23 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
           SELECT projection_name, last_sequence, updated_at
           FROM orchestration_v2_projection_metadata
           WHERE projection_name IN (
-            'thread-projections', ${EVENT_LOG_PRUNE_MARK}, ${EVENT_LOG_PRUNED_THROUGH}
+            'thread-projections',
+            ${EVENT_LOG_PRUNE_MARK},
+            ${EVENT_LOG_PRUNED_THROUGH},
+            ${TURN_ITEM_STORAGE_BOUNDS_CURSOR}
           )
         `.pipe(NodeSqliteClient.readOnly);
         const read = (name: string) => metadata.find((row) => row.projection_name === name);
         const projected = read("thread-projections")?.last_sequence ?? 0;
         const mark = read(EVENT_LOG_PRUNE_MARK);
         const prunedThrough = read(EVENT_LOG_PRUNED_THROUGH)?.last_sequence ?? 0;
+        const turnItemBoundsCursor = read(TURN_ITEM_STORAGE_BOUNDS_CURSOR)?.last_sequence ?? 0;
         // Fixed bounds: foreground commits during the pass wait for the next one.
         const bounds = yield* sql<{ readonly sequence: number; readonly receipt_row_id: number }>`
           SELECT
             COALESCE((SELECT MAX(sequence) FROM orchestration_events), 0) AS sequence,
             COALESCE((SELECT MAX(rowid) FROM orchestration_command_receipts), 0) AS receipt_row_id
-        `.pipe(NodeSqliteClient.readOnly);
+          `.pipe(NodeSqliteClient.readOnly);
         const head = bounds[0]?.sequence ?? 0;
 
         let deletedEventCount = 0;
@@ -571,6 +673,12 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
         );
         deletedEventCount += legacy.deletedEventCount;
 
+        const boundedTurnItemCount = yield* boundOversizedTurnItems(
+          turnItemBoundsCursor,
+          now,
+          betweenPages,
+        );
+
         const freelistRows = yield* sql<{ readonly freelist_count: number }>`PRAGMA freelist_count`;
         const pageSizeRows = yield* sql<{ readonly page_size: number }>`PRAGMA page_size`;
         const reclaimableBytes =
@@ -580,6 +688,7 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
           deletedEventCount,
           deletedReceiptCount: legacy.deletedReceiptCount,
           purgedRowCount,
+          boundedTurnItemCount,
           reclaimableBytes,
         };
       },
