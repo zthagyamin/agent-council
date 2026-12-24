@@ -73,6 +73,8 @@ export const ProviderAdapterV2RuntimePolicy = Schema.Struct({
    * and auto-denies mutating or elevated actions instead of prompting the user.
    */
   advisoryReadOnly: Schema.optional(Schema.Boolean),
+  /** False: a turn that an automatic refusal ended without an answer stays ended. */
+  resumeAfterRefusal: Schema.optional(Schema.Boolean),
   /**
    * Assigned peer or delegated child thread: receives the compact leaf specialist contract
    * instead of the full coordinator dispatch manual.

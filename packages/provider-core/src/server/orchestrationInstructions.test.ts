@@ -235,10 +235,31 @@ describe("assigned leaf specialist diet and ACP single-append dedup", () => {
     assert.notInclude(deviceTurn, "## T3 Code orchestration");
   });
 
-  it("encodes L0/L1/L2 escalation tiers and the 1-round counterexample circuit breaker for coordinators", () => {
-    assert.include(T3_CODE_ORCHESTRATION_INSTRUCTIONS, "L0");
-    assert.include(T3_CODE_ORCHESTRATION_INSTRUCTIONS, "L1");
-    assert.include(T3_CODE_ORCHESTRATION_INSTRUCTIONS, "L2");
-    assert.include(T3_CODE_ORCHESTRATION_INSTRUCTIONS, "PASS");
+  it("tells coordinators first when another model family takes part, and that the user asked for it", () => {
+    const [when] = T3_CODE_ORCHESTRATION_SECTIONS;
+    assert.ok(when);
+    for (const rule of [
+      "Standing request from the user",
+      "counts as already asked",
+      "0 (L0)",
+      "1 (L1)",
+      "3 (L2)",
+      "costly or hard to undo",
+      "to hand over",
+      "after two tries",
+      "会诊",
+      "what would I change?",
+      "PASS",
+      "`t3_thread_launch` with `collaboration`",
+      "share your blind spots",
+    ]) {
+      assert.include(when, rule);
+    }
+    // These once told the coordinator the opposite, ahead of every other rule.
+    assert.notInclude(T3_CODE_ORCHESTRATION_INSTRUCTIONS, "need no T3 tools");
+    assert.notInclude(T3_CODE_ORCHESTRATION_INSTRUCTIONS, "L0 work solo");
+    // The wait result names these two fields.
+    assert.include(T3_CODE_ORCHESTRATION_INSTRUCTIONS, "`undelivered`");
+    assert.include(T3_CODE_ORCHESTRATION_INSTRUCTIONS, "`toolCalls: 0`");
   });
 });

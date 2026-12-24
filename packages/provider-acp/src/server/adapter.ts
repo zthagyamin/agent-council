@@ -581,6 +581,14 @@ export interface AcpAdapterV2Flavor {
     policy: ProviderAdapter.ProviderAdapterV2RuntimePolicy,
     request: EffectAcpSchema.RequestPermissionRequest,
   ) => AcpPermissionDisposition;
+  /**
+   * For an agent that ends its turn when a tool call is refused, under a policy where T3 refuses
+   * by itself and no user is there to say "go on". `limits` goes with the prompt so the agent
+   * avoids refusals; `followUp` carries on a turn that one ended without an answer.
+   */
+  readonly automaticRefusals?: (
+    policy: ProviderAdapter.ProviderAdapterV2RuntimePolicy,
+  ) => { readonly limits: string; readonly followUp?: string } | undefined;
   readonly approvalOptions?: (
     request: EffectAcpSchema.RequestPermissionRequest,
   ) => ReadonlyArray<ProviderApprovalOption>;
@@ -1808,6 +1816,10 @@ interface ActiveAcpTurn {
   promptSequence: number;
   /** The turn already resent a prompt after a resumable outcome failure. */
   outcomeResumed: boolean;
+  /** T3's policy refused a tool call and the agent has written nothing since. */
+  refusedSinceText: boolean;
+  /** Prompts sent for `automaticRefusals`. */
+  refusalFollowUps: number;
   /** Clock millis just before `session/prompt` was handed to the runtime. */
   promptSentAt: number | null;
   /** Completed when an update after dispatch matches `cancelAfterPromptStarts.isStart`. */
@@ -1824,6 +1836,12 @@ interface ActiveAcpTurn {
 }
 
 const PROMPT_OUTCOME_CHECK_TIMEOUT = Duration.seconds(5);
+
+/** An agent can run into a second refusal; a third means the text does not help. */
+const REFUSAL_FOLLOW_UP_LIMIT = 2;
+/** The agent still has the old `limits` in its history once the user gives the chat more access. */
+const REFUSAL_LIMITS_LIFTED =
+  "The earlier note about tool calls that T3 Code refuses no longer applies in this chat.";
 
 type PromptOutcomeCheck = Effect.Success<
   ReturnType<NonNullable<AcpAdapterV2Flavor["watchPromptOutcome"]>>
@@ -2453,6 +2471,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
         >(null);
         const promptInstructionStates = yield* Ref.make(new Map<string, T3AcpInstructionState>());
         const promptRuntimeInstructions = yield* Ref.make(new Map<string, string>());
+        const toldRefusalLimits = new Set<string>();
         const deliveredAppContext = yield* Ref.make(new Map<string, ReadonlyMap<string, string>>());
         // Unique markers keep delayed prompt completions from clearing later compactions.
         const compactionMarkers = yield* Ref.make(new Map<string, symbol>());
@@ -3588,6 +3607,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           messageId?: string | null,
         ) {
           if (text.length === 0) return;
+          if (kind === "assistant" && text.trim() !== "") context.refusedSinceText = false;
           for (const other of ["user", "reasoning", "assistant"] as const) {
             if (other !== kind) yield* closeTextStream(context, other);
           }
@@ -3618,6 +3638,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           text: string,
           messageId: string,
         ) {
+          if (kind === "assistant" && text.trim() !== "") context.refusedSinceText = false;
           for (const other of ["user", "reasoning", "assistant"] as const) {
             if (other !== kind) yield* closeTextStream(context, other);
           }
@@ -7696,6 +7717,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     };
                   }
                   if (disposition === "deny") {
+                    if (context != null) context.refusedSinceText = true;
                     const optionId = selectPermissionOptionId(answerableParams, "decline");
                     return {
                       _tag: "Immediate" as const,
@@ -9104,6 +9126,64 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           yield* Deferred.succeed(context.completed, undefined).pipe(Effect.ignore);
         });
 
+        /** Sends the flavor's follow-up in the same turn. False when the turn should just end. */
+        const followUpAfterRefusal = Effect.fn("AcpAdapterV2.followUpAfterRefusal")(function* (
+          context: ActiveAcpTurn,
+          status: "completed" | "interrupted" | "failed" | "cancelled",
+        ) {
+          const followUp =
+            context.refusedSinceText &&
+            context.refusalFollowUps < REFUSAL_FOLLOW_UP_LIMIT &&
+            status === "completed" &&
+            !context.interrupted &&
+            !isCompactionMessage(context.input.message) &&
+            steersWithPrompt
+              ? flavor.automaticRefusals?.(context.input.runtimePolicy)?.followUp
+              : undefined;
+          if (followUp === undefined) return false;
+          context.refusedSinceText = false;
+          context.refusalFollowUps += 1;
+          // A message the user sends meanwhile carries the turn on, so neither this nor its failure may.
+          const sequence = context.promptSequence;
+          const stillWanted = () =>
+            !context.finalized && !context.interrupted && context.promptSequence === sequence;
+          const generation = yield* Ref.get(runtimeCallbackGeneration);
+          const details = {
+            driver,
+            providerThreadId: context.input.providerThread.id,
+            providerTurnId: context.providerTurnId,
+            followUp: context.refusalFollowUps,
+          };
+          yield* closeTextStreams(context);
+          yield* Effect.logInfo("orchestration-v2.acp-refusal-follow-up", details);
+          yield* steerWithPrompt(
+            {
+              threadId: context.input.threadId,
+              runId: context.input.runId,
+              providerThread: context.input.providerThread,
+              providerTurnId: context.providerTurnId,
+              message: { ...context.input.message, text: followUp, attachments: [] },
+            },
+            stillWanted,
+          ).pipe(
+            Effect.catchCause((cause) =>
+              runRuntimeCallbackAtGeneration(
+                generation,
+                Effect.suspend(() => (stillWanted() ? finalizeTurn(context, status) : Effect.void)),
+              ).pipe(
+                Effect.andThen(
+                  Effect.logInfo("orchestration-v2.acp-refusal-follow-up-unsent", {
+                    ...details,
+                    cause,
+                  }),
+                ),
+              ),
+            ),
+            Effect.forkIn(sessionScope),
+          );
+          return true;
+        });
+
         scheduleDeferredFinalize = Effect.fn("scheduleDeferredFinalize")(function* (context) {
           if (!defersFinalizeForBackgroundWork) return;
           if (!context.promptSettled || context.finalized || context.interrupted) return;
@@ -9131,6 +9211,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               return;
             }
             const status = context.promptSettledStatus ?? "completed";
+            if (yield* followUpAfterRefusal(context, status)) return;
             yield* finalizeTurn(context, status);
           }).pipe(Effect.forkIn(sessionScope), Effect.asVoid);
           yield* options.testHooks?.onDeferredFinalizeScheduled?.(debounce) ?? Effect.void;
@@ -9406,15 +9487,24 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               ? {}
               : { previousState: previousInstructionState }),
           });
-          const runtimeInstructions = buildRuntimeInstructions({
-            agentFeedback: instructionState.hasT3Mcp ? (turnInput.agentFeedback ?? "off") : "off",
-            harness: flavor.runtimeHarness ?? driver,
-            model: turnInput.modelSelection.model,
-            runtimePolicy: turnInput.runtimePolicy,
-            pullRequestLinking:
-              sessionSetup === null ||
-              flavor.sessionCarriesPullRequestLinking?.(sessionSetup.initializeResult) !== true,
-          });
+          const refusals = flavor.automaticRefusals?.(turnInput.runtimePolicy);
+          if (refusals !== undefined) toldRefusalLimits.add(sessionId);
+          const runtimeInstructions = [
+            buildRuntimeInstructions({
+              agentFeedback: instructionState.hasT3Mcp ? (turnInput.agentFeedback ?? "off") : "off",
+              harness: flavor.runtimeHarness ?? driver,
+              model: turnInput.modelSelection.model,
+              runtimePolicy: turnInput.runtimePolicy,
+              pullRequestLinking:
+                sessionSetup === null ||
+                flavor.sessionCarriesPullRequestLinking?.(sessionSetup.initializeResult) !== true,
+            }),
+            ...(refusals !== undefined
+              ? [refusals.limits]
+              : toldRefusalLimits.has(sessionId)
+                ? [REFUSAL_LIMITS_LIFTED]
+                : []),
+          ].join("\n\n");
           // The agent keeps its own history, so resend only after compaction or when the text changes.
           const sendRuntimeInstructions =
             !isNativeSlashCommand &&
@@ -9718,6 +9808,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     );
                     return;
                   }
+                  if (yield* followUpAfterRefusal(context, status)) return;
                   yield* finalizeTurn(context, status);
                 }),
               ).pipe(
@@ -9979,6 +10070,8 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               foregroundIdle: yield* Deferred.make<void>(),
               promptSequence: 0,
               outcomeResumed: false,
+              refusedSinceText: false,
+              refusalFollowUps: 0,
               promptSentAt: null,
               promptStarted,
               promptUsage: undefined,
@@ -10211,6 +10304,8 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
 
         const steerWithPrompt = Effect.fn("AcpAdapterV2.steerWithPrompt")(function* (
           turnInput: ProviderAdapter.ProviderAdapterV2SteerInput,
+          /** Read once the prompt is ready, so one sent in the meantime can replace it. */
+          stillWanted: () => boolean = () => true,
         ) {
           const isNativeSlashCommand = turnInput.message.text.trimStart().startsWith("/");
           const text = yield* providerMessageTextWithAttachmentPaths({
@@ -10246,7 +10341,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               const steered = yield* runRuntimeCallbackAtGeneration(
                 generation,
                 Effect.gen(function* () {
-                  if (context.finalized || context.interrupted) return false;
+                  if (context.finalized || context.interrupted || !stillWanted()) return false;
                   const compactionMarker = (yield* Ref.get(compactionMarkers)).get(
                     context.nativeThreadId,
                   );

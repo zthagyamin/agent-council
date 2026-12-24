@@ -1956,6 +1956,11 @@ describe("OrchestratorMcpService provider resolution", () => {
     readonly blocks?: boolean;
     readonly ready?: ThreadId;
     readonly visible?: "current" | "stale" | "blind" | "commentary" | "foreign";
+    readonly answerState?:
+      | { readonly toolCalls: number; readonly unanswered: boolean }
+      | "unreadable";
+    readonly output?: string;
+    readonly runStatus?: "failed";
   }) {
     const revision = MessageId.make("review-revision");
     const messageId = MessageId.make("review-answer");
@@ -2025,6 +2030,10 @@ describe("OrchestratorMcpService provider resolution", () => {
             thread: { ...projection(threadId).thread, id: threadId, projectId },
           }),
         getRunCount: () => Effect.succeed(1),
+        getRunAnswerState: (threadId) =>
+          input.answerState === "unreadable"
+            ? Effect.fail(new OrchestratorProjectionError({ threadId, cause: "unreadable" }))
+            : Effect.succeed(input.answerState ?? { toolCalls: 1, unanswered: false }),
         getTimelinePage: (id) =>
           Effect.succeed({
             totalItems: 1,
@@ -2079,8 +2088,9 @@ describe("OrchestratorMcpService provider resolution", () => {
               threadId,
               run: {
                 id: runId ?? "run:mcp-wait-child",
-                status: threadId === input.ready ? "completed" : "running",
+                status: threadId === input.ready ? (input.runStatus ?? "completed") : "running",
                 ...(visible(threadId) ? { deliverySnapshot: claim } : {}),
+                ...(input.output === undefined ? {} : { output: { value: input.output } }),
               } as never,
               timedOut: threadId !== input.ready,
             }),
@@ -2134,6 +2144,87 @@ describe("OrchestratorMcpService provider resolution", () => {
           });
         else assert.isUndefined(result.peerReply, visible);
       }
+    }),
+  );
+
+  it.effect("says so when a launched peer's completed run holds no answer", () =>
+    Effect.gen(function* () {
+      const ready = ThreadId.make("mcp:launch:visible");
+      const sibling = { threadId: ready, runId: RunId.make("run:sibling") };
+      const waitFor = Effect.fn(function* (
+        input: Omit<Parameters<typeof threadWaitHarness>[0], "driver" | "blocks">,
+        timeoutMs?: number,
+      ) {
+        const h = yield* threadWaitHarness({ driver: "claudeAgent", blocks: true, ...input });
+        return yield* h.wait(timeoutMs, [{ ...sibling, threadId: input.ready ?? ready }]);
+      });
+      const silent = { toolCalls: 8, unanswered: true };
+
+      // Whoever launched it, blind or not, and with a time limit: none of these carry a reply.
+      for (const visible of ["current", "blind", "foreign"] as const) {
+        for (const timeoutMs of [undefined, 20_000]) {
+          const result = yield* waitFor({ ready, visible, answerState: silent }, timeoutMs);
+          assert.equal(result.status, "completed");
+          assert.include(result.undelivered ?? "", "Do not count it as done", visible);
+          assert.equal(result.toolCalls, 8);
+          // The newest message is a progress note then, not the peer's answer.
+          assert.isUndefined(result.peerReply);
+        }
+      }
+
+      const answered = yield* waitFor({
+        ready,
+        visible: "current",
+        answerState: { toolCalls: 0, unanswered: false },
+      });
+      assert.isUndefined(answered.undelivered);
+      assert.equal(answered.toolCalls, 0);
+      assert.equal(answered.peerReply?.text, "verified from file");
+
+      // A reply too long, stale or blind to fold in is still an answer.
+      for (const visible of ["stale", "blind", "commentary"] as const) {
+        const result = yield* waitFor({ ready, visible });
+        assert.isUndefined(result.peerReply);
+        assert.isUndefined(result.undelivered, visible);
+      }
+
+      const structured = yield* waitFor({
+        ready,
+        visible: "current",
+        answerState: silent,
+        output: "{}",
+      });
+      assert.isUndefined(structured.undelivered);
+      assert.equal(structured.output, "{}");
+
+      const unreadable = yield* waitFor({ ready, visible: "current", answerState: "unreadable" });
+      assert.equal(unreadable.status, "completed");
+      assert.isUndefined(unreadable.undelivered);
+      assert.isUndefined(unreadable.toolCalls);
+
+      // A failed run already says so itself.
+      const failed = yield* waitFor({
+        ready,
+        visible: "current",
+        answerState: silent,
+        runStatus: "failed",
+      });
+      assert.equal(failed.status, "failed");
+      assert.isUndefined(failed.undelivered);
+
+      // A chat of the user's own is not an assignment.
+      const chat = yield* waitFor({ ready: ThreadId.make("sibling"), answerState: silent });
+      assert.isUndefined(chat.undelivered);
+      assert.isUndefined(chat.toolCalls);
+
+      const running = yield* threadWaitHarness({
+        driver: "claudeAgent",
+        visible: "current",
+        answerState: silent,
+      });
+      const unfinished = yield* running.wait(20_000, [sibling]);
+      assert.isTrue(unfinished.timedOut);
+      assert.isUndefined(unfinished.undelivered);
     }),
   );
 

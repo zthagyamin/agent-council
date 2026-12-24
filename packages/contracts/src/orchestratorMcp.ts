@@ -680,6 +680,8 @@ export const OrchestratorMcpThreadWaitInput = Schema.Struct({
 export type OrchestratorMcpThreadWaitInput = typeof OrchestratorMcpThreadWaitInput.Type;
 
 export const OrchestratorMcpThreadWaitResult = Schema.Struct({
+  /** Only when a launched peer's run is `completed` but holds no answer: what to do instead. */
+  undelivered: Schema.optionalKey(Schema.String),
   /** An intact peer answer, already read with the same revision guard as thread_read. */
   peerReply: Schema.optionalKey(
     Schema.Struct({ revision: MessageId, messageId: MessageId, text: Schema.String }),
@@ -698,6 +700,8 @@ export const OrchestratorMcpThreadWaitResult = Schema.Struct({
   runId: Schema.NullOr(RunId),
   status: OrchestratorMcpThreadStatus,
   timedOut: Schema.Boolean,
+  /** Tool calls in a launched peer's completed run. 0: it answered from its message alone. */
+  toolCalls: Schema.optionalKey(NonNegativeInt),
   next: Schema.optional(OrchestratorMcpRunningTaskNext),
   /** With untilDelegatedWorkSettled, once settled: the run whose reply is the thread's result. */
   resultRun: Schema.optional(Schema.Struct({ runId: RunId, status: OrchestrationV2RunStatus })),

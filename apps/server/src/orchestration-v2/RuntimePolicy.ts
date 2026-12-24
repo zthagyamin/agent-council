@@ -205,8 +205,12 @@ export const layerFromProjectStore: Layer.Layer<
     const workspaceFolders = yield* WorkspaceFolders.WorkspaceFolders;
     const providerInstances = yield* ProviderInstanceRegistry.ProviderInstanceRegistry;
     // The same ceiling the orchestrator enforces, fixed for the server's life.
-    const { managedPolicy } = yield* ServerSettings.ServerSettingsService;
+    const { managedPolicy, getSettings } = yield* ServerSettings.ServerSettingsService;
     const maxRuntimeMode = managedPolicy?.limits?.maxRuntimeMode;
+    const resumeRefusedPeers = getSettings.pipe(
+      Effect.map((settings) => settings.collaboration.resumeRefusedPeers),
+      Effect.orElseSucceed(() => true),
+    );
     return RuntimePolicyV2.of({
       resolve: Effect.fn("RuntimePolicyV2.resolve")(function* (input) {
         yield* refuseAboveCeiling(managedPolicy, input.thread);
@@ -257,12 +261,17 @@ export const layerFromProjectStore: Layer.Layer<
           input.thread.runtimeMode,
           supportedRuntimeModes,
         );
+        const advisoryReadOnly = isAdvisoryReadOnlyThread({
+          ...input.thread,
+          runtimeMode: resolvedRuntimeMode,
+        });
         return ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
           runtimeMode: resolvedRuntimeMode,
           interactionMode: input.thread.interactionMode,
           cwd,
-          ...(isAdvisoryReadOnlyThread({ ...input.thread, runtimeMode: resolvedRuntimeMode })
-            ? { advisoryReadOnly: true }
+          ...(advisoryReadOnly ? { advisoryReadOnly: true } : {}),
+          ...(advisoryReadOnly && !(yield* resumeRefusedPeers)
+            ? { resumeAfterRefusal: false }
             : {}),
           ...(isAssignedLeafThread({ ...input.thread, userTakenOver: input.userTakenOver })
             ? { assignedLeaf: true }

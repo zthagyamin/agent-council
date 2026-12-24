@@ -70,6 +70,7 @@ import {
   isSlashCommandMessage,
   withInlineContext,
 } from "./ContextHandoffDelivery.ts";
+import { COLLABORATION_CHECK, isUserTaskForClaude } from "./collaborationCheck.ts";
 import { isProviderCommand, outputInstructions } from "./runOutput.ts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
@@ -323,6 +324,10 @@ export const layer: Layer.Layer<
     const runtimePolicy = yield* RuntimePolicy.RuntimePolicyV2;
     const restoreMissingWorktree = yield* makeRestoreMissingWorktree;
     const worktreeRestore = yield* ThreadWorktreeRestore;
+    const remindClaudeAtStart = (yield* ServerSettings.ServerSettingsService).getSettings.pipe(
+      Effect.map((settings) => settings.collaboration.remindClaudeAtStart),
+      Effect.orElseSucceed(() => true),
+    );
     const turnItemPositions = yield* TurnItemPositionStore.TurnItemPositionStoreV2;
 
     // Build draining callbacks outside startup scope so they cannot retain full thread history.
@@ -1153,6 +1158,19 @@ export const layer: Layer.Layer<
       ]
         .filter((part) => part !== "")
         .join("\n\n");
+      // A native resume sends no prompt, so it has nothing to put the question in.
+      const collaborationCheck =
+        !(manualResume && unsentResumeMessage === undefined) &&
+        !slashCommand &&
+        isUserTaskForClaude({
+          driver: session.driver,
+          assignedLeaf: resolvedRuntimePolicy.assignedLeaf === true,
+          lineage: projection.thread.lineage,
+          message: providerMessage,
+        }) &&
+        (yield* remindClaudeAtStart)
+          ? COLLABORATION_CHECK
+          : "";
       const tokenCap = yield* handoffTokenCapConfig.pipe(
         Effect.orElseSucceed(() => DEFAULT_HANDOFF_TOKEN_CAP),
       );
@@ -2226,7 +2244,7 @@ export const layer: Layer.Layer<
             ),
             ...(sideChatContext === "" || sideChatHandoff === undefined ? [] : [sideChatHandoff]),
           ];
-          const context = [delivery.context, sideChatContext, restartNote]
+          const context = [delivery.context, sideChatContext, restartNote, collaborationCheck]
             .filter((part) => part !== "")
             .join("\n\n");
           const { restartContinuationOfRunId: _resumedRunId, ...promptedInput } = turnInput;
@@ -2329,9 +2347,10 @@ export const layer: Layer.Layer<
               }),
         ),
       );
-      const deliverySession = carriesPendingContext
-        ? makeDeliverySession(session, startWithHandoffs)
-        : session;
+      const deliverySession =
+        carriesPendingContext || collaborationCheck !== ""
+          ? makeDeliverySession(session, startWithHandoffs)
+          : session;
       return runExecution.startRootRun({
         commandId: CommandId.make(`command:effect:provider-turn.start:${run.id}`),
         appThread: projection.thread,

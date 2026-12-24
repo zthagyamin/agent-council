@@ -1390,6 +1390,18 @@ export const CloudSpeechCredentials = Schema.Struct({
   openrouter: CloudSpeechCredential,
 });
 
+/** Switches for how T3 brings in and looks after other model families. Each is read live. */
+export const CollaborationSettings = Schema.Struct({
+  /** Ask Claude, ahead of a message the user typed, whether another model should take part. */
+  remindClaudeAtStart: Schema.Boolean.pipe(Schema.withDecodingDefaultKey(Effect.succeed(true))),
+  /** Carry on a read-only peer's turn that one of T3's own refusals ended without an answer. */
+  resumeRefusedPeers: Schema.Boolean.pipe(Schema.withDecodingDefaultKey(Effect.succeed(true))),
+});
+export const DEFAULT_COLLABORATION_SETTINGS = {
+  remindClaudeAtStart: true,
+  resumeRefusedPeers: true,
+};
+
 export const ServerSettings = Schema.Struct({
   // Null means unmigrated; empty is authoritative and must not resurrect cleared preferences.
   favorites: Schema.NullOr(ModelFavorites).pipe(Schema.withDecodingDefault(Effect.succeed(null))),
@@ -1414,6 +1426,9 @@ export const ServerSettings = Schema.Struct({
   agentFeedback: Schema.Struct({
     mode: AgentFeedbackMode.pipe(Schema.withDecodingDefaultKey(Effect.succeed("off" as const))),
   }).pipe(Schema.withDecodingDefault(Effect.succeed({ mode: "off" as const }))),
+  collaboration: CollaborationSettings.pipe(
+    Schema.withDecodingDefault(Effect.succeed(DEFAULT_COLLABORATION_SETTINGS)),
+  ),
   enableProviderUpdateChecks: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
   continueThreadsAfterServerUpdate: Schema.Boolean.pipe(
     Schema.withDecodingDefault(Effect.succeed(true)),
@@ -1892,6 +1907,12 @@ export const ServerSettingsPatch = Schema.Struct({
   fastWorktreeCheckout: Schema.optionalKey(Schema.Boolean),
   responseStreamingMode: Schema.optionalKey(ResponseStreamingMode),
   agentFeedback: Schema.optionalKey(Schema.Struct({ mode: AgentFeedbackMode })),
+  collaboration: Schema.optionalKey(
+    Schema.Struct({
+      remindClaudeAtStart: Schema.optionalKey(Schema.Boolean),
+      resumeRefusedPeers: Schema.optionalKey(Schema.Boolean),
+    }),
+  ),
   enableProviderUpdateChecks: Schema.optionalKey(Schema.Boolean),
   continueThreadsAfterServerUpdate: Schema.optionalKey(Schema.Boolean),
   keepAwakeWhileAgentsWork: Schema.optionalKey(Schema.Boolean),

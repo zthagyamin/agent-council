@@ -294,6 +294,7 @@ const boxToolkitLayer = (thread: BoxThread) => {
       }
     });
   const layerBoxThreads = Layer.mock(ThreadManagement.ThreadManagementService)({
+    getRunAnswerState: () => Effect.succeed({ toolCalls: 0, unanswered: false }),
     getThreadShell: shellOf,
     hasReceipt: () => Effect.succeed(false),
     getProjectThreadRecords: (input) => projectionOf(input.threadId),

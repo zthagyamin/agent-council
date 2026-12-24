@@ -238,6 +238,8 @@ const ThreadLaunchTool = Tool.make("t3_thread_launch", {
 })
   .annotate(Tool.Destructive, true)
   .annotate(Tool.OpenWorld, true)
+  // Behind ToolSearch, Claude rarely found this and used copies of itself instead.
+  .annotate(Tool.Meta, { "anthropic/alwaysLoad": true })
   .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromAssignedPeerThreads);
 
 export const ProjectToolkit = Toolkit.make(

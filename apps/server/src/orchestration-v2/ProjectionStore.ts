@@ -4,6 +4,7 @@ import { applyOrchestrationV2ThreadVisit, pendingGuestMessageCount } from "@t3to
 import { applyThreadPullRequestLinkUpdate } from "../sourceControl/threadPullRequests.ts";
 import { projectTurnItemForWire } from "./WireProjection.ts";
 import { deliverySummary } from "./Delivery.ts";
+import { isSlashCommandMessage } from "./ContextHandoffDelivery.ts";
 import * as Stream from "effect/Stream";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { HANDOFF_COMMAND_OUTPUT_CHARS } from "@t3tools/provider-core/server/handoffBudget";
@@ -539,6 +540,14 @@ export interface ProjectionTimelinePage {
   readonly hasEarlier: boolean;
 }
 
+/** What a finished run left behind. A completed run is no proof of an answer. */
+export interface ProjectionRunAnswerState {
+  /** Tool calls the run made, whatever became of them. */
+  readonly toolCalls: number;
+  /** The run was sent a message and wrote nothing after its last tool call. */
+  readonly unanswered: boolean;
+}
+
 export interface ShellSnapshotOptions {
   readonly location?: "active" | "archive";
   readonly projectId?: ProjectId;
@@ -640,6 +649,11 @@ export interface ProjectionStoreV2Shape {
   ) => Effect.Effect<number, ProjectionStoreV2Error>;
   readonly getSubagentCount: (threadId: ThreadId) => Effect.Effect<number, ProjectionStoreV2Error>;
   readonly getRunCount: (threadId: ThreadId) => Effect.Effect<number, ProjectionStoreV2Error>;
+  /** Reads counts and message texts only, never tool output. */
+  readonly getRunAnswerState: (
+    threadId: ThreadId,
+    runId: RunId,
+  ) => Effect.Effect<ProjectionRunAnswerState, ProjectionStoreV2Error>;
   /** Child threads of the thread's app-owned tasks, in task order, without decoding the tasks. */
   readonly listAppOwnedChildThreadIds: (
     threadId: ThreadId,
@@ -1329,6 +1343,9 @@ export type AgentAwarenessThread = ProjectThreadAwarenessV2Input["thread"] &
     | "activeRunId"
     | "latestRunId"
     | "hasActionableProposedPlan"
+    | "launchedByThreadId"
+    | "latestUserAuthoredMessageAt"
+    | "pinnedAt"
   >;
 
 type ShellThreadRow = {
@@ -7050,6 +7067,38 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         Effect.map((rows) => rows[0]?.count ?? 0),
         Effect.mapError(controlReadError(threadId)),
       );
+    const getRunAnswerState: ProjectionStoreV2Shape["getRunAnswerState"] = Effect.fn(
+      "ProjectionStore.getRunAnswerState",
+    )(
+      function* (threadId, runId) {
+        const isTool = sql`type IN ('command_execution', 'file_change', 'file_search', 'web_search', 'dynamic_tool', 'subagent')`;
+        const text = sql`trim(json_extract(payload_json, '$.text'), char(9, 10, 13, 32))`;
+        const [row] = yield* sql<{
+          readonly tool_calls: number;
+          readonly last_tool: number | null;
+          readonly last_text: number | null;
+        }>`SELECT
+            COUNT(CASE WHEN ${isTool} THEN 1 END) AS tool_calls,
+            MAX(CASE WHEN ${isTool} THEN ordinal END) AS last_tool,
+            MAX(CASE WHEN type = 'assistant_message' AND ${text} <> '' THEN ordinal END) AS last_text
+          FROM orchestration_v2_projection_turn_items
+          WHERE thread_id = ${threadId} AND run_id = ${runId}`;
+        const toolCalls = row?.tool_calls ?? 0;
+        const lastTool = row?.last_tool ?? null;
+        const lastText = row?.last_text ?? null;
+        if (lastText !== null && (lastTool === null || lastText > lastTool))
+          return { toolCalls, unanswered: false };
+        // Native commands and a wake without a message ask for no answer.
+        const asks = yield* sql<{ readonly text: string }>`SELECT substr(${text}, 1, 200) AS text
+          FROM orchestration_v2_projection_turn_items
+          WHERE thread_id = ${threadId} AND run_id = ${runId} AND type = 'user_message'`;
+        return {
+          toolCalls,
+          unanswered: asks.some((ask) => !isSlashCommandMessage({ role: "user", text: ask.text })),
+        };
+      },
+      (effect, threadId) => effect.pipe(Effect.mapError(controlReadError(threadId))),
+    );
     const getSubagentCount: ProjectionStoreV2Shape["getSubagentCount"] = (threadId) =>
       sql<{
         count: number;
@@ -9807,6 +9856,11 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
               activeRunId: state.activeRunId,
               latestRunId: state.latestRunId,
               hasActionableProposedPlan: state.hasActionableProposedPlan,
+              ...(state.launchedByThreadId === undefined
+                ? {}
+                : { launchedByThreadId: state.launchedByThreadId }),
+              latestUserAuthoredMessageAt: state.latestUserAuthoredMessageAt,
+              pinnedAt: state.thread.pinnedAt ?? null,
               title: state.thread.title,
               lineage: state.thread.lineage,
               modelSelection: state.thread.modelSelection,
@@ -10304,6 +10358,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       getTranscriptByteFloor: readOnReader(getTranscriptByteFloor),
       getSubagentCount: readOnReader(getSubagentCount),
       getRunCount: readOnReader(getRunCount),
+      getRunAnswerState: readOnReader(getRunAnswerState),
       listAppOwnedChildThreadIds: readOnReader(listAppOwnedChildThreadIds),
       hasPendingDelegatedCompletion: readOnReader(hasPendingDelegatedCompletion),
       getNextTurnItemOrdinal: readOnReader(getNextTurnItemOrdinal),

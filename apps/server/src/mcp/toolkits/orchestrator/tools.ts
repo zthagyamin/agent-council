@@ -323,7 +323,9 @@ const ThreadWaitTool = Tool.make("t3_thread_wait", {
   .annotate(Tool.Title, "Wait for a T3 thread")
   .annotate(Tool.Readonly, true)
   .annotate(Tool.Destructive, false)
-  .annotate(Tool.Idempotent, true);
+  .annotate(Tool.Idempotent, true)
+  // Every `t3_thread_launch` is followed by this.
+  .annotate(Tool.Meta, { "anthropic/alwaysLoad": true });
 
 const ThreadInterruptTool = Tool.make("t3_thread_interrupt", {
   description:

@@ -15,6 +15,7 @@ import type * as EffectAcpSchema from "effect-acp/compat";
 import { resolveAttachmentPath } from "../../attachmentStore.ts";
 import {
   applyAntigravityAcpModelSelection,
+  antigravityAutomaticRefusals,
   antigravityPermissionDisposition,
   antigravityServesT3Code,
   antigravitySessionMeta,
@@ -226,6 +227,29 @@ describe("Antigravity Auto", () => {
     expect(antigravityPermissionDisposition(advisoryPolicy, makeReq("execute"))).toBe("deny");
     expect(antigravityPermissionDisposition(advisoryPolicy, makeReq("edit"))).toBe("deny");
     expect(antigravityPermissionDisposition(advisoryPolicy, makeReq("delete"))).toBe("deny");
+
+    // A refused call ends agy's turn, so every command the peer is told about must run.
+    for (const CommandLine of [
+      "Get-Content -LiteralPath 'a.md'",
+      "Get-ChildItem -Recurse -File",
+      "Select-String -Path *.md -Pattern 'x'",
+      "rg -n x src",
+      "git log --oneline -5",
+      ...(antigravityAutomaticRefusals(advisoryPolicy)?.limits.match(/`[^`]+`/g) ?? []).map(
+        (quoted) => quoted.slice(1, -1),
+      ),
+    ]) {
+      expect([
+        CommandLine,
+        antigravityPermissionDisposition(advisoryPolicy, makeReq("execute", { CommandLine })),
+      ]).toEqual([CommandLine, "allow"]);
+    }
+
+    // The switch turns off carrying on, never the warning that keeps the peer clear of refusals.
+    expect(antigravityAutomaticRefusals(advisoryPolicy)?.followUp).toContain("complete answer");
+    expect(antigravityAutomaticRefusals({ ...advisoryPolicy, resumeAfterRefusal: false })).toEqual({
+      limits: antigravityAutomaticRefusals(advisoryPolicy)?.limits,
+    });
 
     // Non-advisory Supervised threads still ask the user as before.
     expect(

@@ -10,6 +10,7 @@ export interface AcpRuntimePolicy {
   readonly approvalPolicy?: unknown;
   readonly sandboxPolicy?: unknown;
   readonly advisoryReadOnly?: boolean | undefined;
+  readonly resumeAfterRefusal?: boolean | undefined;
   readonly workspace?: { readonly extraRoots: ReadonlyArray<string> } | undefined;
 }
 

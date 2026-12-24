@@ -123,6 +123,33 @@ describe("AntigravityAdapterV2 flavor", () => {
     assert.equal(single?.prompt, "Read README.md");
   });
 
+  it("tells a read-only peer to finish after a refused action, and leaves others to the user", () => {
+    const readOnlyPeer = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+      runtimeMode: "approval-required",
+      interactionMode: "plan",
+      cwd: process.cwd(),
+      advisoryReadOnly: true,
+    });
+    const script = {
+      sessionId: "session-1",
+      options: [{ optionId: "reject", name: "Reject", kind: "reject_once" as const }],
+      toolCall: {
+        toolCallId: "call-script",
+        title: "Run command",
+        kind: "execute" as const,
+        rawInput: { CommandLine: "python -c 'print(1)'" },
+      },
+    };
+    assert.equal(flavor.permissionDisposition?.(readOnlyPeer, script), "deny");
+    const refusals = flavor.automaticRefusals?.(readOnlyPeer);
+    assert.include(refusals?.limits ?? "", "read-only");
+    assert.include(refusals?.followUp ?? "", "complete answer");
+
+    const { advisoryReadOnly: _, ...supervised } = readOnlyPeer;
+    assert.equal(flavor.permissionDisposition?.(supervised, script), "ask");
+    assert.isUndefined(flavor.automaticRefusals?.(supervised));
+  });
+
   it("routes interaction_* permission requests to the question card", () => {
     const question = flavor.extractPermissionQuestion?.(
       permissionRequest("interaction_1", [

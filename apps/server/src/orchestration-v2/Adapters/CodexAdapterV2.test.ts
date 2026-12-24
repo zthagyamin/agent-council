@@ -4502,6 +4502,10 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       });
       assert.include(
         params.additionalContext?.t3_code_orchestration_01?.value ?? "",
+        "t3_thread_launch",
+      );
+      assert.include(
+        params.additionalContext?.t3_code_orchestration_02?.value ?? "",
         "delegate_task",
       );
       const entries = codexReplayPreamble({ nativeThreadId, nativeTurnId, prompt: "work" });

@@ -53,6 +53,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Fiber from "effect/Fiber";
 import * as Latch from "effect/Latch";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
@@ -1647,6 +1648,561 @@ describe("AcpAdapterV2", () => {
       }
       assert.deepEqual(failed.failure, notFound);
       assert.deepEqual(promptTexts.slice(3), ["continue"], "a turn resumes only once");
+    }).pipe(Effect.provide(layerTest)),
+  );
+
+  // agy ends its turn as soon as a tool call is refused, and nobody is there to say "go on".
+  const refusalLimits = "Scripts are refused here.";
+  const refusalFollowUp = "That action is not available here. Finish without it.";
+  type RefusalAgent = {
+    readonly refuse: Effect.Effect<void, EffectAcpErrors.AcpError>;
+    readonly say: (text: string) => Effect.Effect<void, EffectAcpErrors.AcpError>;
+    /** The whole message at once, as some agents report it. */
+    readonly sayWhole: (text: string) => Effect.Effect<void, EffectAcpErrors.AcpError>;
+    readonly think: (text: string) => Effect.Effect<void, EffectAcpErrors.AcpError>;
+    /** Settles once the adapter has given up on, or sent, the follow-up that a steer raced. */
+    readonly followUpDecided: Effect.Effect<void>;
+    /** A command that keeps running after the prompt has ended. */
+    readonly command: (
+      status: "in_progress" | "completed",
+    ) => Effect.Effect<void, EffectAcpErrors.AcpError>;
+    /** Settles once Stop has asked the agent to cancel. */
+    readonly cancelled: Effect.Effect<void>;
+  };
+  const runRefusalTurn = Effect.fnUntraced(function* (input: {
+    readonly name: string;
+    /** What the agent does in each prompt; a prompt past the last one answers nothing. */
+    readonly prompts: ReadonlyArray<
+      (agent: RefusalAgent) => Effect.Effect<void, EffectAcpErrors.AcpError>
+    >;
+    readonly advisoryReadOnly?: boolean;
+    readonly resumeAfterRefusal?: false;
+    readonly messageText?: string;
+    /** Whether the agent takes a second prompt in one turn. */
+    readonly steers?: false;
+    /** Presses Stop once this settles, while the agent's prompt is still open. */
+    readonly stopAfter?: Deferred.Deferred<void>;
+    /** Lets a running command hold the turn open, and does this once the prompt has ended. */
+    readonly afterPromptWithCommand?: (
+      agent: RefusalAgent,
+    ) => Effect.Effect<void, EffectAcpErrors.AcpError>;
+    /** The user sends this while the follow-up is being prepared. */
+    readonly steerBeforeFollowUp?: string;
+    /** Turns the user starts afterwards, having given the chat full access. */
+    readonly fullAccessTurns?: ReadonlyArray<string>;
+  }) {
+    type RuntimeService = AcpSessionRuntime.AcpSessionRuntime["Service"];
+    let requestPermission: Parameters<RuntimeService["handleRequestPermission"]>[0] | undefined;
+    let sessionUpdate: Parameters<RuntimeService["handleSessionUpdate"]>[0] | undefined;
+    const promptTexts: Array<string> = [];
+    const refusals: Array<unknown> = [];
+    const cancelled = yield* Deferred.make<void>();
+    const preparingFollowUp = yield* Deferred.make<void>();
+    const releaseFollowUp = yield* Deferred.make<void>();
+    const followUpDecided = yield* Deferred.make<void>();
+    const decisionLogger = Logger.make(({ message }) => {
+      if (Array.isArray(message) && message[0] === "orchestration-v2.acp-refusal-follow-up-unsent")
+        Deferred.doneUnsafe(followUpDecided, Effect.void);
+    });
+    const text = (
+      sessionUpdateKind: "agent_message_chunk" | "agent_thought_chunk",
+      value: string,
+    ) =>
+      Effect.suspend(() =>
+        sessionUpdate!({
+          sessionId: "mock-session-1",
+          update: {
+            sessionUpdate: sessionUpdateKind,
+            content: { type: "text", text: value },
+          },
+        }),
+      );
+    const agent: RefusalAgent = {
+      refuse: Effect.suspend(() => {
+        const toolCallId = `refused-${refusals.length + 1}`;
+        return requestPermission!(
+          {
+            sessionId: "mock-session-1",
+            toolCall: {
+              toolCallId,
+              title: "Run command",
+              kind: "execute",
+              rawInput: { command: "python -c 'print(1)'" },
+            },
+            options: [
+              { optionId: "allow", name: "Allow", kind: "allow_once" },
+              { optionId: "reject", name: "Reject", kind: "reject_once" },
+            ],
+          },
+          { requestId: toolCallId, method: "session/request_permission" },
+        ).pipe(
+          Effect.tap((response) => Effect.sync(() => refusals.push(response.outcome))),
+          Effect.asVoid,
+        );
+      }),
+      say: (value) => text("agent_message_chunk", value),
+      sayWhole: (value) =>
+        Effect.suspend(() =>
+          sessionUpdate!({
+            sessionId: "mock-session-1",
+            update: {
+              sessionUpdate: "agent_message",
+              messageId: "whole-message",
+              content: [{ type: "text", text: value }],
+            },
+          }),
+        ),
+      think: (value) => text("agent_thought_chunk", value),
+      followUpDecided: Deferred.await(followUpDecided),
+      command: (status) =>
+        Effect.suspend(() =>
+          sessionUpdate!({
+            sessionId: "mock-session-1",
+            update: {
+              sessionUpdate: status === "in_progress" ? "tool_call" : "tool_call_update",
+              toolCallId: "command-1",
+              title: "Count rows",
+              kind: "execute",
+              status,
+            },
+          }),
+        ),
+      cancelled: Deferred.await(cancelled),
+    };
+    const instanceId = ProviderInstanceId.make(`acp-refusal-${input.name}`);
+    const threadId = ThreadId.make(`thread-acp-refusal-${input.name}`);
+    const idAllocator = yield* IdAllocator.IdAllocatorV2;
+    const adapter = yield* makeAcpAdapterV2({
+      instanceId,
+      selfInvocation: yield* resolveSelfInvocation(),
+      testHooks: {
+        afterPromptSettledWithBackgroundWork: () =>
+          (input.afterPromptWithCommand?.(agent) ?? Effect.void).pipe(
+            Effect.orDie,
+            Effect.forkDetach,
+            Effect.asVoid,
+          ),
+      },
+      flavor: {
+        driver: ACP_TEST_DRIVER,
+        capabilities: AcpProviderCapabilitiesV2,
+        steersWithPrompt: () => input.steers !== false,
+        ...(input.afterPromptWithCommand === undefined
+          ? {}
+          : {
+              deferFinalizeForBackgroundWork: true,
+              toolOutlivesPrompt: (tool) => tool.toolCallId === "command-1",
+            }),
+        ...(input.steerBeforeFollowUp === undefined
+          ? {}
+          : {
+              buildAttachmentPrompt: (message) =>
+                message.text === refusalFollowUp
+                  ? Deferred.succeed(preparingFollowUp, undefined).pipe(
+                      Effect.andThen(Deferred.await(releaseFollowUp)),
+                      Effect.as([]),
+                    )
+                  : Effect.succeed([]),
+            }),
+        permissionDisposition: () => "deny",
+        automaticRefusals: (policy) =>
+          policy.advisoryReadOnly === true
+            ? {
+                limits: refusalLimits,
+                ...(policy.resumeAfterRefusal === false ? {} : { followUp: refusalFollowUp }),
+              }
+            : undefined,
+        makeRuntime: makeMockRuntime({
+          childProcessSpawner: yield* ChildProcessSpawner.ChildProcessSpawner,
+          mockAgentPath: yield* bundledMockAgentPath,
+          wrapRuntime: (runtime) => ({
+            ...runtime,
+            handleRequestPermission: (handler) =>
+              Effect.sync(() => {
+                requestPermission = handler;
+              }).pipe(Effect.andThen(runtime.handleRequestPermission(handler))),
+            handleSessionUpdate: (handler) =>
+              Effect.sync(() => {
+                sessionUpdate = handler;
+              }).pipe(Effect.andThen(runtime.handleSessionUpdate(handler))),
+            cancel: Deferred.succeed(cancelled, undefined).pipe(Effect.asVoid),
+            prompt: (payload, promptOptions) =>
+              Effect.gen(function* () {
+                promptTexts.push(
+                  payload.prompt
+                    .flatMap((block) => (block.type === "text" ? [block.text] : []))
+                    .join("\n"),
+                );
+                if (promptTexts.at(-1) === refusalFollowUp) {
+                  yield* Deferred.succeed(followUpDecided, undefined);
+                }
+                if (promptOptions?.dispatched) {
+                  yield* Deferred.succeed(promptOptions.dispatched, undefined);
+                }
+                yield* input.prompts[promptTexts.length - 1]?.(agent) ?? Effect.void;
+                return { stopReason: "end_turn" as const };
+              }),
+          }),
+        }),
+      },
+    });
+    const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+      runtimeMode: "approval-required",
+      interactionMode: "default",
+      cwd: process.cwd(),
+      ...(input.advisoryReadOnly === false ? {} : { advisoryReadOnly: true }),
+      ...(input.resumeAfterRefusal === false ? { resumeAfterRefusal: false } : {}),
+    });
+    const modelSelection = { instanceId, model: "default" } as const;
+    const runtime = yield* adapter.openSession({
+      threadId,
+      providerSessionId: ProviderSessionId.make(`provider-session-acp-refusal-${input.name}`),
+      modelSelection,
+      runtimePolicy,
+    });
+    const providerThread = yield* runtime.ensureThread({ threadId, modelSelection, runtimePolicy });
+    yield* runtime
+      .startTurn(
+        makeTurnInput({
+          threadId,
+          providerThread,
+          instanceId,
+          runtimePolicy,
+          now: yield* DateTime.now,
+          messageText: input.messageText ?? "Review the plan",
+        }),
+      )
+      .pipe(Effect.provide(Logger.layer([decisionLogger])));
+    if (input.stopAfter !== undefined) {
+      yield* Deferred.await(input.stopAfter);
+      yield* runtime
+        .interruptTurn({
+          providerThread,
+          providerTurnId: idAllocator.derive.providerTurn({
+            driver: ACP_TEST_DRIVER,
+            nativeTurnId: acpScopedNativeId(instanceId, "mock-session-1:turn:1"),
+          }),
+        })
+        .pipe(Effect.forkScoped);
+    }
+    if (input.steerBeforeFollowUp !== undefined) {
+      yield* Deferred.await(preparingFollowUp);
+      yield* runtime.steerTurn({
+        threadId,
+        runId: RunId.make(`run:${threadId}:1`),
+        providerThread,
+        providerTurnId: idAllocator.derive.providerTurn({
+          driver: ACP_TEST_DRIVER,
+          nativeTurnId: acpScopedNativeId(instanceId, "mock-session-1:turn:1"),
+        }),
+        message: {
+          createdBy: "user",
+          creationSource: "web",
+          messageId: MessageId.make(`message-${threadId}-steer`),
+          text: input.steerBeforeFollowUp,
+          attachments: [],
+        },
+      });
+      yield* Deferred.succeed(releaseFollowUp, undefined);
+    }
+    const events = Array.from(
+      yield* runtime.events.pipe(
+        Stream.takeUntil((event) => event.type === "turn.terminal"),
+        Stream.runCollect,
+      ),
+    );
+    const terminal = events.at(-1);
+    const answers = new Map<string, string>();
+    for (const event of events) {
+      if (event.type === "turn_item.updated" && event.turnItem.type === "assistant_message") {
+        answers.set(event.turnItem.id, event.turnItem.text);
+      }
+    }
+    const followUps = promptTexts.slice(1);
+    for (const [index, messageText] of (input.fullAccessTurns ?? []).entries()) {
+      yield* runtime.startTurn(
+        makeTurnInput({
+          threadId,
+          providerThread,
+          instanceId,
+          runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            cwd: process.cwd(),
+          }),
+          now: yield* DateTime.now,
+          messageText,
+          ordinal: index + 2,
+        }),
+      );
+      yield* runtime.events.pipe(
+        Stream.takeUntil((event) => event.type === "turn.terminal"),
+        Stream.runDrain,
+      );
+    }
+    return {
+      toldLimits: promptTexts[0]?.includes(refusalLimits),
+      followUps,
+      fullAccessPrompts: promptTexts.slice(1 + followUps.length),
+      toldLifted: promptTexts.filter((prompt) => prompt.includes("no longer applies")).length,
+      refusals,
+      status: terminal?.type === "turn.terminal" ? terminal.status : null,
+      answers: [...answers.values()],
+      notices: events.filter(
+        (event) => event.type === "turn_item.updated" && event.turnItem.type === "error",
+      ).length,
+    };
+  });
+
+  it.live("asks a read-only peer to finish when a refused action ended its turn unanswered", () =>
+    Effect.gen(function* () {
+      const result = yield* runRefusalTurn({
+        name: "unanswered",
+        prompts: [
+          (agent) =>
+            agent
+              .think("I will compute it")
+              .pipe(Effect.andThen(agent.refuse), Effect.andThen(agent.think("Refused, so…"))),
+          (agent) => agent.say("The full review"),
+        ],
+      });
+      assert.deepEqual(result, {
+        toldLimits: true,
+        followUps: [refusalFollowUp],
+        fullAccessPrompts: [],
+        toldLifted: 0,
+        refusals: [{ outcome: "selected", optionId: "reject" }],
+        status: "completed",
+        answers: ["The full review"],
+        notices: 0,
+      });
+    }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.live("does not take a progress note or blank text for the peer's answer", () =>
+    Effect.gen(function* () {
+      const noted = yield* runRefusalTurn({
+        name: "progress-note",
+        prompts: [
+          (agent) => agent.say("Loading the files…").pipe(Effect.andThen(agent.refuse)),
+          (agent) => agent.say("The full review"),
+        ],
+      });
+      assert.deepEqual(noted.followUps, [refusalFollowUp]);
+      assert.deepEqual(noted.answers, ["Loading the files…", "The full review"]);
+
+      const blank = yield* runRefusalTurn({
+        name: "blank-text",
+        prompts: [
+          (agent) => agent.refuse.pipe(Effect.andThen(agent.say(" \n"))),
+          (agent) => agent.say("The full review"),
+        ],
+      });
+      assert.deepEqual(blank.followUps, [refusalFollowUp]);
+    }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.live("sends no follow-up once the peer has answered after the refusal", () =>
+    Effect.gen(function* () {
+      const result = yield* runRefusalTurn({
+        name: "answered",
+        prompts: [(agent) => agent.refuse.pipe(Effect.andThen(agent.say("The full review")))],
+      });
+      assert.deepEqual(result.followUps, []);
+      assert.equal(result.status, "completed");
+      assert.deepEqual(result.answers, ["The full review"]);
+
+      const whole = yield* runRefusalTurn({
+        name: "answered-whole",
+        prompts: [(agent) => agent.refuse.pipe(Effect.andThen(agent.sayWhole("The full review")))],
+      });
+      assert.deepEqual(whole.followUps, []);
+      assert.deepEqual(whole.answers, ["The full review"]);
+    }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.live("follows up a refused action at most twice in one turn", () =>
+    Effect.gen(function* () {
+      const result = yield* runRefusalTurn({
+        name: "limit",
+        prompts: Array.from({ length: 6 }, () => (agent: RefusalAgent) => agent.refuse),
+      });
+      assert.deepEqual(result.followUps, [refusalFollowUp, refusalFollowUp]);
+      assert.equal(result.status, "completed");
+      assert.deepEqual(result.answers, []);
+    }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.live("does not follow up a silent turn that had nothing refused", () =>
+    Effect.gen(function* () {
+      const silent = yield* runRefusalTurn({ name: "silent", prompts: [() => Effect.void] });
+      assert.deepEqual(silent.followUps, []);
+      const silentAgain = yield* runRefusalTurn({
+        name: "silent-follow-up",
+        prompts: [(agent) => agent.refuse, () => Effect.void],
+      });
+      assert.deepEqual(silentAgain.followUps, [refusalFollowUp]);
+      assert.equal(silentAgain.status, "completed");
+    }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.live("leaves a refused action to the user outside read-only peers", () =>
+    Effect.gen(function* () {
+      const result = yield* runRefusalTurn({
+        name: "supervised",
+        advisoryReadOnly: false,
+        prompts: [(agent) => agent.refuse],
+      });
+      assert.equal(result.toldLimits, false);
+      assert.equal(result.refusals.length, 1);
+      assert.deepEqual(result.followUps, []);
+      assert.equal(result.status, "completed");
+    }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.live("tells a peer once that its limits are gone when the user gives it more access", () =>
+    Effect.gen(function* () {
+      const peer = yield* runRefusalTurn({
+        name: "limits-lifted",
+        prompts: [(agent) => agent.say("The full review")],
+        fullAccessTurns: ["Now run the script", "And once more"],
+      });
+      assert.equal(peer.toldLimits, true);
+      assert.include(peer.fullAccessPrompts[0]!, "no longer applies");
+      assert.equal(peer.toldLifted, 1);
+      assert.notInclude(peer.fullAccessPrompts.join("\n"), refusalLimits);
+      const chat = yield* runRefusalTurn({
+        name: "never-limited",
+        advisoryReadOnly: false,
+        prompts: [(agent) => agent.say("Done")],
+        fullAccessTurns: ["Now run the script"],
+      });
+      assert.equal(chat.fullAccessPrompts.length, 1);
+      assert.equal(chat.toldLifted, 0);
+    }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.live("leaves the turn ended when a second prompt would not fit in it", () =>
+    Effect.gen(function* () {
+      const compacted = yield* runRefusalTurn({
+        name: "compaction",
+        messageText: "/compact",
+        prompts: [(agent) => agent.refuse],
+      });
+      assert.equal(compacted.refusals.length, 1);
+      assert.deepEqual(compacted.followUps, []);
+      assert.equal(compacted.status, "completed");
+
+      const oneShot = yield* runRefusalTurn({
+        name: "one-prompt",
+        steers: false,
+        prompts: [(agent) => agent.refuse],
+      });
+      assert.equal(oneShot.refusals.length, 1);
+      assert.deepEqual(oneShot.followUps, []);
+      assert.equal(oneShot.status, "completed");
+    }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.live("leaves the turn ended when carrying on is switched off", () =>
+    Effect.gen(function* () {
+      const result = yield* runRefusalTurn({
+        name: "switched-off",
+        resumeAfterRefusal: false,
+        prompts: [(agent) => agent.refuse],
+      });
+      assert.equal(result.toldLimits, true);
+      assert.deepEqual(result.followUps, []);
+      assert.equal(result.status, "completed");
+    }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.live("sends no follow-up after Stop", () =>
+    Effect.gen(function* () {
+      const refused = yield* Deferred.make<void>();
+      const result = yield* runRefusalTurn({
+        name: "stopped",
+        stopAfter: refused,
+        prompts: [
+          (agent) =>
+            agent.refuse.pipe(
+              Effect.andThen(Deferred.succeed(refused, undefined)),
+              Effect.andThen(agent.cancelled),
+            ),
+        ],
+      });
+      assert.deepEqual(result.followUps, []);
+      assert.equal(result.status, "interrupted");
+    }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.live("follows up once a command that outlived the refused prompt has ended", () =>
+    Effect.gen(function* () {
+      const [unanswered, answered] = yield* Effect.all(
+        [
+          runRefusalTurn({
+            name: "command-ends",
+            prompts: [
+              (agent) => agent.command("in_progress").pipe(Effect.andThen(agent.refuse)),
+              (agent) => agent.say("The full review"),
+            ],
+            afterPromptWithCommand: (agent) => agent.command("completed"),
+          }),
+          // The command's end woke the agent, and it answered by itself.
+          runRefusalTurn({
+            name: "command-wakes",
+            prompts: [(agent) => agent.command("in_progress").pipe(Effect.andThen(agent.refuse))],
+            afterPromptWithCommand: (agent) =>
+              agent
+                .command("completed")
+                .pipe(Effect.andThen(agent.say("The full review, without the script"))),
+          }),
+        ],
+        { concurrency: 2 },
+      );
+      assert.deepEqual(unanswered.followUps, [refusalFollowUp]);
+      assert.equal(unanswered.status, "completed");
+      assert.deepEqual(unanswered.answers, ["The full review"]);
+      assert.deepEqual(answered.followUps, []);
+      assert.deepEqual(answered.answers, ["The full review, without the script"]);
+    }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.live("lets the user's own message replace a follow-up that was not sent yet", () =>
+    Effect.gen(function* () {
+      const result = yield* runRefusalTurn({
+        name: "steered",
+        steerBeforeFollowUp: "Skip that, review part two",
+        prompts: [
+          (agent) => agent.refuse,
+          // Still open while the held follow-up could be sent or could end the turn.
+          (agent) => agent.followUpDecided.pipe(Effect.andThen(agent.say("Part two reviewed"))),
+        ],
+      });
+      assert.deepEqual(result.followUps, ["Skip that, review part two"]);
+      assert.equal(result.status, "completed");
+      assert.deepEqual(result.answers, ["Part two reviewed"]);
+    }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.live("reports the provider's error when the follow-up itself fails", () =>
+    Effect.gen(function* () {
+      const result = yield* runRefusalTurn({
+        name: "follow-up-fails",
+        prompts: [
+          (agent) => agent.refuse,
+          () =>
+            Effect.fail(
+              new EffectAcpErrors.AcpRequestError({
+                code: -32603,
+                errorMessage: "Follow-up rejected",
+                method: "session/prompt",
+              }),
+            ),
+        ],
+      });
+      assert.deepEqual(result.followUps, [refusalFollowUp]);
+      assert.equal(result.status, "failed");
     }).pipe(Effect.provide(layerTest)),
   );
   it.live("retains returned usage when Stop finalizes before the prompt callback", () =>

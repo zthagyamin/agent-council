@@ -49,6 +49,7 @@ import * as ServerConfig from "../config.ts";
 import * as McpAppModelContext from "../mcpApps/McpAppModelContext.ts";
 import * as PreviewAgentActivity from "../preview/PreviewAgentActivity.ts";
 import * as CheckpointService from "./CheckpointService.ts";
+import { COLLABORATION_CHECK } from "./collaborationCheck.ts";
 import * as ProviderEventIngestor from "./ProviderEventIngestor.ts";
 import {
   withCheckpointRestoreReservation,
@@ -102,11 +103,14 @@ const normalize = (target: string) => {
   }
   return `/${parts.join("/")}`;
 };
-const layerWorktreeLocation = (worktreesDir = managedWorktreesDir) =>
+const layerWorktreeLocation = (
+  worktreesDir = managedWorktreesDir,
+  settings?: Parameters<typeof ServerSettings.layerTest>[0],
+) =>
   Layer.mergeAll(
     Path.layer,
     Layer.mock(ServerConfig.ServerConfig)({ worktreesDir } as ServerConfig.ServerConfig["Service"]),
-    ServerSettings.layerTest(),
+    ServerSettings.layerTest(settings),
   );
 
 function startWithMissingWorktree(
@@ -483,6 +487,9 @@ function makeLocalCommandHarness(input: {
   readonly canForkWhileSourceRunning?: boolean;
   readonly exposesNativeTurnId?: boolean;
   readonly goalDriver?: "opencode" | "antigravity";
+  readonly driver?: "claudeAgent" | "codex";
+  readonly settings?: Parameters<typeof ServerSettings.layerTest>[0];
+  readonly assignedLeaf?: boolean;
   readonly worktreePath?: string;
   readonly worktreesDir?: string;
   readonly workspaceRoot?: string;
@@ -493,6 +500,7 @@ function makeLocalCommandHarness(input: {
   readonly previousNativeSession?: boolean;
   readonly previousMessages?: ReadonlyArray<string>;
   readonly createdBy?: "agent" | "system";
+  readonly creationSource?: "mobile" | "server";
   readonly scheduledTaskId?: ScheduledTaskId;
   readonly logoutFailure?: string;
   readonly openFailure?: unknown;
@@ -569,7 +577,8 @@ function makeLocalCommandHarness(input: {
   const providerThread: OrchestrationV2ThreadProjection["providerThreads"][number] = {
     id: providerThreadId,
     driver: ProviderDriverKind.make(
-      input.nativeGoals === undefined ? "codex" : (input.goalDriver ?? "opencode"),
+      input.driver ??
+        (input.nativeGoals === undefined ? "codex" : (input.goalDriver ?? "opencode")),
     ),
     providerInstanceId: newInstanceId,
     providerSessionId: input.missingProviderSession === true ? null : providerSessionId,
@@ -595,7 +604,7 @@ function makeLocalCommandHarness(input: {
     attachments: [],
     streaming: false,
     createdBy: input.createdBy ?? "user",
-    creationSource: input.createdBy === undefined ? "web" : "mcp",
+    creationSource: input.creationSource ?? (input.createdBy === undefined ? "web" : "mcp"),
     ...(input.scheduledTaskId === undefined ? {} : { scheduledTaskId: input.scheduledTaskId }),
     createdAt: now,
     updatedAt: now,
@@ -1321,6 +1330,7 @@ function makeLocalCommandHarness(input: {
       Effect.succeed({
         cwd: thread.worktreePath ?? "/tmp/native-account-command",
         runtimeMode: thread.runtimeMode,
+        ...(input.assignedLeaf === true ? { assignedLeaf: true } : {}),
       } as never),
   );
   const createWorktree = vi.fn<GitWorkflow.GitWorkflowService["Service"]["createWorktree"]>(() =>
@@ -1431,7 +1441,7 @@ function makeLocalCommandHarness(input: {
               };
             }),
         }),
-        layerWorktreeLocation(input.worktreesDir),
+        layerWorktreeLocation(input.worktreesDir, input.settings),
         layerNoTaskFolders,
         input.fileSystem === undefined
           ? FileSystem.layerNoop({ exists: () => Effect.succeed(true) })
@@ -2419,6 +2429,83 @@ it("finds abandoned turns in a long history reading each record a bounded number
   const records = runs.length + attempts.length + providerTurns.length;
   expect(reads).toBeLessThanOrEqual(4 * records);
 });
+
+/** A chat of the user's own with Claude, past its first turn. */
+const claudeChat = (input: Partial<Parameters<typeof makeLocalCommandHarness>[0]> = {}) => {
+  const harness = makeLocalCommandHarness({
+    text: "Write the report",
+    driver: "claudeAgent",
+    sideChat: { contextRun: "delivered" },
+    ...input,
+  });
+  const projection = harness.projection();
+  const { sideChat: _, ...lineage } = projection.thread.lineage;
+  harness.setProjection({ ...projection, thread: { ...projection.thread, lineage } });
+  harness.tryHandlePromptCommand.mockReturnValue(Effect.succeed(false));
+  return harness;
+};
+
+effectIt.effect.each([{ from: "web" }, { from: "mobile" }] as const)(
+  "asks Claude ahead of the user's words from $from whether another model should take part",
+  ({ from }) =>
+    Effect.gen(function* () {
+      const harness = claudeChat(from === "mobile" ? { creationSource: from } : {});
+      yield* harness.start;
+      const [turn] = harness.startTurn.mock.calls[0]!;
+      expect(turn.message.text).toBe(withInlineContext(COLLABORATION_CHECK, "Write the report"));
+      // Claude reads skill mentions only from what follows this length.
+      expect(turn.message.text.slice(turn.inlineContextLength)).toBe("Write the report");
+      // The chat itself keeps the user's words.
+      expect(harness.projection().messages.at(-1)?.text).toBe("Write the report");
+    }),
+);
+
+effectIt.effect.each<{
+  readonly name: string;
+  readonly sideChat?: true;
+  readonly input: Partial<Parameters<typeof makeLocalCommandHarness>[0]>;
+}>([
+  { name: "a chat with another provider", input: { driver: "codex" } },
+  { name: "a side question", sideChat: true, input: {} },
+  { name: "an assigned peer", input: { assignedLeaf: true } },
+  { name: "a message from an agent", input: { createdBy: "agent" } },
+  { name: "a message T3 writes for the user", input: { creationSource: "server" } },
+  { name: "a scheduled task", input: { scheduledTaskId: ScheduledTaskId.make("nightly") } },
+  { name: "a slash command", input: { text: "/review the plan" } },
+  { name: "a goal", input: { text: "/goal all tests pass" } },
+  {
+    name: "the switch being off",
+    input: { settings: { collaboration: { remindClaudeAtStart: false } } },
+  },
+])("does not ask it for $name", ({ sideChat, input }) =>
+  Effect.gen(function* () {
+    const harness = claudeChat(input);
+    if (sideChat) {
+      const projection = harness.projection();
+      harness.setProjection({
+        ...projection,
+        thread: {
+          ...projection.thread,
+          lineage: { ...projection.thread.lineage, sideChat: true },
+        },
+      });
+    }
+    yield* harness.start;
+    expect(harness.startTurn).toHaveBeenCalledTimes(1);
+    expect(harness.startTurn.mock.calls[0]?.[0].message.text).not.toContain(COLLABORATION_CHECK);
+  }),
+);
+
+effectIt.effect("continues a stopped Claude turn natively, without the question", () =>
+  Effect.gen(function* () {
+    const harness = claudeChat({ text: "", manualContinuation: true });
+    yield* harness.start;
+    expect(harness.startTurn).toHaveBeenCalledTimes(1);
+    const [turn] = harness.startTurn.mock.calls[0]!;
+    expect(turn.resume).toBe(true);
+    expect(turn.message.text).toBe("");
+  }),
+);
 
 effectIt.effect("sends new steering text when restarting a manual continuation", () =>
   Effect.gen(function* () {

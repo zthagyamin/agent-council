@@ -132,7 +132,7 @@ import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import { isSnoozed } from "../orchestration-v2/ThreadSettlementService.ts";
 import { userFacingDispatchErrorMessage } from "../orchestration-v2/UserFacingErrors.ts";
 import { DeliveryIntent, ExpectedRevision } from "../orchestration-v2/Delivery.ts";
-import { verifiedPeerReply, WAIT_REPLY_MAX_CHARS } from "./peerWaitReply.ts";
+import { PEER_UNDELIVERED, verifiedPeerReply, WAIT_REPLY_MAX_CHARS } from "./peerWaitReply.ts";
 import { deliveryWorkstream } from "@t3tools/contracts";
 import { deliveryRequest, parallelDeliveryKey } from "./deliveryRequest.ts";
 import * as ProjectService from "../project/ProjectService.ts";
@@ -4224,8 +4224,22 @@ const make = Effect.gen(function* () {
         result.threadId === input.threadId
           ? input.runId
           : others.find((o) => o.threadId === result.threadId)?.runId;
+      const answeringRun = result.resultRun ?? result.run;
+      const answerState =
+        !result.timedOut &&
+        !result.pendingApproval &&
+        answeringRun !== null &&
+        runOutcome(answeringRun) === "completed" &&
+        result.threadId.startsWith("mcp:launch:") &&
+        !target.thread.forkedFrom
+          ? yield* threadManagement
+              .getRunAnswerState(result.threadId, answeringRun.id)
+              .pipe(Effect.orElseSucceed(() => undefined))
+          : undefined;
+      const undelivered = answerState?.unanswered === true && answeringRun?.output === undefined;
       let peerReply: OrchestratorMcpThreadWaitResult["peerReply"];
       if (
+        !undelivered &&
         scope.thread &&
         !scope.thread.assignedPeer &&
         !scope.thread.subagent &&
@@ -4268,11 +4282,13 @@ const make = Effect.gen(function* () {
           );
       }
       return {
+        ...(undelivered ? { undelivered: PEER_UNDELIVERED } : {}),
         ...(peerReply ? { peerReply } : {}),
         threadId: result.threadId,
         runId: result.run?.id ?? null,
         status,
         timedOut: result.timedOut,
+        ...(answerState === undefined ? {} : { toolCalls: answerState.toolCalls }),
         ...(result.pendingApproval ? { pendingApproval: result.pendingApproval } : {}),
         ...(wakesCaller ? { next: ORCHESTRATOR_MCP_RUNNING_TASK_NEXT } : {}),
         ...(result.resultRun === undefined

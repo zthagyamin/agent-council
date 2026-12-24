@@ -906,6 +906,28 @@ describe("serverSettings helpers", () => {
   });
 });
 
+describe("collaboration switches", () => {
+  it("start on, also for a settings file from before them", () => {
+    const on = { remindClaudeAtStart: true, resumeRefusedPeers: true };
+    expect(decodeServerSettings({}).collaboration).toEqual(on);
+    expect(decodeServerSettings({ collaboration: {} }).collaboration).toEqual(on);
+  });
+
+  it("turn off one at a time", () => {
+    const current = decodeServerSettings({ collaboration: { resumeRefusedPeers: false } });
+    expect(current.collaboration).toEqual({
+      remindClaudeAtStart: true,
+      resumeRefusedPeers: false,
+    });
+    expect(
+      applyServerSettingsPatch(
+        current,
+        decodeServerSettingsPatch({ collaboration: { remindClaudeAtStart: false } }),
+      ).collaboration,
+    ).toEqual({ remindClaudeAtStart: false, resumeRefusedPeers: false });
+  });
+});
+
 describe("worktreesDirectory", () => {
   it("remembers previous custom locations so their worktrees stay managed", () => {
     const first = applyServerSettingsPatch(DEFAULT_SERVER_SETTINGS, { worktreesDirectory: "/a" });

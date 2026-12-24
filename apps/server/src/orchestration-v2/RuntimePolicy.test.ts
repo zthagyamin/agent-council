@@ -99,9 +99,10 @@ const layerWorkspaceFoldersTest = Layer.mock(WorkspaceFolders.WorkspaceFolders)(
 const layerWithPolicy = (
   policy?: ManagedPolicySummary,
   layerWorkspaceFolders: Layer.Layer<WorkspaceFolders.WorkspaceFolders> = layerWorkspaceFoldersTest,
+  settings: Parameters<typeof ServerSettings.layerTest>[0] = {},
 ) =>
   RuntimePolicy.layerFromProjectStore.pipe(
-    Layer.provide(ServerSettings.layerTest({}, policy)),
+    Layer.provide(ServerSettings.layerTest(settings, policy)),
     Layer.provide(layerWorkspaceFolders),
     Layer.provide(
       Layer.succeed(ProviderInstanceRegistry.ProviderInstanceRegistry, {
@@ -268,6 +269,8 @@ it.layer(layerTest)("RuntimePolicyV2", (it) => {
         modelSelection,
       });
       assert.equal(byFlag.advisoryReadOnly, true);
+      // Set only by its switch, so the policy of every other thread stays as it was.
+      assert.notProperty(byFlag, "resumeAfterRefusal");
 
       const agentExperiment = yield* policy.resolve({
         thread: {
@@ -398,3 +401,26 @@ it.layer(
     }),
   );
 });
+
+it.layer(layerWithPolicy(undefined, undefined, { collaboration: { resumeRefusedPeers: false } }))(
+  "RuntimePolicyV2 with refused peers left stopped",
+  (it) => {
+    it.effect("says so only for the read-only peers it concerns", () =>
+      Effect.gen(function* () {
+        const policy = yield* RuntimePolicy.RuntimePolicyV2;
+        const thread = makeThread({
+          now: yield* DateTime.now,
+          worktreePath: null,
+          runtimeMode: "approval-required",
+        });
+        const peer = yield* policy.resolve({
+          thread: { ...thread, createdBy: "agent", creationSource: "mcp", advisory: true },
+          modelSelection,
+        });
+        assert.equal(peer.advisoryReadOnly, true);
+        assert.equal(peer.resumeAfterRefusal, false);
+        assert.notProperty(yield* policy.resolve({ thread, modelSelection }), "resumeAfterRefusal");
+      }),
+    );
+  },
+);

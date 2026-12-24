@@ -67,6 +67,8 @@ import {
   GROK_MODEL_SELECTION,
 } from "./fixtures/shared.ts";
 import * as ProviderReplayHarness from "./ProviderReplayHarness.ts";
+import { COLLABORATION_CHECK } from "../collaborationCheck.ts";
+import { withInlineContext } from "../ContextHandoffDelivery.ts";
 import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 
@@ -3081,14 +3083,21 @@ describe("orchestration v2 provider switching", () => {
         assert.include(deliveredHistory, originalPrompt);
         assert.include(deliveredHistory, partialResponse);
         assert.include(deliveredHistory, `run-status=${status}`);
+        // Claude is asked about other models after the history and before the user's words.
+        const check = targetSelection === CLAUDE_MODEL_SELECTION ? COLLABORATION_CHECK : "";
         if (native) {
-          assert.equal(delivered.text, "Continue");
+          assert.equal(delivered.text, withInlineContext(check, "Continue"));
           assert.notInclude(deliveredHistory, '"text":"Continue"');
           assert.include(deliveredHistory, '"role":"assistant"');
           assert.include(deliveredHistory, '"role":"user"');
           assert.equal(handoff?.delivery?.status, "injected");
         } else {
-          assert.include(delivered.text, "User message:\nContinue");
+          const [history, request, ...rest] = delivered.text.split(
+            check === "" ? "\n\nUser message:\n" : `\n\n${check}\n\nUser message:\n`,
+          );
+          assert.include(history, originalPrompt);
+          assert.equal(request, "Continue");
+          assert.deepEqual(rest, []);
           assert.equal(handoff?.delivery?.status, "inline");
         }
         assert.notInclude(deliveredHistory, "Earlier successful request.");
@@ -3122,6 +3131,7 @@ describe("orchestration v2 provider switching", () => {
               },
             },
             layerRegistry,
+            { remindClaudeAtStart: true },
           ),
         ),
       );

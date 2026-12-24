@@ -241,6 +241,27 @@ export function antigravityPermissionDisposition(
   return policy.runtimeMode === "auto" ? "ask" : disposition;
 }
 
+const READ_ONLY_PEER_ALLOWS =
+  "Reading files, web search and read commands work: Get-Content, Get-ChildItem, Select-String, rg, git log. Compute from a data file with a pipeline such as `Get-Content a.csv | ConvertFrom-Csv | Measure-Object -Property score -Average`.";
+
+/**
+ * agy ends its turn as soon as a tool call is refused, so a read-only peer that tries a script
+ * would stop without an answer. `antigravityPermissionDisposition` decides what is refused.
+ */
+export const antigravityAutomaticRefusals = (policy: AcpRuntimePolicy) =>
+  policy.advisoryReadOnly === true
+    ? {
+        limits: `<read_only_assignment>
+T3 Code enforces read-only access here. ${READ_ONLY_PEER_ALLOWS} Python, other scripts, calculators and anything that writes are refused, and a refused call ends your turn before you can answer, so do not try them.
+</read_only_assignment>`,
+        ...(policy.resumeAfterRefusal === false
+          ? {}
+          : {
+              followUp: `T3 Code refused that call and will refuse it again: this assignment is read-only. ${READ_ONLY_PEER_ALLOWS} Carry on with these and finish the assignment. End with your complete answer in full, even if you already wrote part of it, and say what you could not check.`,
+            }),
+      }
+    : undefined;
+
 /** The runtime mode an Antigravity session mode grants; the inverse of `antigravityPermissionMode`. */
 export function antigravityRuntimeModeForSessionMode(modeId: string): RuntimeMode | undefined {
   switch (modeId) {
