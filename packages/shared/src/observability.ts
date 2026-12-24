@@ -183,6 +183,7 @@ export interface TraceSink {
 export interface LocalFileTracerOptions extends TraceSinkOptions {
   readonly delegate?: Tracer.Tracer;
   readonly sink?: TraceSink;
+  readonly shouldRecordSpan?: (record: EffectTraceRecord) => boolean;
 }
 
 type OtlpSpan = OtlpTracer.ScopeSpan["spans"][number];
@@ -597,14 +598,17 @@ class LocalFileSpan implements Tracer.Span {
   events: Array<[name: string, startTime: bigint, attributes: Record<string, unknown>]>;
   private readonly delegate: Tracer.Span;
   private readonly push: (record: EffectTraceRecord) => void;
+  private readonly shouldRecordSpan: ((record: EffectTraceRecord) => boolean) | undefined;
 
   constructor(
     options: Parameters<Tracer.Tracer["span"]>[0],
     delegate: Tracer.Span,
     push: (record: EffectTraceRecord) => void,
+    shouldRecordSpan?: (record: EffectTraceRecord) => boolean,
   ) {
     this.delegate = delegate;
     this.push = push;
+    this.shouldRecordSpan = shouldRecordSpan;
     this.name = delegate.name;
     this.spanId = delegate.spanId;
     this.traceId = delegate.traceId;
@@ -633,7 +637,10 @@ class LocalFileSpan implements Tracer.Span {
     this.delegate.end(endTime, redactExitCredentials(traceExit));
 
     if (this.sampled) {
-      this.push(spanToTraceRecord(this));
+      const record = spanToTraceRecord(this);
+      if (this.shouldRecordSpan === undefined || this.shouldRecordSpan(record)) {
+        this.push(record);
+      }
     }
   }
 
@@ -683,7 +690,12 @@ export const makeLocalFileTracer = Effect.fn("makeLocalFileTracer")(function* (
 
   return Tracer.make({
     span(spanOptions) {
-      return new LocalFileSpan(spanOptions, delegate.span(spanOptions), sink.push);
+      return new LocalFileSpan(
+        spanOptions,
+        delegate.span(spanOptions),
+        sink.push,
+        options.shouldRecordSpan,
+      );
     },
     ...(delegate.context ? { context: delegate.context } : {}),
   });

@@ -20,6 +20,7 @@ import {
   commandIndicatesFailure,
   compactDynamicToolOutput,
   omitToolOutputImageData,
+  toolOutputImageBlocks,
   toolOutputImages,
 } from "@t3tools/shared/toolOutput";
 
@@ -28,6 +29,11 @@ const MAX_WIRE_CHECKPOINT_FILES = 200;
 const MAX_DETAIL_STRING_BYTES = 32_768;
 const MAX_DYNAMIC_VALUE_BYTES = 16_384;
 const MAX_ON_DEMAND_BYTES = 256 * 1024;
+export const MAX_STORED_COMMAND_INPUT_BYTES = 64 * 1024;
+export const MAX_STORED_COMMAND_OUTPUT_BYTES = 128 * 1024;
+export const MAX_STORED_DYNAMIC_TOOL_BYTES = 128 * 1024;
+export const MAX_STORED_SUBAGENT_TEXT_BYTES = 128 * 1024;
+const MAX_STORAGE_NESTED_DEPTH = 16;
 const TRUNCATION_MARKER = "\n… output truncated for transport";
 const TRUNCATION_MARKER_BYTES = Buffer.byteLength(TRUNCATION_MARKER, "utf8");
 
@@ -51,6 +57,202 @@ function truncateDetail(
   return `${prefix}${TRUNCATION_MARKER}`;
 }
 
+/** Keep opening context and final tail (exceeding CommandOutputHub's 64 KB viewport) within maxBytes. */
+function truncateHeadTail(
+  value: string | undefined,
+  maxBytes: number,
+  headRatio = 0.25,
+): string | undefined {
+  if (value === undefined) return undefined;
+  const totalBytes = Buffer.byteLength(value, "utf8");
+  if (totalBytes <= maxBytes) return value;
+  const placeholder = `\n… [${totalBytes} bytes omitted for storage] …\n`;
+  const maxMarkerBytes = Buffer.byteLength(placeholder, "utf8");
+  if (maxBytes <= maxMarkerBytes + 32) {
+    return truncateDetail(value, maxBytes);
+  }
+  const contentBudget = maxBytes - maxMarkerBytes;
+  const headBudget = Math.floor(contentBudget * headRatio);
+  const tailBudget = contentBudget - headBudget;
+  const head = Buffer.from(value.slice(0, headBudget), "utf8")
+    .subarray(0, headBudget)
+    .toString("utf8")
+    .replace(/\uFFFD$/u, "");
+  const tailSlice = value.slice(Math.max(0, value.length - tailBudget));
+  const tailBuf = Buffer.from(tailSlice, "utf8");
+  const tail = (
+    tailBuf.length <= tailBudget ? tailBuf : tailBuf.subarray(tailBuf.length - tailBudget)
+  )
+    .toString("utf8")
+    .replace(/^\uFFFD+/u, "");
+  const keptBytes = Buffer.byteLength(head, "utf8") + Buffer.byteLength(tail, "utf8");
+  const omittedBytes = Math.max(0, totalBytes - keptBytes);
+  const marker = `\n… [${omittedBytes} bytes omitted for storage] …\n`;
+  return `${head}${marker}${tail}`;
+}
+
+function truncateHeadTailForJsonStorage(value: string, maxJsonBytes: number): string {
+  const encodedBytes = (text: string) => Buffer.byteLength(JSON.stringify(text), "utf8");
+  if (encodedBytes(value) <= maxJsonBytes) return value;
+  let budget = Math.max(64, maxJsonBytes - 2);
+  let candidate = truncateHeadTail(value, budget) ?? "";
+  while (encodedBytes(candidate) > maxJsonBytes && budget > 128) {
+    const excessRatio = maxJsonBytes / encodedBytes(candidate);
+    budget = Math.max(128, Math.floor(budget * excessRatio * 0.95));
+    candidate = truncateHeadTail(value, budget) ?? "";
+  }
+  return candidate;
+}
+
+function boundNestedStringsForStorage(
+  value: unknown,
+  preservedObjects: ReadonlySet<unknown>,
+  maxStringBytes: number,
+  depth: number,
+  sharedBudget?: { remainingBytes: number },
+): unknown {
+  if (depth > MAX_STORAGE_NESTED_DEPTH || value === null || value === undefined) {
+    return value;
+  }
+  if (typeof value === "string") {
+    const effectiveMax =
+      sharedBudget === undefined
+        ? maxStringBytes
+        : Math.min(maxStringBytes, Math.max(256, sharedBudget.remainingBytes));
+    const bounded = truncateHeadTail(value, effectiveMax) ?? "";
+    if (sharedBudget !== undefined) {
+      sharedBudget.remainingBytes = Math.max(
+        0,
+        sharedBudget.remainingBytes - Buffer.byteLength(bounded, "utf8"),
+      );
+    }
+    return bounded;
+  }
+  if (typeof value !== "object") return value;
+  if (preservedObjects.has(value)) return value;
+  if (Array.isArray(value)) {
+    let next: Array<unknown> | undefined;
+    for (let index = 0; index < value.length; index += 1) {
+      const entry = value[index];
+      const bounded = boundNestedStringsForStorage(
+        entry,
+        preservedObjects,
+        maxStringBytes,
+        depth + 1,
+        sharedBudget,
+      );
+      if (bounded !== entry) {
+        next ??= value.slice();
+        next[index] = bounded;
+      }
+    }
+    return next ?? value;
+  }
+  const record = value as Record<string, unknown>;
+  let next: Record<string, unknown> | undefined;
+  for (const key in record) {
+    if (!Object.hasOwn(record, key)) continue;
+    const entry = record[key];
+    const bounded = boundNestedStringsForStorage(
+      entry,
+      preservedObjects,
+      maxStringBytes,
+      depth + 1,
+      sharedBudget,
+    );
+    if (bounded !== entry) {
+      next ??= { ...record };
+      next[key] = bounded;
+    }
+  }
+  return next ?? value;
+}
+
+function boundDynamicToolValueForStorage(
+  value: unknown,
+  maxBytes: number,
+  preserveServedImages: boolean,
+): unknown {
+  if (
+    value === undefined ||
+    value === null ||
+    typeof value === "boolean" ||
+    typeof value === "number"
+  ) {
+    return value;
+  }
+  if (typeof value === "string") {
+    return truncateHeadTailForJsonStorage(value, maxBytes);
+  }
+  if (
+    preserveServedImages &&
+    typeof value === "object" &&
+    "result" in value &&
+    MCP_APP_OUTPUT_KEY in value
+  ) {
+    const record = value as Record<string, unknown>;
+    const app = readMcpAppReference(record[MCP_APP_OUTPUT_KEY]);
+    if (app !== undefined) {
+      // Preserve MCP App CallToolResult intact up to MAX_ON_DEMAND_BYTES (matching boundToolOutput).
+      if (boundDynamicValue(record.result) === record.result) {
+        return value;
+      }
+      return {
+        ...record,
+        result: boundToolResult(record.result),
+      };
+    }
+  }
+  const servedImages = preserveServedImages ? toolOutputImageBlocks(value) : [];
+  if (servedImages.length > 0) {
+    const sharedBudget = { remainingBytes: maxBytes };
+    return boundNestedStringsForStorage(
+      value,
+      new Set<unknown>(servedImages),
+      maxBytes,
+      0,
+      sharedBudget,
+    );
+  }
+  let serialized: string;
+  try {
+    serialized = JSON.stringify(value) ?? String(value);
+  } catch {
+    return "Unserializable tool value";
+  }
+  if (Buffer.byteLength(serialized, "utf8") <= maxBytes) {
+    return value;
+  }
+  const withBoundedStrings = boundNestedStringsForStorage(
+    value,
+    new Set(),
+    Math.floor(maxBytes / 2),
+    0,
+  );
+  if (withBoundedStrings !== value) {
+    try {
+      const reserialized = JSON.stringify(withBoundedStrings) ?? "";
+      if (Buffer.byteLength(reserialized, "utf8") <= maxBytes) {
+        return withBoundedStrings;
+      }
+      serialized = reserialized;
+    } catch {
+      // Fall through to bounded serialized text below.
+    }
+  }
+  const compactMeta = preserveServedImages ? compactDynamicToolOutput(value) : undefined;
+  if (compactMeta !== undefined) {
+    const metaBytes = Buffer.byteLength(JSON.stringify(compactMeta), "utf8");
+    const textBudget = Math.max(256, maxBytes - metaBytes - 64);
+    return {
+      ...compactMeta,
+      truncated: true,
+      output: truncateHeadTailForJsonStorage(serialized, textBudget),
+    };
+  }
+  return truncateHeadTailForJsonStorage(serialized, maxBytes);
+}
+
 /** Bound stored diffs to the client wire limit to avoid retaining invisible data in SQLite and heap. */
 export function boundFileChangeForStorage(item: OrchestrationV2TurnItem): OrchestrationV2TurnItem {
   if (item.type !== "file_change") return item;
@@ -64,6 +266,67 @@ export function boundFileChangeForStorage(item: OrchestrationV2TurnItem): Orches
   return bounded.diffStr === diffStr && bounded.oldStr === oldStr && bounded.newStr === newStr
     ? item
     : bounded;
+}
+
+/** Bound oversized turn item payloads before persisting to orchestration_events and SQLite projections. */
+export function boundTurnItemForStorage(item: OrchestrationV2TurnItem): OrchestrationV2TurnItem {
+  switch (item.type) {
+    case "file_change":
+      return boundFileChangeForStorage(item);
+    case "command_execution": {
+      const input = truncateDetail(item.input, MAX_STORED_COMMAND_INPUT_BYTES) ?? "";
+      const output = truncateHeadTail(item.output, MAX_STORED_COMMAND_OUTPUT_BYTES);
+      const outputChanged = output !== item.output;
+      const shouldFreezeFailureFlag =
+        outputChanged && item.exitCode === undefined && item.outputIndicatesFailure === undefined;
+      if (input === item.input && !outputChanged && !shouldFreezeFailureFlag) {
+        return item;
+      }
+      return {
+        ...item,
+        input,
+        ...(output === undefined ? {} : { output }),
+        ...(shouldFreezeFailureFlag ? { outputIndicatesFailure: commandIndicatesFailure(item) } : {}),
+      };
+    }
+    case "dynamic_tool": {
+      const input = boundDynamicToolValueForStorage(
+        item.input,
+        MAX_STORED_DYNAMIC_TOOL_BYTES,
+        false,
+      );
+      const output = boundDynamicToolValueForStorage(
+        item.output,
+        MAX_STORED_DYNAMIC_TOOL_BYTES,
+        true,
+      );
+      return input === item.input && output === item.output
+        ? item
+        : {
+            ...item,
+            input,
+            ...(output === undefined ? {} : { output }),
+          };
+    }
+    case "subagent": {
+      const prompt = truncateDetail(item.prompt, MAX_STORED_COMMAND_INPUT_BYTES) ?? "";
+      const progress = truncateHeadTail(item.progress, MAX_STORED_COMMAND_INPUT_BYTES);
+      const result =
+        item.result === null
+          ? null
+          : (truncateHeadTail(item.result, MAX_STORED_SUBAGENT_TEXT_BYTES) ?? null);
+      return prompt === item.prompt && progress === item.progress && result === item.result
+        ? item
+        : {
+            ...item,
+            prompt,
+            ...(progress === undefined ? {} : { progress }),
+            result,
+          };
+    }
+    default:
+      return item;
+  }
 }
 
 function summarizeDynamicValue(value: unknown): unknown {
@@ -164,7 +427,7 @@ export function projectTurnItemForWire(item: OrchestrationV2TurnItem): Orchestra
       return projected;
     }
     case "command_execution": {
-      const { output, ...projected } = item;
+      const { output, outputIndicatesFailure: _storedFailure, ...projected } = item;
       // A successful search can print "ENOENT" or "exit code 2", so output text
       // decides only when the provider reported no exit code.
       const failed = commandIndicatesFailure(item);

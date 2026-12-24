@@ -656,3 +656,49 @@ describe("OtlpHeadersFromString", () => {
     expect(() => decode(input)).toThrow();
   });
 });
+
+describe("makeLocalFileTracer shouldRecordSpan filter", () => {
+  it.effect("drops spans rejected by shouldRecordSpan while still forwarding to delegate", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const dir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-trace-filter-" });
+      const tracePath = path.join(dir, "filtered.trace.ndjson");
+      const delegateEnded: Array<string> = [];
+      const delegate = Tracer.make({
+        span: (options) => {
+          const native = new Tracer.NativeSpan(options);
+          const originalEnd = native.end.bind(native);
+          native.end = (endTime, exit) => {
+            delegateEnded.push(native.name);
+            originalEnd(endTime, exit);
+          };
+          return native;
+        },
+      });
+      const sink = yield* makeTraceSink({
+        filePath: tracePath,
+        maxBytes: 1024 * 1024,
+        maxFiles: 2,
+        batchWindowMs: 10_000,
+      });
+      const tracer = yield* makeLocalFileTracer({
+        filePath: tracePath,
+        maxBytes: 1024 * 1024,
+        maxFiles: 2,
+        batchWindowMs: 10_000,
+        sink,
+        delegate,
+        shouldRecordSpan: (record) => record.name !== "sqlite",
+      });
+      yield* Effect.withSpan("sqlite")(Effect.void).pipe(
+        Effect.andThen(Effect.withSpan("kept.work")(Effect.void)),
+        Effect.provideService(Tracer.Tracer, tracer),
+      );
+      yield* sink.flush;
+      const records = yield* readTraceRecords(tracePath);
+      expect(records.map((r) => r.name)).toEqual(["kept.work"]);
+      expect(delegateEnded).toEqual(["sqlite", "kept.work"]);
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+});

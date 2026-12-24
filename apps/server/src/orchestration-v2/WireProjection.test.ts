@@ -26,6 +26,9 @@ import * as Schema from "effect/Schema";
 
 import { coalesceLiveUpdatedEvents } from "./ThreadLiveEventCoalescer.ts";
 import {
+  boundTurnItemForStorage,
+  MAX_STORED_COMMAND_OUTPUT_BYTES,
+  MAX_STORED_DYNAMIC_TOOL_BYTES,
   makeLiveBodyDeduper,
   projectTurnItemForWire,
   projectTurnItemForDetail,
@@ -34,6 +37,7 @@ import {
 } from "./WireProjection.ts";
 import { threadShellFromProjection } from "./ProjectionStore.ts";
 import { MAX_TOOL_OUTPUT_IMAGES, toolOutputImages } from "@t3tools/shared/toolOutput";
+import { MCP_APP_OUTPUT_KEY } from "@t3tools/shared/mcpApp";
 
 const decodeTurnItem = Schema.decodeUnknownSync(OrchestrationV2TurnItem);
 const encodeTurnItemJson = Schema.encodeSync(OrchestrationV2TurnItemJson);
@@ -531,5 +535,114 @@ describe("live body deduper", () => {
   it("ships a reply whole when its message arrives after it", () => {
     const first = reply(1, "a");
     expect([first, message(2, "a")].map(makeLiveBodyDeduper())[0]).toBe(first);
+  });
+});
+
+describe("boundTurnItemForStorage", () => {
+  it("caps multi-megabyte command_execution output while preserving head, tail, and failure detection", () => {
+    const headMarker = "HEAD_MARKER_START\nError: ENOENT: missing fixture\n";
+    const middleBody = `\n${"a".repeat(200_000)}\n${"b".repeat(200_000)}\n`;
+    const tailMarker = `\n${"t".repeat(70_000)}\nTAIL_MARKER_END`;
+    const item = {
+      ...base,
+      type: "command_execution" as const,
+      input: "python run_eval.py",
+      output: `${headMarker}${middleBody}${tailMarker}`,
+    } satisfies OrchestrationV2TurnItem;
+
+    const bounded = boundTurnItemForStorage(item);
+    expect(bounded.type).toBe("command_execution");
+    if (bounded.type !== "command_execution") return;
+    expect(Buffer.byteLength(bounded.output ?? "", "utf8")).toBeLessThanOrEqual(
+      MAX_STORED_COMMAND_OUTPUT_BYTES,
+    );
+    expect(bounded.output).toContain("HEAD_MARKER_START");
+    expect(bounded.output).toContain("TAIL_MARKER_END");
+    expect(bounded.output).toContain("omitted for storage");
+    expect(bounded.outputIndicatesFailure).toBe(true);
+    // Idempotent on second call.
+    expect(boundTurnItemForStorage(bounded)).toBe(bounded);
+  });
+
+  it("does not turn large successful Chinese command output without exitCode into a failure", () => {
+    const item = {
+      ...base,
+      type: "command_execution" as const,
+      input: "python analyze.py",
+      output: `${"测".repeat(60_000)}\nENOENT handled, all ok\n${"测".repeat(30_000)}`,
+    } satisfies OrchestrationV2TurnItem;
+
+    const bounded = boundTurnItemForStorage(item);
+    const wire = projectTurnItemForWire(bounded);
+    expect(wire.type).toBe("command_execution");
+    if (wire.type !== "command_execution") return;
+    expect(wire.outputIndicatesFailure).toBeUndefined();
+  });
+
+  it("preserves MCP App CallToolResult intact up to 256 KiB and bounds giant non-app dynamic_tool payloads", () => {
+    const mcpAppResult = {
+      structuredContent: {
+        rows: Array.from({ length: 3_000 }, (_, i) => ({ id: i, value: "row-value-payload-1234567890" })),
+      },
+      content: [{ type: "text", text: "ok" }],
+    };
+    const appItem = {
+      ...base,
+      type: "dynamic_tool" as const,
+      input: { chart: "metrics" },
+      output: {
+        [MCP_APP_OUTPUT_KEY]: {
+          attachmentId: "att-chart-1",
+          server: "t3-code",
+          tool: "chart_render",
+          resourceUri: "ui://t3/chart",
+        },
+        result: mcpAppResult,
+      },
+    } satisfies OrchestrationV2TurnItem;
+    const boundedApp = boundTurnItemForStorage(appItem);
+    expect(boundedApp).toBe(appItem);
+
+    const tinyPng = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    const hugeText = `FIRST_LINE\n${"z".repeat(300_000)}\nLAST_LINE`;
+    const withImage = {
+      ...base,
+      type: "dynamic_tool" as const,
+      input: { query: "q".repeat(200_000) },
+      output: [
+        { type: "text", text: hugeText },
+        { type: "text", text: "y".repeat(200_000) },
+        { type: "image", mimeType: "image/png", data: tinyPng },
+      ],
+    } satisfies OrchestrationV2TurnItem;
+
+    const boundedImage = boundTurnItemForStorage(withImage);
+    expect(boundedImage.type).toBe("dynamic_tool");
+    if (boundedImage.type !== "dynamic_tool") return;
+    expect(Buffer.byteLength(JSON.stringify(boundedImage.input), "utf8")).toBeLessThanOrEqual(
+      MAX_STORED_DYNAMIC_TOOL_BYTES,
+    );
+    expect(Array.isArray(boundedImage.output)).toBe(true);
+    const blocks = boundedImage.output as ReadonlyArray<Record<string, unknown>>;
+    expect(blocks[2]).toEqual({ type: "image", mimeType: "image/png", data: tinyPng });
+    expect(
+      Buffer.byteLength(String(blocks[0]?.text ?? ""), "utf8") +
+        Buffer.byteLength(String(blocks[1]?.text ?? ""), "utf8"),
+    ).toBeLessThanOrEqual(MAX_STORED_DYNAMIC_TOOL_BYTES + 512);
+    expect(String(blocks[0]?.text)).toContain("FIRST_LINE");
+    expect(String(blocks[0]?.text)).toContain("LAST_LINE");
+
+    const hugeArray = {
+      ...base,
+      type: "dynamic_tool" as const,
+      input: { ok: true },
+      output: Array.from({ length: 10_000 }, (_, i) => ({ row: i, text: "x".repeat(40) })),
+    } satisfies OrchestrationV2TurnItem;
+    const boundedArray = boundTurnItemForStorage(hugeArray);
+    expect(boundedArray.type).toBe("dynamic_tool");
+    if (boundedArray.type !== "dynamic_tool") return;
+    expect(Buffer.byteLength(JSON.stringify(boundedArray.output), "utf8")).toBeLessThanOrEqual(
+      MAX_STORED_DYNAMIC_TOOL_BYTES,
+    );
   });
 });

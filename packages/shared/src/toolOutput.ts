@@ -311,9 +311,9 @@ export function commandIndicatesFailure(command: {
   readonly output?: string | undefined;
 }): boolean {
   if (command.exitCode !== undefined) return command.exitCode !== 0;
+  if (command.outputIndicatesFailure !== undefined) return command.outputIndicatesFailure;
   return (
-    command.outputIndicatesFailure === true ||
-    (command.output !== undefined && toolOutputIndicatesFailure(command.output.slice(0, 32_768)))
+    command.output !== undefined && toolOutputIndicatesFailure(command.output.slice(0, 32_768))
   );
 }
 

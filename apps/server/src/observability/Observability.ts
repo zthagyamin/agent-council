@@ -1,6 +1,10 @@
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as HttpObservability from "@t3tools/shared/httpObservability";
-import { makeLocalFileTracer, makeTraceSink } from "@t3tools/shared/observability";
+import {
+  type EffectTraceRecord,
+  makeLocalFileTracer,
+  makeTraceSink,
+} from "@t3tools/shared/observability";
 import * as SharedObservability from "@t3tools/shared/observability";
 import * as OtelEnvironment from "@t3tools/shared/otelEnvironment";
 import * as Effect from "effect/Effect";
@@ -18,6 +22,32 @@ import * as ServerLogger from "../serverLogger.ts";
 import * as BrowserTraceCollector from "./BrowserTraceCollector.ts";
 import * as HeapAttribution from "./HeapAttribution.ts";
 import * as OtlpExportFailures from "./OtlpExportFailures.ts";
+
+/** Fast successful low-level SQL/stdout spans account for ~60%+ of trace disk churn with no signal. */
+export const SERVER_TRACE_NOISE_MIN_DURATION_MS = 20;
+const SERVER_TRACE_FAST_NOISE_SPAN_NAMES: ReadonlySet<string> = new Set([
+  "sqlite",
+  "sql.transaction",
+  "BEGIN",
+  "COMMIT",
+  "SAVEPOINT",
+  "RELEASE",
+  "ROLLBACK",
+  "ServerSecretStore.get",
+  "antigravityAuthSupport.splitStdoutLines",
+  "antigravityAuthSupport.handleStdoutLine",
+]);
+
+export function shouldRecordServerTraceSpan(record: EffectTraceRecord): boolean {
+  if (
+    record.exit._tag !== "Success" ||
+    record.events.length > 0 ||
+    record.durationMs >= SERVER_TRACE_NOISE_MIN_DURATION_MS
+  ) {
+    return true;
+  }
+  return !SERVER_TRACE_FAST_NOISE_SPAN_NAMES.has(record.name);
+}
 
 export const layer = Layer.unwrap(
   Effect.gen(function* () {
@@ -70,6 +100,7 @@ export const layer = Layer.unwrap(
           maxFiles: config.traceMaxFiles,
           batchWindowMs: config.traceBatchWindowMs,
           sink,
+          shouldRecordSpan: shouldRecordServerTraceSpan,
           ...(delegate ? { delegate } : {}),
         });
 
