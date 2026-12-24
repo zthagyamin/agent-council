@@ -16,6 +16,7 @@ import {
   ProjectId,
   ThreadId,
   type ScopedThreadRef,
+  RunId,
 } from "@t3tools/contracts";
 import { isMacPlatform } from "@t3tools/shared/keybindings";
 import { describe, expect, it, vi } from "vite-plus/test";
@@ -453,6 +454,7 @@ describe("project folder activity order", () => {
         <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
       </SidebarProvider>,
     );
+    await userEvent.click(screen.getByRole("button", { name: "Execution threads 5" }));
     const team = screen.getByRole("button", { name: "Team", exact: true });
     await expect.element(team).toHaveAttribute("aria-pressed", "true");
     await expect.element(screen.getByText("Stage 30")).toBeVisible();
@@ -565,6 +567,7 @@ describe("project folder activity order", () => {
         <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
       </SidebarProvider>,
     );
+    await userEvent.click(screen.getByRole("button", { name: "Execution threads 15" }));
     await expect
       .element(screen.getByRole("button", { name: "Team", exact: true }))
       .toHaveAttribute("aria-pressed", "true");
@@ -637,6 +640,8 @@ describe("project folder activity order", () => {
     );
     await using screen = await render(tree());
     const groupButton = screen.getByRole("button", { name: "Execution threads 3" });
+    await expect.element(groupButton).toHaveAttribute("aria-expanded", "false");
+    await userEvent.click(groupButton);
     await expect.element(groupButton).toHaveAttribute("aria-expanded", "true");
     const tasks = screen.getByRole("button", { name: "Tasks", exact: true });
     const roles = screen.getByRole("button", { name: "Roles", exact: true });
@@ -1199,6 +1204,96 @@ describe("project folder activity order", () => {
     expect(parentOf("Thread 1")).toHaveLength(1);
     await act(() => folder.click());
     await vi.waitFor(() => expect(parentOf("Thread 2")).toHaveLength(1));
+  });
+
+  it("keeps pinned rows on top, then live and unread ones, and shows only the open coordinator's executions", async () => {
+    using stack = new DisposableStack();
+    const previous = getClientSettings();
+    stack.defer(() => __setClientSettingsForTests(previous));
+    __setClientSettingsForTests({ ...DEFAULT_CLIENT_SETTINGS, boringSidebarEnabled: true });
+    vi.stubEnv("VITE_T3_SIDEBAR_AUTOMATIC_EXECUTION_SINCE", "2026-01-02T00:00:00Z");
+    stack.defer(() => vi.unstubAllEnvs());
+    const group = project("order");
+    const at = (hour: number) => `2026-03-10T${String(hour).padStart(2, "0")}:00:00Z`;
+    const row = (index: number, title: string, hour: number) => ({
+      ...threadShell(group.id, 500 + index),
+      title,
+      createdAt: at(hour),
+    });
+    const runtime = {
+      status: "running" as const,
+      activeRunId: null,
+      providerInstanceId: threadShell(group.id, 0).providerInstanceId,
+      providerName: "Codex",
+      lastError: null,
+      updatedAt: at(1),
+    };
+    const run = {
+      runId: RunId.make("run"),
+      status: "completed" as const,
+      requestedAt: at(1),
+      startedAt: at(1),
+      completedAt: at(8),
+      assistantMessageId: null,
+    };
+    const pinned = { ...row(0, "Pinned idle", 1), pinnedAt: at(1), pinOrderKey: "a" };
+    const pinnedBusy = {
+      ...row(1, "Pinned busy", 9),
+      pinnedAt: at(1),
+      pinOrderKey: "b",
+      runtime,
+    };
+    const waiting = { ...row(2, "Waiting on peers", 3), runtime, blockedOnThreadWait: true };
+    const unread = { ...row(3, "Unread result", 2), latestRun: run, lastVisitedAt: at(7) };
+    const idle = [4, 5, 6, 7].map((i) => row(i, `Idle ${i}`, 10 + i));
+    const worker = row(8, "Peer result", 4);
+    const peer = {
+      ...worker,
+      latestRun: run,
+      lastVisitedAt: at(7),
+      source: { ...worker.source, launchedByThreadId: pinned.id },
+    };
+    vi.mocked(useThreadRouteTarget).mockReturnValue(null);
+    vi.mocked(usePrimaryEnvironmentId).mockReturnValue(group.environmentId);
+    vi.mocked(useConnectedEnvironmentIds).mockReturnValue([group.environmentId]);
+    vi.mocked(useProjects).mockReturnValue([group]);
+    vi.mocked(useQuietThreadShells).mockReturnValue([
+      ...idle,
+      unread,
+      waiting,
+      pinnedBusy,
+      pinned,
+      peer,
+    ]);
+    const tree = () => (
+      <SidebarProvider>
+        <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+      </SidebarProvider>
+    );
+    await using screen = await render(tree());
+    const names = /Pinned idle|Pinned busy|Waiting on peers|Unread result|Idle \d|Peer result/;
+    const titles = () =>
+      [...screen.container.querySelectorAll("[data-thread-item]:not([inert])")].map(
+        (item) => item.textContent?.match(names)?.[0],
+      );
+    const alwaysShown = ["Pinned idle", "Pinned busy", "Waiting on peers", "Unread result"];
+    await vi.waitFor(() => expect(titles()).toEqual(alwaysShown));
+    // The peer's unread result lights nothing; only the user's own hidden rows are counted.
+    const header = screen.getByRole("button", { name: /^order/ });
+    await expect.element(header).toHaveTextContent("ORorder4");
+    await userEvent.click(header);
+    await vi.waitFor(() =>
+      expect(titles()).toEqual([...alwaysShown, "Idle 7", "Idle 6", "Idle 5"]),
+    );
+    expect(screen.container.querySelector('[data-testid="sidebar-execution-folder"]')).toBeNull();
+    vi.mocked(useThreadRouteTarget).mockReturnValue({
+      kind: "server",
+      threadRef: scopeThreadRef(pinned.environmentId, pinned.id),
+    });
+    await screen.rerender(tree());
+    await expect
+      .element(screen.getByRole("button", { name: "Execution threads 1" }))
+      .toHaveAttribute("aria-expanded", "false");
   });
 
   it("moves an older working row above an idle row until the work finishes", async () => {

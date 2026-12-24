@@ -160,6 +160,7 @@ import {
   toShellApplicationEvent,
   type ShellApplicationEvent,
 } from "./orchestration-v2/ShellStream.ts";
+import { phoneMayResume, phoneShellItem, phoneThreadShell } from "./orchestration-v2/PhoneShell.ts";
 import { ORCHESTRATION_V2_PROJECTION_SCHEMA_VERSION } from "./orchestration-v2/ProjectionStore.ts";
 import {
   coalesceLiveUpdatedEvents,
@@ -1173,7 +1174,10 @@ export const subscribeOrchestrationV2Shell = Effect.fn("ws.orchestrationV2.subsc
     readonly requestCompletionMarker?: boolean;
     readonly omitIdleSubagents?: boolean;
     readonly omitOlderSettled?: boolean;
+    /** The native phone app; see PhoneShell. */
+    readonly phone?: boolean;
   }) {
+    const phone = input.phone === true;
     const sql = yield* SqlClient.SqlClient;
     const threadManagement = yield* ThreadManagementService.ThreadManagementService;
     const applicationEvents = yield* OrchestrationEventStore.OrchestrationEventStore;
@@ -1213,7 +1217,8 @@ export const subscribeOrchestrationV2Shell = Effect.fn("ws.orchestrationV2.subsc
         latestSequence: applicationEvents.latestApplicationSequence,
         options: {
           omitIdleSubagents: input.omitIdleSubagents === true,
-          omitOlderSettled: input.omitOlderSettled === true,
+          // The older-settled counts include peers, which the phone does not list.
+          omitOlderSettled: input.omitOlderSettled === true && !phone,
         },
       });
       subagentThreadIds = forSubscriber.subagentThreadIds;
@@ -1395,7 +1400,10 @@ export const subscribeOrchestrationV2Shell = Effect.fn("ws.orchestrationV2.subsc
               });
             });
       const highWater = yield* applicationEvents.latestApplicationSequence;
-      if (!(yield* canResumeShellFrom(applicationEvents, input.afterSequence, highWater))) {
+      if (
+        (phone && !phoneMayResume(input.afterSequence, highWater)) ||
+        !(yield* canResumeShellFrom(applicationEvents, input.afterSequence, highWater))
+      ) {
         return yield* fromSnapshot;
       }
 
@@ -1443,7 +1451,7 @@ export const subscribeOrchestrationV2Shell = Effect.fn("ws.orchestrationV2.subsc
       ),
     );
 
-    return stream.pipe(
+    return (phone ? stream.pipe(Stream.map(phoneShellItem)) : stream).pipe(
       dedupeShellEnrichment,
       Stream.mapError(
         (cause) =>
@@ -1466,6 +1474,7 @@ export const layerWsRpc = (
   Layer.effectContext(
     Effect.gen(function* () {
       const currentSessionId = currentSession.sessionId;
+      const isPhone = clientAnalyticsProps.surface === "mobile";
       const sql = yield* SqlClient.SqlClient;
       const threadManagement = yield* ThreadManagementService.ThreadManagementService;
       const intakeContext = yield* Effect.context<
@@ -2229,6 +2238,9 @@ export const layerWsRpc = (
               threadManagement.readShellSnapshot({ location: "active", threadIds }),
             latestSequence: applicationEvents.latestApplicationSequence,
           }).pipe(
+            Effect.map((page) =>
+              isPhone ? { ...page, threads: page.threads.map(phoneThreadShell) } : page,
+            ),
             Effect.mapError(
               (cause) =>
                 new OrchestrationV2GetShellSnapshotError({
@@ -2413,7 +2425,7 @@ export const layerWsRpc = (
             ),
           ),
         [ORCHESTRATION_V2_WS_METHODS.subscribeShell]: (input) =>
-          Stream.unwrap(subscribeOrchestrationV2Shell(input)),
+          Stream.unwrap(subscribeOrchestrationV2Shell({ ...input, phone: isPhone })),
         [ORCHESTRATION_V2_WS_METHODS.subscribeThread]: (input) =>
           Stream.unwrap(
             Effect.annotateCurrentSpan({ "orchestration_v2.thread_id": input.threadId }).pipe(

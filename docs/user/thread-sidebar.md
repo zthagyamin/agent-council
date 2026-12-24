@@ -23,8 +23,8 @@ sandboxes; the normal permission modes and worktree rules still apply.
 ## Find a conversation or check an agent
 
 On desktop and web, **Needs you** lists approvals, questions, guest requests, ready plans,
-usage limits and outstanding failures. **Running** lists work in progress, including setup.
-Queued work stays in **All**. Counts follow the selected projects and search text and cover
+usage limits and outstanding failures. **Running** lists work in progress, including setup and
+a coordinator that is waiting for its peers. Queued work stays in **All**. Counts follow the selected projects and search text and cover
 loaded threads, including those under closed folders.
 
 Search by title, message, project, model or controller name. You can combine terms such as a
@@ -34,8 +34,18 @@ your place.
 
 Use **Locate current thread** next to search to reveal the conversation in its folder.
 In an execution thread, the **Controller** link returns to the coordinating conversation.
-The execution folder shows pending work and running threads even when closed. When only
-some threads are loaded, its count shows loaded / known.
+A coordinator's execution folder appears while you are in that coordinator, or while one of its
+threads is running or needs you. It starts closed and shows how many threads it holds.
+
+Inside a project folder, pinned threads stay on top in a fixed order. Below them come threads that
+are running, need you, or finished with a result you have not read, and then the three most recent
+others. Closing the folder hides only that last group. Dragging sorts threads within a group.
+The number on a closed folder counts your own hidden threads, and a green dot or **Done** always
+means a result of yours. Threads that agents started never light it, because their coordinator
+reads those results.
+
+The phone app shows the same conversations: a thread an agent started appears there only when you
+wrote in it, pinned it, or it waits for you. The same rule decides which threads notify your phone.
 
 ## Resize or hide the sidebar
 

@@ -157,7 +157,10 @@ export function SidebarExecutionFolderHeader({
                     <PlayIcon className="size-3" />
                     {running}
                   </span>
-                  {teamCount !== undefined ? (
+                  {!expanded ? (
+                    // One number while closed; the tooltip breaks it down.
+                    count > 0 && <span data-testid="execution-total-count">{count}</span>
+                  ) : teamCount !== undefined ? (
                     <span
                       data-testid="execution-team-count"
                       className="inline-flex items-center gap-1 text-sidebar-foreground"

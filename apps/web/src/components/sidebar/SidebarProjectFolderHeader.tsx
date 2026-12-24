@@ -43,7 +43,8 @@ export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHead
   group: SidebarProjectSnapshot;
   collapsed: boolean;
   hiddenThreads: readonly EnvironmentThreadShell[];
-  unloadedCount?: number;
+  /** Idle conversations the closed folder holds. */
+  hiddenCount: number;
   dropId?: string | undefined;
   onToggle: () => void;
   onNewThread?: (group: SidebarProjectSnapshot) => void;
@@ -55,8 +56,7 @@ export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHead
 }) {
   const gt = useGT();
   const m = useMessages();
-  const { group, collapsed, hiddenThreads } = props;
-  const hiddenCount = hiddenThreads.length + (props.unloadedCount ?? 0);
+  const { group, collapsed, hiddenThreads, hiddenCount } = props;
   const rowId = sidebarFolderRowId(group.projectKey);
   const { isOver, setNodeRef } = useDroppable({
     id: props.dropId ?? rowId,

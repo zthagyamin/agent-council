@@ -19,6 +19,7 @@ import {
 } from "@t3tools/client-runtime/state/thread-search";
 import { foldSearchQuery, rankSearchItems, scoreThreadSearch } from "@t3tools/shared/paletteSearch";
 import {
+  isBackgroundPeerThread,
   type ContextMenuItem,
   type EnvironmentId,
   type ResolvedKeybindingsConfig,
@@ -663,8 +664,11 @@ type ThreadStatusInput = Pick<
   source?: {
     readonly createdBy?: string;
     readonly delivery?: { readonly role: string };
+    readonly launchedByThreadId?: ThreadId | undefined;
     readonly latestUserAuthoredMessageAt?: unknown;
+    readonly pinnedAt?: unknown;
   };
+  lineage?: SidebarThreadSummary["lineage"] | undefined;
   settledOverride?: SidebarThreadSummary["settledOverride"];
   lastVisitedAt?: string | null | undefined;
   pendingBackgroundTasks?: SidebarThreadSummary["pendingBackgroundTasks"] | undefined;
@@ -782,8 +786,18 @@ export function resolveThreadLastVisitedAt(
   return serverLastVisitedAt ?? undefined;
 }
 
+/** Work another thread started: its coordinator reads the result, not the user. */
+export function isExecutionThread(thread: Pick<ThreadStatusInput, "source" | "lineage">): boolean {
+  return (
+    thread.lineage?.relationshipToParent === "subagent" ||
+    (thread.source !== undefined && isBackgroundPeerThread(thread.source))
+  );
+}
+
 export function hasUnseenCompletion(thread: ThreadStatusInput): boolean {
   if (!thread.latestRun?.completedAt) return false;
+  // Nobody opens these, so they would stay unread forever and keep their folder's dot lit.
+  if (isExecutionThread(thread)) return false;
   if (
     thread.latestRun.status === "failed" ||
     thread.latestRun.status === "interrupted" ||
@@ -1057,6 +1071,9 @@ export function sidebarActivity(
     case "working":
     case "preparing":
       return thread.runtime?.status === "queued" ? null : "running";
+    case "waiting":
+      // A coordinator that waits for its peers is still mid-run.
+      return thread.runtime?.status === "running" ? "running" : null;
     default:
       return hasSidebarPlanReady(thread) ? "attention" : null;
   }
@@ -1176,7 +1193,25 @@ export function sidebarFolderExpansionKeys(group: {
 
 export function sidebarFolderRowIsWorking(thread: SidebarThreadStatusInput): boolean {
   const status = resolveSidebarThreadStatus(thread);
-  return status === "working" || status === "preparing";
+  // Waiting covers a coordinator between peer results, which would otherwise jump on every wait.
+  return status === "working" || status === "preparing" || status === "waiting";
+}
+
+export type SidebarFolderBand = "pinned" | "live" | "recent";
+
+/**
+ * Where a conversation sits in its folder. Pinned rows hold their place whatever they do. Below
+ * them come rows with something going on: running, waiting for the user, or finished and not read
+ * yet, so a row does not drop out of sight the moment its run ends.
+ */
+export function sidebarFolderBand(
+  thread: ThreadStatusInput & SidebarThreadStatusInput & { readonly pinnedAt?: unknown },
+  hasActiveExecution: boolean,
+): SidebarFolderBand {
+  if (thread.pinnedAt != null) return "pinned";
+  if (hasActiveExecution || sidebarFolderRowIsWorking(thread)) return "live";
+  if (thread.settledOverride === "settled") return "recent";
+  return sidebarActivity(thread) === "attention" || hasUnseenCompletion(thread) ? "live" : "recent";
 }
 
 /**

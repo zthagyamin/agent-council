@@ -1,5 +1,6 @@
 import type { AgentAwarenessThread } from "../orchestration-v2/ProjectionStore.ts";
 import {
+  isBackgroundPeerThread,
   isListedThreadLineage,
   type EnvironmentId,
   type OrchestrationV2DomainEvent,
@@ -318,6 +319,12 @@ interface SubagentAlert {
   readonly updatedAt: string;
 }
 
+/** Its coordinator reads the result, so the phone only hears of it when it waits for the user. */
+const isQuietPeer = (thread: AgentAwarenessThread) =>
+  isBackgroundPeerThread(thread) &&
+  thread.pendingRuntimeRequest === null &&
+  (thread.pendingGuestMessageCount ?? 0) === 0;
+
 const waitingApprovalId = (thread: AgentAwarenessThread | null) =>
   thread !== null && thread.archivedAt === null && subagentAwaitsUser(thread)
     ? thread.pendingRuntimeRequest?.id
@@ -404,6 +411,7 @@ export function resolveAgentAwarenessRelayActiveThreadIds(input: {
     .filter((thread) => {
       // Publishing a waiting subagent republishes its top-level thread.
       if (subagentAwaitsUser(thread)) return true;
+      if (isQuietPeer(thread)) return false;
       const project = projectById.get(thread.projectId);
       if (!project) {
         return false;
@@ -584,14 +592,14 @@ export const make = Effect.gen(function* () {
     yield* trackSubagentRequest(threadId, threadShell);
     if (
       threadShell !== null &&
-      !isListedThreadLineage(threadShell.lineage) &&
+      (!isListedThreadLineage(threadShell.lineage) || isQuietPeer(threadShell)) &&
       !hasLivePublishedState(yield* Ref.get(publishedStateByThreadRef), threadId)
     ) {
       // Subagents and side chats have no relay rows to clear; per-event tombstones would needlessly redeliver user aggregates.
       return;
     }
     const thread =
-      threadShell === null || threadShell.archivedAt !== null
+      threadShell === null || threadShell.archivedAt !== null || isQuietPeer(threadShell)
         ? Option.none<AgentAwarenessThread>()
         : Option.some(threadShell);
     const project = Option.isSome(thread)

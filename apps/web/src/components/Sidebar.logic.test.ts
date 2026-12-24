@@ -41,6 +41,7 @@ import {
   resolveSidebarDropVerb,
   groupSidebarThreadsByProject,
   resolveSidebarFolderDot,
+  sidebarFolderBand,
   sidebarFolderExpansionKeys,
   withoutRemovedCheckout,
 } from "./Sidebar.logic";
@@ -1705,7 +1706,7 @@ describe("groupSidebarThreadsByProject", () => {
     ];
     const order = (entries: typeof rows) =>
       groupSidebarThreadsByProject([group], entries, () => false)[0]!.threads.map((row) => row.id);
-    expect(order(rows)).toEqual(["busy-1", "busy-2", "new", "blocked"]);
+    expect(order(rows)).toEqual(["busy-1", "blocked", "busy-2", "new"]);
     expect(order(rows.map((row) => ({ ...row, runtime: null })))).toEqual([
       "new",
       "busy-1",
@@ -1809,7 +1810,32 @@ describe("resolveSidebarFolderDot", () => {
     expect(sidebarActivity(limited)).toBe("attention");
     expect(sidebarActivity(working)).toBe("running");
     expect(sidebarActivity({ ...idle, runtime: { ...runtime, status: "queued" } })).toBeNull();
-    expect(sidebarActivity({ ...working, blockedOnThreadWait: true })).toBeNull();
+    expect(sidebarActivity({ ...working, blockedOnThreadWait: true })).toBe("running");
+    // A coordinator reads its peers' and subagents' results, so they never light the dot.
+    const launched = { ...unread, source: { launchedByThreadId: ThreadId.make("coordinator") } };
+    const subagent = {
+      ...unread,
+      lineage: {
+        parentThreadId: ThreadId.make("coordinator"),
+        relationshipToParent: "subagent" as const,
+        rootThreadId: ThreadId.make("coordinator"),
+      },
+    };
+    expect(resolveSidebarFolderDot([launched, subagent])).toBeNull();
+    expect(resolveSidebarFolderDot([{ ...launched, hasPendingApprovals: true }])).toBe("attention");
+    expect(
+      resolveSidebarFolderDot([
+        { ...launched, source: { ...launched.source, latestUserAuthoredMessageAt: "later" } },
+      ]),
+    ).toBe("unread");
+    expect(sidebarFolderBand({ ...working, pinnedAt: "2026" }, false)).toBe("pinned");
+    expect(sidebarFolderBand({ ...working, blockedOnThreadWait: true }, false)).toBe("live");
+    expect(sidebarFolderBand(unread, false)).toBe("live");
+    expect(sidebarFolderBand(limited, false)).toBe("live");
+    expect(sidebarFolderBand(idle, true)).toBe("live");
+    expect(sidebarFolderBand(idle, false)).toBe("recent");
+    expect(sidebarFolderBand(launched, false)).toBe("recent");
+    expect(sidebarFolderBand({ ...unread, settledOverride: "settled" }, false)).toBe("recent");
     expect(sidebarActivity({ ...working, hasPendingApprovals: true })).toBe("attention");
     const plan = { ...idle, interactionMode: "plan" as const, hasActionableProposedPlan: true };
     const review = {

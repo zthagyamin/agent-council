@@ -204,6 +204,19 @@ export const isListedThreadLineage = (lineage: OrchestrationV2AppThreadLineage):
   lineage.sideChat !== true &&
   lineage.workflowStep !== true;
 
+/**
+ * A thread another thread launched and the user never wrote in or pinned. Its launcher reads the
+ * result, so it is not a conversation the user has to follow.
+ */
+export const isBackgroundPeerThread = (thread: {
+  readonly launchedByThreadId?: ThreadId | undefined;
+  readonly latestUserAuthoredMessageAt?: unknown;
+  readonly pinnedAt?: unknown;
+}): boolean =>
+  thread.launchedByThreadId !== undefined &&
+  thread.latestUserAuthoredMessageAt == null &&
+  thread.pinnedAt == null;
+
 export const OrchestrationV2ContextTransferType = Schema.Literals([
   "fork",
   "provider_handoff",

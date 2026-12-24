@@ -758,6 +758,7 @@ it.effect("shell snapshots omit idle children and older settled threads only on 
     const firstSnapshot = (input: {
       readonly omitIdleSubagents?: boolean;
       readonly omitOlderSettled?: boolean;
+      readonly phone?: boolean;
     }) =>
       subscribeOrchestrationV2Shell(input).pipe(
         Effect.flatMap((stream) => stream.pipe(Stream.take(1), Stream.runCollect)),
@@ -826,6 +827,21 @@ it.effect("shell snapshots omit idle children and older settled threads only on 
     assert.deepEqual(withoutOld?.olderSettled?.counts, [
       { projectId: ProjectId.make("project"), count: 2 },
     ]);
+
+    // The phone app gets every settled row and sees a launched peer as its launcher's subagent.
+    threads.push({
+      ...shell("peer", null, null),
+      launchedByThreadId: ThreadId.make("parent"),
+      pendingRuntimeRequest: null,
+    });
+    const options = { omitIdleSubagents: true, omitOlderSettled: true };
+    const parentOfPeer = (snapshot: typeof full) =>
+      snapshot?.threads.find((thread) => thread.id === "peer")?.lineage.parentThreadId;
+    const phone = yield* firstSnapshot({ ...options, phone: true });
+    assert.equal(parentOfPeer(phone), "parent");
+    assert.isTrue(phone?.threads.some((thread) => thread.id === "old"));
+    assert.isUndefined(phone?.olderSettled);
+    assert.isNull(parentOfPeer(yield* firstSnapshot(options)));
   }).pipe(Effect.scoped, Effect.provide(ReplayTestLayer)),
 );
 

@@ -210,7 +210,10 @@ import {
   applySidebarThreadDrop,
   filterSidebarV2VisibleThreads,
   groupSidebarThreadsByProject,
+  resolveThreadLastVisitedAt,
+  sidebarFolderBand,
   sidebarFolderRowIsWorking,
+  type SidebarFolderBand,
   buildBulkTitleRegenerationContextMenuItem,
   buildBulkUnpinContextMenuItem,
   deleteSelectedThreadEntries,
@@ -801,6 +804,7 @@ function useSidebarThreads(input: {
         string,
         {
           open: boolean;
+          active: boolean;
           threads: readonly EnvironmentThreadShell[];
           entries: readonly ExecutionEntry<EnvironmentThreadShell>[];
           roleView: boolean | undefined;
@@ -930,7 +934,8 @@ function useSidebarThreads(input: {
           ];
         });
         childFolders.set(key, {
-          open: openExecutionFolders.get(key) ?? (hasRoles || containsRoute),
+          open: openExecutionFolders.get(key) ?? containsRoute,
+          active: loadedChildren.some((thread) => priority(thread) === 1),
           roleView,
           team,
           historyCount: entries.reduce(
@@ -953,7 +958,11 @@ function useSidebarThreads(input: {
           (sourceIsCurrentDraft || (scopedProjectKeys !== null && folderGroups?.length === 1)));
       const collapsed = !(openFolders.get(projectKey) ?? defaultOpen);
       let recentRemaining = 3;
-      const primary: EnvironmentThreadShell[] = [];
+      const bands: Record<SidebarFolderBand, EnvironmentThreadShell[]> = {
+        pinned: [],
+        live: [],
+        recent: [],
+      };
       const overflow: EnvironmentThreadShell[] = [];
       for (const thread of arranged) {
         if (isSettledImportedConsultation(thread)) continue;
@@ -961,15 +970,16 @@ function useSidebarThreads(input: {
         if (executionOwners.has(key)) continue;
         const placement = folderThreadPlacements[key];
         const section = placement?.projectKey === projectKey ? placement.section : undefined;
-        const status = resolveSidebarThreadStatus(thread);
+        const childFolder = childFolders.get(key);
+        const band = sidebarFolderBand(
+          {
+            ...thread,
+            lastVisitedAt: resolveThreadLastVisitedAt(thread.lastVisitedAt, localVisits[key]),
+          },
+          childFolder?.active === true,
+        );
         const essential =
-          childFolders.has(key) ||
-          thread.pinnedAt !== null ||
-          status === "working" ||
-          status === "preparing" ||
-          status === "approval" ||
-          status === "input" ||
-          status === "request";
+          band !== "recent" || (childFolder !== undefined && thread.settledOverride !== "settled");
         const current = key === routeRowThreadKey && section !== "history";
         if (
           essential ||
@@ -977,27 +987,34 @@ function useSidebarThreads(input: {
           section === "preview" ||
           (section !== "history" && recentRemaining > 0)
         ) {
-          primary.push(thread);
+          bands[band].push(thread);
           if (!essential && !current && section !== "preview") recentRemaining -= 1;
         } else {
           overflow.push(thread);
         }
       }
-      const essentialsWhenClosed = primary.filter(
-        (thread) =>
-          threadShellKey(thread) === routeRowThreadKey ||
-          threadShellKey(thread) === executionOwners.get(routeRowThreadKey ?? "") ||
-          isThreadWorking(thread) ||
-          thread.pinnedAt !== null,
-      );
+      // The same rows, in the same order, stay when the folder closes; only idle ones go.
+      const routeRows = new Set([routeRowThreadKey, executionOwners.get(routeRowThreadKey ?? "")]);
+      const savedPreviewOrder = folderThreadOrder[sidebarFolderOrderKey(projectKey, "preview")];
+      const bandRows = [
+        ["pinned", sortPinnedThreadsForSidebar(bands.pinned)],
+        ["live", bands.live],
+        [
+          "recent",
+          collapsed
+            ? bands.recent.filter((thread) => routeRows.has(threadShellKey(thread)))
+            : bands.recent,
+        ],
+      ] as const;
+      const previewBands = new Map<string, SidebarFolderBand>();
+      // A hand-made order applies inside each band, so it never holds a running row down.
+      const previewThreads = bandRows.flatMap(([band, rows]) => {
+        for (const thread of rows) previewBands.set(threadShellKey(thread), band);
+        return applySidebarFolderOrder(rows, savedPreviewOrder, threadShellKey);
+      });
       const historyOpen =
         openHistoryFolders.get(projectKey) ??
         overflow.some((thread) => threadShellKey(thread) === routeRowThreadKey);
-      const previewThreads = applySidebarFolderOrder(
-        collapsed ? essentialsWhenClosed : primary,
-        folderThreadOrder[sidebarFolderOrderKey(projectKey, "preview")],
-        threadShellKey,
-      );
       const historyThreads =
         !collapsed && historyOpen
           ? applySidebarFolderOrder(
@@ -1024,10 +1041,22 @@ function useSidebarThreads(input: {
           childFolders,
           visibleRows,
           previewThreads,
+          previewBands,
           historyThreads,
           hiddenThreads: collapsed
-            ? arranged.filter((thread) => !essentialsWhenClosed.includes(thread))
+            ? arranged.filter((thread) => !previewBands.has(threadShellKey(thread)))
             : EMPTY_THREADS,
+          // Conversations only: execution threads and filed ones would make this hundreds.
+          hiddenCount: collapsed
+            ? arranged.filter((thread) => {
+                const key = threadShellKey(thread);
+                return (
+                  !previewBands.has(key) &&
+                  !executionOwners.has(key) &&
+                  thread.settledOverride !== "settled"
+                );
+              }).length
+            : 0,
         },
       ];
     }) ?? null;
@@ -2263,8 +2292,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   };
   const focusSidebarRow = (rowId: string, block: ScrollLogicalPosition) =>
     requestAnimationFrame(() => {
+      // A row that is fading out leaves an inert copy, which cannot take focus.
       const row = sidebarContentRef.current?.querySelector<HTMLElement>(
-        `[data-sidebar-row="${CSS.escape(rowId)}"]`,
+        `[data-sidebar-row="${CSS.escape(rowId)}"]:not([inert] *)`,
       );
       row?.focus({ preventScroll: true });
       row?.scrollIntoView({ block, inline: "nearest" });
@@ -2870,7 +2900,11 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
         threads: rows.map(threadShellKey),
       };
       folderDragHeaders.set(sidebarFolderDropId(projectKey, section), group);
-      for (const key of group.threads) folderDragGroupByThread.set(key, group);
+      for (const key of group.threads) {
+        folderDragGroupByThread.set(key, group);
+        const band = folder.previewBands.get(key);
+        if (section === "preview" && band) executionLaneByThread.set(key, band);
+      }
     }
     for (const [controllerKey, children] of folder.childFolders) {
       if (folder.collapsed || !folderDragGroupByThread.has(controllerKey)) continue;
@@ -2920,6 +2954,14 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       }
       return source !== destination.controllerKey && !executionFolders.has(source);
     }
+    // Pinned, running and idle rows keep their own stretch; dragging sorts within it.
+    if (
+      destination.section === "preview" &&
+      !isSidebarFolderDropId(target) &&
+      folderDragGroupByThread.get(source) === destination &&
+      executionLaneByThread.get(source) !== executionLaneByThread.get(target)
+    )
+      return false;
     return (
       destination.section !== "history" ||
       (!executionFolders.has(source) &&
@@ -4713,7 +4755,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                                 group={folder.group}
                                 collapsed={folder.collapsed}
                                 hiddenThreads={folder.hiddenThreads}
-                                unloadedCount={folder.unloadedCount}
+                                hiddenCount={folder.hiddenCount}
                                 dropId={sidebarFolderDropId(folder.group.projectKey, "preview")}
                                 onToggle={() =>
                                   toggleProjectFolder(folder.group.projectKey, folder.collapsed)
@@ -4738,6 +4780,17 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                               );
                               const execution = folder.childFolders.get(key);
                               if (folder.collapsed || !execution) return childItems;
+                              // An idle coordinator is one plain row until it is opened.
+                              const routeInside =
+                                routeRowThreadKey !== null &&
+                                (routeRowThreadKey === key ||
+                                  executionOwners.get(routeRowThreadKey) === key);
+                              if (!execution.open && !execution.active && !routeInside) {
+                                const needsUser =
+                                  groupSidebarActivity(execution.threads, localVisits).attention
+                                    .length > 0;
+                                if (!needsUser) return childItems;
+                              }
                               const rowId = sidebarExecutionFolderRowId(key);
                               const automatic = automaticExecutionFolders.get(key) ?? [];
                               const legacyCount = nativeExecutionCounts.get(key);
@@ -4903,6 +4956,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                             if (
                               !folder.collapsed &&
                               !folder.named &&
+                              (folder.historyOpen || folder.moreCount === 0) &&
                               completedProjectChildren !== null
                             ) {
                               const familyKeys = new Set(

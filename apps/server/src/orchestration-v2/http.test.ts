@@ -450,11 +450,14 @@ it.effect("leaves older settled threads out of the HTTP shell only when asked", 
         };
       }),
     });
-    const shell = (query: string) =>
+    const shell = (query: string, userAgent = "Chrome") =>
       Effect.promise(async () => {
         const response = await handler(
           new Request(`http://localhost/api/orchestration/shell${query}`, {
-            headers: { [ORCHESTRATION_PROTOCOL_HEADER]: ORCHESTRATION_PROTOCOL_VERSION_TEXT },
+            headers: {
+              [ORCHESTRATION_PROTOCOL_HEADER]: ORCHESTRATION_PROTOCOL_VERSION_TEXT,
+              "user-agent": userAgent,
+            },
           }),
         );
         return (await response.json()) as {
@@ -481,5 +484,16 @@ it.effect("leaves older settled threads out of the HTTP shell only when asked", 
     for (const cursor of [full.snapshotSequence + 1, "x"]) {
       expect((yield* shell(`?omitOlderSettled=1&resumeFrom=${cursor}`)).threads).toHaveLength(26);
     }
+
+    // The phone app reloads rows cached before this server started, whole.
+    const phone = yield* shell(
+      `?omitOlderSettled=1&resumeFrom=${full.snapshotSequence - 1}`,
+      "okhttp/5.4.0",
+    );
+    expect(phone.threads).toHaveLength(27);
+    expect(phone.olderSettled).toBeUndefined();
+    expect(yield* shell(`?resumeFrom=${phone.snapshotSequence}`, "okhttp/5.4.0")).toEqual({
+      resumable: true,
+    });
   }),
 );

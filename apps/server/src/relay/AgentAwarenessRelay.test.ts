@@ -239,6 +239,7 @@ const makeTestRelay = Effect.fnUntraced(function* (
     getTimelinePage: () => Effect.die("Unused timeline read"),
     getMessageCount: () => Effect.die("unused message count"),
     getRunCount: () => Effect.die("unused run count"),
+    getRunAnswerState: () => Effect.die("unused run answer state"),
     getMessagesById: () => Effect.die("unused messages by id"),
     getTurnItem: () => Effect.die("unused turn item read"),
     getThreadRecords: () => Effect.die("unused record read"),
@@ -818,6 +819,41 @@ describe("AgentAwarenessRelay", () => {
       assert.deepEqual(
         publications.map((publication) => publication.state?.phase ?? null),
         ["running", "completed", null],
+      );
+    }),
+  );
+
+  it.effect("publishes a launched peer only while it waits for the user", () =>
+    Effect.gen(function* () {
+      const { relay, currentShell, publications } = yield* makeTestRelay();
+      const peer = shell({
+        createdBy: "agent",
+        creationSource: "mcp",
+        launchedByThreadId: SECOND_THREAD_ID,
+        latestUserAuthoredMessageAt: null,
+      });
+      const publish = Effect.fnUntraced(function* (overrides: Partial<OrchestrationV2ThreadShell>) {
+        yield* Ref.set(currentShell, { ...peer, ...overrides });
+        yield* relay.publishThread(THREAD_ID);
+        yield* TestClock.adjust("5 seconds");
+        yield* relay.drain;
+      });
+      yield* publish({});
+      yield* publish({ status: "completed", latestRunCompletedAt: yield* DateTime.now });
+      assert.equal(publications.length, 0);
+
+      yield* publish({
+        activityRunStatus: "running",
+        pendingRuntimeRequest: {
+          id: RuntimeRequestId.make("peer-request"),
+          kind: "command",
+          createdAt: DateTime.makeUnsafe(NOW),
+        },
+      });
+      yield* publish({});
+      assert.deepEqual(
+        publications.map((publication) => publication.state?.phase ?? null),
+        ["waiting_for_approval", null],
       );
     }),
   );

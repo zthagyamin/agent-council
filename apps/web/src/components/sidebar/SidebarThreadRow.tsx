@@ -648,7 +648,8 @@ function useThreadStatusPresentation(
       return {
         label: gt("Done", { $context: "thread status" }),
         icon: "done" as const,
-        className: "text-success-foreground",
+        // Green is for results the user has not read yet; this one went to the coordinator.
+        className: "text-muted-foreground",
       };
     if (
       thread.source.delivery &&

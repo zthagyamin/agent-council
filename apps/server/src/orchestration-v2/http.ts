@@ -7,6 +7,7 @@ import * as Effect from "effect/Effect";
 import * as Result from "effect/Result";
 import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
+import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
 import { HttpApiSchemaError } from "effect/http-api/HttpApiError";
@@ -32,6 +33,7 @@ import {
   OLDER_THREAD_USER_TURN_LIMIT,
 } from "./threadHistoryPaging.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
+import { isPhoneAppUserAgent, phoneMayResume, phoneShellSnapshot } from "./PhoneShell.ts";
 import * as ProjectStore from "./ProjectStore.ts";
 import {
   loadShellUnlessResumable,
@@ -106,19 +108,32 @@ export const layer = HttpApiBuilder.group(
     );
 
     // A client that holds rows names their cursor; a small answer tells it to keep them.
-    const answerShellSnapshot = Effect.fn("http.orchestration.answerShellSnapshot")((query: {
-      readonly omitIdleSubagents?: string;
-      readonly omitOlderSettled?: string;
-      readonly resumeFrom?: string;
-    }) => {
-      const resumeFrom = query.resumeFrom === undefined ? Number.NaN : Number(query.resumeFrom);
-      return loadShellUnlessResumable({
+    const answerShellSnapshot = Effect.fn("http.orchestration.answerShellSnapshot")(function* (
+      query: {
+        readonly omitIdleSubagents?: string;
+        readonly omitOlderSettled?: string;
+        readonly resumeFrom?: string;
+      },
+      phone: boolean,
+    ) {
+      const parsed = query.resumeFrom === undefined ? Number.NaN : Number(query.resumeFrom);
+      const resumeFrom = Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : undefined;
+      const mayResume =
+        !phone ||
+        phoneMayResume(resumeFrom ?? 0, yield* applicationEvents.latestApplicationSequence);
+      const loadSnapshot = loadShellSnapshot({
+        omitIdleSubagents: query.omitIdleSubagents === "1",
+        // The older-settled counts include peers, which the phone does not list.
+        omitOlderSettled: query.omitOlderSettled === "1" && !phone,
+      });
+      return yield* loadShellUnlessResumable({
         events: applicationEvents,
-        resumeFrom: Number.isSafeInteger(resumeFrom) && resumeFrom >= 0 ? resumeFrom : undefined,
-        loadSnapshot: loadShellSnapshot({
-          omitIdleSubagents: query.omitIdleSubagents === "1",
-          omitOlderSettled: query.omitOlderSettled === "1",
-        }),
+        resumeFrom: mayResume ? resumeFrom : undefined,
+        loadSnapshot: phone
+          ? loadSnapshot.pipe(
+              Effect.map((snapshot) => ({ ...snapshot, ...phoneShellSnapshot(snapshot) })),
+            )
+          : loadSnapshot,
       });
     });
 
@@ -190,7 +205,9 @@ export const layer = HttpApiBuilder.group(
         Effect.fn("environment.orchestration.shellSnapshot")(function* (args) {
           yield* annotateEnvironmentRequest(args.endpoint.name);
           yield* requireEnvironmentScope(AuthOrchestrationReadScope);
-          return yield* answerShellSnapshot(args.query).pipe(
+          const request = yield* HttpServerRequest.HttpServerRequest;
+          const phone = isPhoneAppUserAgent(request.headers["user-agent"]);
+          return yield* answerShellSnapshot(args.query, phone).pipe(
             traceLocalHandlerWork,
             Effect.catch((cause) =>
               failEnvironmentInternal("orchestration_snapshot_failed", cause),
