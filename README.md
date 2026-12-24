@@ -46,6 +46,24 @@
 
 ## What's New / 最近更新
 
+### 2026-12-24
+
+**English**
+
+- **Bounded storage and online historical compaction.** Single tool outputs are capped before persisting into SQLite, trace and native event log retention caps are tightened, and an online cursor pass shrinks historical oversized settled `turn_items` so incremental vacuum reclaims disk space without downtime.
+- **Shared Codex `app-server` memory-ceiling draining and sleep-aware deadlines.** Samples only the Codex launcher and native subtree (excluding user shells and builds) against a `1.5 GiB` ceiling, drains cleanly only after in-flight RPCs, turns, and background work hit zero, and excludes OS suspend jumps from request liveness timeouts.
+- **Independent hang watchdog and Windows commit-limit headroom.** A bundle-safe `worker_threads` + `SharedArrayBuffer` watchdog records real main-thread stalls to a dedicated `hang-watchdog.ndjson` log, and Windows memory telemetry uses `min(physicalFree, commitHeadroom)`.
+- **Quiet `NO_REPLY` scheduled settlement and dispatch recovery hints.** Completed scheduled monitoring runs whose entire reply is `NO_REPLY` auto-settle only when no pin, snooze, opt-out, PR watch, pending work, or earlier unread alert would be overwritten; peer dispatch refusals include short `Next:` recovery guidance.
+- **Cross-family checks, sidebar stability, and Antigravity refusal recovery.** Keeps pinned threads in a fixed order, scopes completion dots to user threads, collapses agent-started threads on mobile, automatically resumes an Antigravity turn once after a read-only refusal, and rejects blank or tool-free completions.
+
+**中文**
+
+- **落库体积收口与历史大记录在线瘦身**：对单条工具输出在落库前做体积上限保护，收紧 trace 与原生事件日志保留上限，并新增按游标推进的在线历史大记录瘦身通道，配合增量清理免停机回收磁盘空间。
+- **共享 Codex `app-server` 内存上限优雅排空与抗休眠超时**：仅统计 Codex 自身进程树（不误算用户终端与编译子进程），超过 `1.5 GiB` 上限时锁存排空并在所有在途请求、回合和后台任务归零后平滑回收；请求超时自动剔除系统休眠造成的时钟跳变。
+- **独立线程卡死看门狗与 Windows 虚拟提交余量**：通过打包安全的 `worker_threads` + `SharedArrayBuffer` 看门狗在主线程阻塞时独立写盘 `hang-watchdog.ndjson`；Windows 可用内存取物理空闲与虚拟提交余量的较小值。
+- **定时任务 `NO_REPLY` 静默自动归档与派单拒绝提示**：纯 `NO_REPLY` 巡检结果自动归档，同时严格保护置顶、延后、关闭自动归档、PR 监听、未完任务与历史未读告警；同伴派单被拒时附带简短可执行的 `Next:` 恢复指引。
+- **跨家族复核、侧边栏稳序与防空白回复**：固定置顶会话顺序、完成绿点只针对用户自身会话、手机端收起代理子会话；Antigravity 只读拦截触发早退时自动补跑一次，并将空白或零工具答复判为未完成。
+
 ### 2026-12-22
 
 **English**
