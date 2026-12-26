@@ -24,6 +24,8 @@
   <a href="#architecture">Architecture</a> ·
   <a href="#customizing-role-routing--自定义模型路由">Role Routing</a> ·
   <a href="#quickstart--本地启动">Quickstart</a> ·
+  <a href="./CONTRIBUTING.md">Contribute / 参与贡献</a> ·
+  <a href="./SECURITY.md">Security / 安全反馈</a> ·
   <a href="./LICENSE">MIT License</a>
 </p>
 
@@ -122,6 +124,7 @@ flowchart TD
 ## Key Enhancements
 
 ### 1. Role-Based Visible Peer Council & Research Triangulation
+
 - **11 Purpose-Built Roles** (`apps/server/src/mcp/toolkits/project/peerCollaboration.ts`):
   - **Engineering Roles**: `planning`, `architecture`, `implementation`, `backend`, `engineering`, `product`
   - **Scientific Research Roles**: `research` (triangulated framing), `methods` (derivations & assumptions), `statistics` (identification, leakage & power checks), `experiment` (reproducible runs & baselines), `paper` (claim-to-evidence audit)
@@ -129,14 +132,17 @@ flowchart TD
 - **Warm Role Seats & Disjoint Write Locks**: Reuses idle role seats per workstream (`context: "reset"` / `fresh: true`) while blocking overlapping `writePaths` or shared `resources` before race conditions can corrupt a working tree.
 
 ### 2. Execution-Role Sidebar Grouping & Automatic Subagent Folding
+
 - **Clean Hierarchy at Scale** (`apps/web/src/components/sidebar/sidebarExecutionRoles.ts`): Distinguishes top-level user threads from delegated peers and subagents.
 - **Live Status Rollups**: Active delegated runs surface under a compact **Executing Sessions** indicator with live counts, while finished subagents automatically fold into **Completed Subthreads** so 50+ subagent runs never push your active projects off-screen.
 
 ### 3. Multi-Source Quota Guard & Stale-Reading Self-Healing
+
 - **Dual-Window Check** (`apps/server/src/mcp/dispatchQuota.ts`): Checks both 5-hour burst windows and 7-day rolling windows across native provider snapshots and local CLIProxy usage telemetry before dispatching background/peer work. Gemini keeps a 5% reserve in both windows. Codex needs a current weekly reading.
 - **On-Demand Stale Snapshot Refresh** (`apps/server/src/mcp/dispatchQuota.ts`): Background maintenance polls pause when no UI client is actively focused. During long unattended runs, if a cached reading is older than 15 minutes, the dispatch guard asks Gemini, Codex or Claude for a new one instead of falsely skipping a healthy provider.
 
 ### 4. Three-Layer Antigravity 24 MiB Inline Media Budget Recovery
+
 - **Layer 1 — Pre-Flight Guidance**: Warns multimodal agents to downsample preview audio/contact sheets before accumulating inline base64 payloads.
 - **Layer 2 — Proactive Turn Tracking**: Monitors cumulative inline media bytes across checkpoints and rotates before hitting the 24 MiB hard request ceiling.
 - **Layer 3 — Post-Overflow Self-Healing** (`apps/server/src/provider/acp/AntigravityAcpSupport.ts`): Detects `request inline media budget exceeded` (`25,165,824` bytes) and transparently starts a fresh provider session seeded with the thread's preserved text context on the very next turn.
@@ -145,12 +151,12 @@ flowchart TD
 
 ## 核心增强特性（中文说明）
 
-| 模块 | 解决的实际痛点 | 核心机制与代码位置 |
-| :--- | :--- | :--- |
-| **可见同伴议会与盲审互证** | 单一模型容易顺着自身盲区自圆其说；普通并行改同一文件会互相覆盖 | 内置 6 类工程角色 + 5 类科研角色；支持 `blind: true` 跨家族盲审（自动排除作者所属模型家族）与 `writePaths` / `resources` 互斥写锁（`apps/server/src/mcp/toolkits/project/peerCollaboration.ts`） |
-| **侧边栏执行角色分组与自动折叠** | Swarm / 多智能体并发开启几十个子会话后，左侧项目树彻底没法看 | 自动识别顶层主控会话、活跃执行会话与已完结子代理；运行中紧凑聚合计数，完成后自动收起归档（`apps/web/src/components/sidebar/sidebarExecutionRoles.ts`） |
-| **多源订阅额度守卫与过期自愈** | 无人值守长跑把单一订阅烧到限流；或后台轮询休眠导致 >15 分钟旧读数误拒健康模型 | 派发前联合校验 5 小时与每周额度（Gemini 预留 5%，Codex 必须有最新的周额度读数）；读数过期时按需重新读取（`dispatchQuota.ts`） |
-| **24 MiB 内联媒体上限三层自愈** | Antigravity 每次请求重发历史图片/音频/PDF 的 base64，累计超 24 MiB 后整条会话报废 | 事前预算约束 + 事中累计体积预警轮换 + 触顶后自动携带纯文本上下文无缝切换新底层会话（`MediaBudgetRecoveryService.ts`、`AntigravityAcpSupport.ts`） |
+| 模块                             | 解决的实际痛点                                                                    | 核心机制与代码位置                                                                                                                                                                               |
+| :------------------------------- | :-------------------------------------------------------------------------------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **可见同伴议会与盲审互证**       | 单一模型容易顺着自身盲区自圆其说；普通并行改同一文件会互相覆盖                    | 内置 6 类工程角色 + 5 类科研角色；支持 `blind: true` 跨家族盲审（自动排除作者所属模型家族）与 `writePaths` / `resources` 互斥写锁（`apps/server/src/mcp/toolkits/project/peerCollaboration.ts`） |
+| **侧边栏执行角色分组与自动折叠** | Swarm / 多智能体并发开启几十个子会话后，左侧项目树彻底没法看                      | 自动识别顶层主控会话、活跃执行会话与已完结子代理；运行中紧凑聚合计数，完成后自动收起归档（`apps/web/src/components/sidebar/sidebarExecutionRoles.ts`）                                           |
+| **多源订阅额度守卫与过期自愈**   | 无人值守长跑把单一订阅烧到限流；或后台轮询休眠导致 >15 分钟旧读数误拒健康模型     | 派发前联合校验 5 小时与每周额度（Gemini 预留 5%，Codex 必须有最新的周额度读数）；读数过期时按需重新读取（`dispatchQuota.ts`）                                                                    |
+| **24 MiB 内联媒体上限三层自愈**  | Antigravity 每次请求重发历史图片/音频/PDF 的 base64，累计超 24 MiB 后整条会话报废 | 事前预算约束 + 事中累计体积预警轮换 + 触顶后自动携带纯文本上下文无缝切换新底层会话（`MediaBudgetRecoveryService.ts`、`AntigravityAcpSupport.ts`）                                                |
 
 ---
 

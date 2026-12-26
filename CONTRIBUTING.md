@@ -1,4 +1,12 @@
-# Contributing
+# Contributing to AgentCouncil
+
+For a fix specific to this fork, check [existing pull requests](https://github.com/zthagyamin/agent-council/pulls) and target **zthagyamin/agent-council** when you open a PR. GitHub may select the upstream repository by default. Include a minimal reproduction, expected behavior, and the checks you ran. Remove private prompts, account details, and local paths from examples.
+
+请先查阅[本仓库的合并请求](https://github.com/zthagyamin/agent-council/pulls)。提交定制版修复时，请确认目标仓库为 **zthagyamin/agent-council**。本仓库暂未开放 Issues 或 Discussions。涉及安全问题，请先看[安全说明](./SECURITY.md)，避免公开敏感细节。
+
+## Upstream T3 Code guidance
+
+The following text records the upstream project's contribution process. Its review policies, contact links, and statements about the maintainers refer to T3 Code. For changes to that project, consult the [current upstream guide](https://github.com/pingdotgg/t3code/blob/main/CONTRIBUTING.md).
 
 T3 Code is a project built by and for the community of agentic devs pushing the absolute limits of
 modern AI tools.

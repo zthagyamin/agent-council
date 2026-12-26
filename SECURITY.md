@@ -1,7 +1,8 @@
 # Security
 
-Report vulnerabilities to [security@t3.codes](mailto:security@t3.codes). The
-[security policy](.github/SECURITY.md) covers disclosure and safe harbor.
+Read the [reporting guide](.github/SECURITY.md) to distinguish AgentCouncil changes from upstream T3 Code. Keep sensitive details out of public pull requests.
+
+请先查看[报告渠道](.github/SECURITY.md)，区分定制版与上游项目。请勿在公开讨论中粘贴敏感信息。
 
 The rest of this file is for agents and maintainers auditing T3 Code or triaging
 reports. It defines who is trusted with what, which boundaries a real finding
