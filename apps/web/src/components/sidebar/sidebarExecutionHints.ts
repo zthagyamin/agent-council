@@ -1,7 +1,9 @@
 import { useAtomValue } from "@effect/atom-react";
+import type { EnvironmentServerConfig } from "@t3tools/client-runtime/connection";
 import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { enabledEnvironmentIds } from "@t3tools/client-runtime/state/connections";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
+import type { EnvironmentId, ThreadId } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Option from "effect/Option";
 import { Atom } from "effect/reactivity";
@@ -55,48 +57,115 @@ export function sidebarAutomaticExecutionSince(): number | null {
   return Number.isFinite(time) ? time : null;
 }
 
+/**
+ * Explicit coordinator hub hierarchy links (`hub.parent` and adopted `hub.lines`) read directly
+ * from live server settings so display trees update immediately without touching `ExecutionIndex`.
+ */
+export function deriveHubSidebarLinks(
+  serverConfigs: ReadonlyMap<EnvironmentId, EnvironmentServerConfig>,
+  threads: readonly EnvironmentThreadShell[],
+): {
+  readonly links: readonly SidebarAutomaticExecutionLink[];
+  readonly rootHubKeys: ReadonlySet<string>;
+} {
+  const activeKeys = new Set(
+    threads
+      .filter((thread) => thread.archivedAt === null && thread.deletedAt === null)
+      .map((thread) => scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id))),
+  );
+  const links: SidebarAutomaticExecutionLink[] = [];
+  const rootHubKeys = new Set<string>();
+  const seenChild = new Set<string>();
+  for (const [environmentId, config] of serverConfigs) {
+    const hubs = config.settings?.collaboration?.hubs;
+    if (!hubs) continue;
+    for (const [rawId, hub] of Object.entries(hubs)) {
+      const hubKey = scopedThreadKey(scopeThreadRef(environmentId, rawId as ThreadId));
+      if (hub.parent === undefined && activeKeys.has(hubKey)) {
+        rootHubKeys.add(hubKey);
+      }
+      if (hub.parent !== undefined && hub.parent !== rawId) {
+        const parentKey = scopedThreadKey(scopeThreadRef(environmentId, hub.parent));
+        if (activeKeys.has(parentKey) && activeKeys.has(hubKey) && !seenChild.has(hubKey)) {
+          seenChild.add(hubKey);
+          const ts = hub.since ? Date.parse(hub.since) : 0;
+          links.push({
+            parentKey,
+            childKey: hubKey,
+            createdAtMs: Number.isFinite(ts) ? ts : 0,
+            kind: "launch",
+            explicit: true,
+          });
+        }
+      }
+      if (hub.lines) {
+        for (const [lineId, line] of Object.entries(hub.lines)) {
+          if (lineId === rawId) continue;
+          const childKey = scopedThreadKey(scopeThreadRef(environmentId, lineId as ThreadId));
+          if (activeKeys.has(hubKey) && activeKeys.has(childKey) && !seenChild.has(childKey)) {
+            seenChild.add(childKey);
+            const ts = Date.parse(line.since);
+            links.push({
+              parentKey: hubKey,
+              childKey,
+              createdAtMs: Number.isFinite(ts) ? ts : 0,
+              kind: "launch",
+              explicit: true,
+            });
+          }
+        }
+      }
+    }
+  }
+  return { links, rootHubKeys };
+}
+
 export function mergeSidebarExecutionHints(
   snapshotLinks: readonly SidebarAutomaticExecutionLink[],
   threads: readonly EnvironmentThreadShell[],
   sinceMs: number | null,
+  hubLinks: readonly SidebarAutomaticExecutionLink[] = EMPTY_LINKS,
 ): readonly SidebarAutomaticExecutionLink[] {
-  if (sinceMs === null) return EMPTY_LINKS;
-  const links = new Map(
-    snapshotLinks
-      .filter((link) => link.createdAtMs >= sinceMs)
-      .map((link) => [link.childKey, link]),
-  );
-  for (const thread of threads) {
-    const { environmentId, id, lineage, delegatedFrom } = thread;
-    const childKey = scopedThreadKey(scopeThreadRef(environmentId, id));
-    if (thread.archivedAt !== null || thread.deletedAt !== null) {
-      links.delete(childKey);
-      continue;
+  const links = new Map<string, SidebarAutomaticExecutionLink>();
+  if (sinceMs !== null) {
+    for (const link of snapshotLinks) {
+      if (link.createdAtMs >= sinceMs) links.set(link.childKey, link);
     }
-    const createdAtMs = Date.parse(thread.createdAt);
-    if (!Number.isFinite(createdAtMs) || createdAtMs < sinceMs) continue;
-    const nativeParent =
-      lineage.relationshipToParent === "subagent" ? lineage.parentThreadId : null;
-    const launchedBy = thread.source.launchedByThreadId;
-    const owner =
-      nativeParent !== null
-        ? { ref: scopeThreadRef(environmentId, nativeParent), kind: "subagent" as const }
-        : delegatedFrom != null
-          ? {
-              ref: scopeThreadRef(delegatedFrom.environmentId, delegatedFrom.threadId),
-              kind: "peer" as const,
-            }
-          : launchedBy !== undefined
-            ? { ref: scopeThreadRef(environmentId, launchedBy), kind: "launch" as const }
-            : null;
-    if (owner !== null) {
-      links.set(childKey, {
-        childKey,
-        parentKey: scopedThreadKey(owner.ref),
-        createdAtMs,
-        kind: owner.kind,
-      });
+    for (const thread of threads) {
+      const { environmentId, id, lineage, delegatedFrom } = thread;
+      const childKey = scopedThreadKey(scopeThreadRef(environmentId, id));
+      if (thread.archivedAt !== null || thread.deletedAt !== null) {
+        links.delete(childKey);
+        continue;
+      }
+      const createdAtMs = Date.parse(thread.createdAt);
+      if (!Number.isFinite(createdAtMs) || createdAtMs < sinceMs) continue;
+      const nativeParent =
+        lineage.relationshipToParent === "subagent" ? lineage.parentThreadId : null;
+      const launchedBy = thread.source.launchedByThreadId;
+      const owner =
+        nativeParent !== null
+          ? { ref: scopeThreadRef(environmentId, nativeParent), kind: "subagent" as const }
+          : delegatedFrom != null
+            ? {
+                ref: scopeThreadRef(delegatedFrom.environmentId, delegatedFrom.threadId),
+                kind: "peer" as const,
+              }
+            : launchedBy !== undefined
+              ? { ref: scopeThreadRef(environmentId, launchedBy), kind: "launch" as const }
+              : null;
+      if (owner !== null) {
+        links.set(childKey, {
+          childKey,
+          parentKey: scopedThreadKey(owner.ref),
+          createdAtMs,
+          kind: owner.kind,
+        });
+      }
     }
+  }
+  for (const hubLink of hubLinks) {
+    links.set(hubLink.childKey, hubLink);
   }
   return [...links.values()];
 }

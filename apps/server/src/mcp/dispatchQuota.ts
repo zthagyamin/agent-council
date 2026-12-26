@@ -1,4 +1,5 @@
 import {
+  isProviderAvailable,
   OrchestratorMcpFailure,
   type ProviderInstanceId,
   type ServerProvider,
@@ -23,6 +24,44 @@ const creditsAllowed = () => process.env.AGENT_COUNCIL_ALLOW_CODEX_CREDITS === "
 export const STALE_GEMINI_QUOTA_MESSAGE =
   "Gemini needs fresh 5-hour and weekly readings. Wait for the usage monitor to confirm capacity.";
 
+type Subscription = Pick<ServerProvider, "instanceId" | "driver" | "auth">;
+// Compare the identifiers already supplied by this instance, in memory only.
+// Do not include identity fields in receipts, errors or outcome history.
+function sameSubscription(a: Subscription, b: Subscription) {
+  return (
+    a.instanceId === b.instanceId &&
+    a.driver === b.driver &&
+    a.auth.type === b.auth.type &&
+    a.auth.endpoint === b.auth.endpoint &&
+    (a.auth.profileId === undefined || a.auth.profileId === b.auth.profileId) &&
+    (a.auth.workspaceId === undefined || a.auth.workspaceId === b.auth.workspaceId) &&
+    (a.auth.email === undefined || a.auth.email.toLowerCase() === b.auth.email?.toLowerCase())
+  );
+}
+
+/** Shared by route selection and the final dispatch gate. No API keys or custom endpoints. */
+export function readyPeerSubscription(provider: ServerProvider) {
+  const { auth } = provider;
+  if (
+    !isProviderAvailable(provider) ||
+    !provider.enabled ||
+    !provider.installed ||
+    provider.status !== "ready" ||
+    auth.status !== "authenticated" ||
+    auth.endpoint
+  )
+    return false;
+  switch (provider.driver) {
+    case "codex":
+      return auth.type === "chatgpt";
+    case "antigravity":
+      return auth.type === "oauth-personal";
+    case "claudeAgent":
+      return isClaudeProSubscription(provider);
+    default:
+      return false;
+  }
+}
 export function isClaudeProSubscription(provider: ServerProvider) {
   return (
     provider.driver === "claudeAgent" &&
@@ -239,15 +278,15 @@ export const refreshDispatchUsage = Effect.fn("mcp.refreshDispatchUsage")(functi
     .refreshUsage(instanceId)
     .pipe(Effect.catchCause(() => Effect.succeed(providers)));
   const updated = refreshed.find((row) => row.instanceId === instanceId);
-  // Keep the workspace model list, but never graft usage from another plan
-  // onto a previously eligible Claude instance.
+  // A refreshed allowance must still belong to this provider and subscription.
   if (
-    target.driver === "claudeAgent" &&
+    (target.driver === "antigravity" ||
+      target.driver === "codex" ||
+      target.driver === "claudeAgent") &&
     (!updated ||
-      !isClaudeProSubscription(updated) ||
-      !updated.enabled ||
-      !updated.installed ||
-      updated.status !== "ready")
+      !sameSubscription(target, updated) ||
+      !readyPeerSubscription(updated) ||
+      !updated.usageLimits)
   ) {
     return providers.map((row) =>
       row.instanceId === instanceId ? { ...row, usageLimits: undefined } : row,
@@ -273,6 +312,7 @@ export const checkDispatchBudget = Effect.fn("mcp.checkDispatchBudget")(function
     readonly quota: string;
     readonly budgetFallback?: "gemini" | undefined;
     readonly minimumRemaining?: number | undefined;
+    readonly selectedProvider?: Subscription | undefined;
     readonly role?: string | undefined;
     readonly routing?: { readonly reason: string } | undefined;
   },
@@ -294,6 +334,14 @@ export const checkDispatchBudget = Effect.fn("mcp.checkDispatchBudget")(function
   // choosing a route and sending the request, including an automatic alternate.
   if (decision && budget && !blocked) {
     if (
+      !provider ||
+      !readyPeerSubscription(provider) ||
+      (decision.selectedProvider && !sameSubscription(decision.selectedProvider, provider)) ||
+      (decision.quota !== "unknown" && budget.quota === "unknown") ||
+      (decision.routing?.reason === "verified" && budget.quota !== "available")
+    )
+      blocked = "The selected subscription, instance or allowance changed before dispatch.";
+    if (
       decision.role === "reviewer" &&
       provider &&
       ((provider.driver === "claudeAgent" && !isClaudeProSubscription(provider)) ||
@@ -307,15 +355,7 @@ export const checkDispatchBudget = Effect.fn("mcp.checkDispatchBudget")(function
       decision.budgetFallback &&
       (budget.quota !== "available" ||
         budget.remaining < (decision.minimumRemaining ?? 0) ||
-        !provider?.enabled ||
-        !provider.installed ||
-        provider.status !== "ready" ||
-        (provider.driver === "codex" &&
-          (provider.auth.type !== "chatgpt" ||
-            provider.auth.endpoint ||
-            provider.auth.status !== "authenticated")) ||
-        (provider.driver === "claudeAgent" &&
-          (!isClaudeProSubscription(provider) || budget.remaining < 25)))
+        (provider?.driver === "claudeAgent" && budget.remaining < 25))
     ) {
       blocked = "The alternate no longer has the required subscription allowance.";
     } else if (budget.quota === "credits" && decision.quota !== "credits") {

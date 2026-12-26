@@ -276,6 +276,286 @@ function threadShell(projectId: ProjectId, index: number): EnvironmentThreadShel
 }
 
 describe("project folder activity order", () => {
+  it("traverses every visible level and summarizes hidden grandchildren exactly once", async () => {
+    using stack = new DisposableStack();
+    const previous = getClientSettings();
+    stack.defer(() => __setClientSettingsForTests(previous));
+    vi.stubEnv("VITE_T3_SIDEBAR_AUTOMATIC_EXECUTION_SINCE", "2026-01-02T00:00:00Z");
+    stack.defer(() => vi.unstubAllEnvs());
+    __setClientSettingsForTests({ ...DEFAULT_CLIENT_SETTINGS, boringSidebarEnabled: true });
+    const group = project("Lab");
+    const root = {
+      ...threadShell(group.id, 370),
+      title: "Paper desk",
+      pinnedAt: "2026-01-03T00:00:00Z",
+    };
+    const assigned = (index: number, title: string, owner: EnvironmentThreadShell) => {
+      const row = threadShell(group.id, index);
+      return {
+        ...row,
+        title,
+        createdAt: "2026-01-03T00:00:00Z",
+        source: { ...row.source, launchedByThreadId: owner.id },
+      };
+    };
+    const branch = assigned(371, "Trial group", root);
+    const runtime = {
+      status: "running" as const,
+      activeRunId: null,
+      providerInstanceId: root.providerInstanceId,
+      providerName: "Codex",
+      lastError: null,
+      updatedAt: root.updatedAt,
+    };
+    const job = { ...assigned(372, "Run ablation", branch), runtime };
+    const verify = { ...assigned(373, "Check split", branch), hasPendingUserInput: true };
+    const direct = { ...assigned(374, "Recompute", root), runtime, blockedOnThreadWait: true };
+    vi.mocked(useProjects).mockReturnValue([group]);
+    vi.mocked(useQuietThreadShells).mockReturnValue([job, verify, branch, direct, root]);
+    vi.mocked(useEnvironmentScope).mockReturnValue(true);
+    const route = (x: EnvironmentThreadShell) =>
+      vi
+        .mocked(useThreadRouteTarget)
+        .mockReturnValue({ kind: "server", threadRef: scopeThreadRef(x.environmentId, x.id) });
+    route(job);
+    const tree = () => (
+      <SidebarProvider>
+        <div className="flex h-[650px] w-[225px] flex-col">
+          <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+        </div>
+      </SidebarProvider>
+    );
+    await using screen = await render(tree());
+    const rows = () =>
+      Array.from(
+        screen.container.querySelectorAll<HTMLElement>(
+          '[data-thread-item]:not([inert]) [data-testid="sidebar-row-folder"]',
+        ),
+      );
+    await vi.waitFor(() => expect(rows()).toHaveLength(5));
+    const grandchildren = rows().filter(
+      (row) => row.closest("[data-execution-depth]")?.getAttribute("data-execution-depth") === "2",
+    );
+    expect(grandchildren).toHaveLength(2);
+    const [before, last] = grandchildren as [HTMLElement, HTMLElement];
+    const list = [root, branch, job, verify, direct];
+    const rowThread = (target: HTMLElement) =>
+      list.find((x) => target.dataset.sidebarRow?.endsWith(x.id))!;
+    route(rowThread(last));
+    await screen.rerender(tree());
+    await vi.waitFor(() => expect(rows()).toHaveLength(5));
+    await userEvent.keyboard("{Control>}{Shift>}{BracketLeft}{/Shift}{/Control}");
+    await vi.waitFor(() =>
+      expect(screen.router!.state.location.pathname).toContain(rowThread(before).id),
+    );
+    const rootItem = () =>
+      screen.container.querySelector<HTMLElement>('[data-thread-item$="thread-370"]')!;
+    const toggle = () =>
+      rootItem().querySelector<HTMLButtonElement>("[data-testid=sidebar-execution-folder] button")!;
+    expect(toggle()).not.toBeNull();
+    await act(() => toggle().click());
+    await vi.waitFor(() => expect(rows()).toHaveLength(1));
+    expect(rootItem().querySelector("[data-tree-running]")?.textContent).toBe("2");
+    expect(rootItem().querySelector("[data-tree-attention]")?.textContent).toBe("1");
+    const head = screen.getByRole("button", { name: /^Lab/ });
+    await userEvent.click(head);
+    await vi.waitFor(() => expect(rows()).toHaveLength(0));
+    await userEvent.click(screen.getByRole("button", { name: "Running 2" }));
+    await vi.waitFor(() =>
+      expect(screen.container.querySelectorAll("[role=option]")).toHaveLength(2),
+    );
+    const paths = () =>
+      Array.from(screen.container.querySelectorAll("[data-result-path]"), (el) => el.textContent);
+    expect(
+      paths().some((path) => path?.includes("Paper desk") && path.includes("Trial group")),
+    ).toBe(true);
+    await userEvent.click(screen.getByRole("option", { name: /Run ablation/ }));
+    await expect
+      .element(screen.getByRole("button", { name: "Running 2" }))
+      .toHaveAttribute("aria-pressed", "true");
+    await userEvent.click(screen.getByRole("button", { name: "All", exact: true }));
+    await vi.waitFor(() => expect(rows()).toHaveLength(0));
+    await userEvent.click(head);
+    await vi.waitFor(() => expect(rows()).toHaveLength(1));
+    await act(() => toggle().click());
+    await vi.waitFor(() => expect(rows()).toHaveLength(5));
+  });
+
+  it("separates adopted branches from direct work and reveals nested attention through a closed project", async () => {
+    using stack = new DisposableStack();
+    const previous = getClientSettings();
+    stack.defer(() => __setClientSettingsForTests(previous));
+    vi.stubEnv("VITE_T3_SIDEBAR_AUTOMATIC_EXECUTION_SINCE", "2026-01-02T00:00:00Z");
+    stack.defer(() => vi.unstubAllEnvs());
+    __setClientSettingsForTests({ ...DEFAULT_CLIENT_SETTINGS, boringSidebarEnabled: true });
+    const group = project("科研");
+    const owner = {
+      ...threadShell(group.id, 490),
+      title: "论文研究总控",
+      pinnedAt: "2026-02-01T00:00:00Z",
+    };
+    const runtime = {
+      status: "running" as const,
+      activeRunId: null,
+      providerInstanceId: owner.providerInstanceId,
+      providerName: "Codex",
+      lastError: null,
+      updatedAt: owner.updatedAt,
+    };
+    const branch = { ...threadShell(group.id, 491), title: "实验对照与结果验证", runtime };
+    const since = "2026-01-03T00:00:00Z";
+    const row = (id: number, title: string, lead: EnvironmentThreadShell) => {
+      const t = threadShell(group.id, id);
+      return {
+        ...t,
+        title,
+        createdAt: since,
+        source: { ...t.source, launchedByThreadId: lead.id, executionRole: "experiment" },
+      };
+    };
+    const direct = { ...row(492, "复算评价指标", owner), runtime };
+    const working = { ...row(493, "对比不同测试顺序下的新类识别结果", branch), runtime };
+    const pending = { ...row(494, "确认实验分组与样本边界", branch), hasPendingUserInput: true };
+    vi.mocked(useProjects).mockReturnValue([group]);
+    vi.mocked(useThreadRouteTarget).mockReturnValue({
+      kind: "server",
+      threadRef: scopeThreadRef(group.environmentId, owner.id),
+    });
+    const cfg = vi.mocked(useServerConfigs).getMockImplementation()!;
+    stack.defer(() => vi.mocked(useServerConfigs).mockImplementation(cfg));
+    vi.mocked(useServerConfigs).mockReturnValue(
+      new Map([
+        [
+          group.environmentId,
+          {
+            settings: {
+              collaboration: { hubs: { [owner.id]: { lines: { [branch.id]: { since } } } } },
+            },
+            environment: { capabilities: {} },
+            shellThreadFamilies: false,
+          } as unknown as EnvironmentServerConfig,
+        ],
+      ]),
+    );
+    vi.mocked(useQuietThreadShells).mockReturnValue([pending, working, branch, direct, owner]);
+    const style = document.createElement("style");
+    style.textContent = appCss;
+    document.head.append(style);
+    stack.defer(() => style.remove());
+    await using screen = await render(
+      <SidebarProvider>
+        <div className="flex h-[650px] w-[225px] flex-col" data-test-viewport="">
+          <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+        </div>
+      </SidebarProvider>,
+    );
+    const item = (i: number) =>
+      screen.container.querySelector<HTMLElement>(
+        '[data-thread-item$="thread-' + i + '"]:not([inert])',
+      );
+    const toggle = (i: number) =>
+      item(i)!.querySelector<HTMLButtonElement>("[data-testid=sidebar-execution-folder] button")!;
+    await vi.waitFor(() =>
+      expect(item(490)?.querySelector("[data-tree-running]")?.textContent).toBe("3"),
+    );
+    await userEvent.click(toggle(490));
+    await vi.waitFor(() => expect(item(491)).not.toBeNull());
+    expect(item(491)?.querySelector("[data-tree-running]")?.textContent).toBe("2");
+    expect(item(492)).toBeNull();
+    const directButton = screen.getByRole("button", { name: "Direct tasks" });
+    await userEvent.click(directButton);
+    await vi.waitFor(() => expect(item(492)).not.toBeNull());
+    await userEvent.click(directButton);
+    await vi.waitFor(() => expect(item(492)).toBeNull());
+    await userEvent.click(screen.getByRole("button", { name: /^科研/ }));
+    await vi.waitFor(() => expect(item(490)).toBeNull());
+    await userEvent.click(screen.getByRole("button", { name: "Needs you: 1" }));
+    await vi.waitFor(() => expect(screen.router!.state.location.pathname).toContain("thread-494"));
+    await vi.waitFor(() => expect(item(494)).not.toBeNull());
+    expect(item(492)).toBeNull();
+    expect(item(493)?.querySelector("[data-sidebar-row]")?.getAttribute("aria-label")).toContain(
+      working.title,
+    );
+  });
+
+  it("locates the routed child of a settled controller inside project history", async () => {
+    using stack = new DisposableStack();
+    const previous = getClientSettings();
+    stack.defer(() => __setClientSettingsForTests(previous));
+    __setClientSettingsForTests({ ...DEFAULT_CLIENT_SETTINGS, boringSidebarEnabled: true });
+    vi.stubEnv("VITE_T3_SIDEBAR_AUTOMATIC_EXECUTION_SINCE", "2026-01-02T00:00:00Z");
+    stack.defer(() => vi.unstubAllEnvs());
+    const group = project("Archive test");
+    const owner = {
+      ...threadShell(group.id, 581),
+      title: "Older controller",
+      settledOverride: "settled" as const,
+      settledAt: "2026-01-04T00:00:00Z",
+      createdAt: "2026-01-03T00:00:00Z",
+      latestUserMessageAt: "2026-01-03T00:00:00Z",
+    };
+    const leaf = threadShell(group.id, 582);
+    const child = {
+      ...leaf,
+      title: "Older child",
+      createdAt: "2026-01-04T00:00:00Z",
+      source: { ...leaf.source, launchedByThreadId: owner.id },
+    };
+    const recent = [583, 584, 585].map((i) => ({
+      ...threadShell(group.id, i),
+      createdAt: "2026-01-07T00:00:00Z",
+      latestUserMessageAt: "2026-01-07T00:00:00Z",
+    }));
+    vi.mocked(useProjects).mockReturnValue([group]);
+    vi.mocked(useQuietThreadShells).mockReturnValue([...recent, owner, child]);
+    vi.mocked(useThreadRouteTarget).mockReturnValue({
+      kind: "server",
+      threadRef: scopeThreadRef(group.environmentId, child.id),
+    });
+    await using screen = await render(
+      <SidebarProvider>
+        <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+      </SidebarProvider>,
+    );
+    const items = () => screen.container.querySelectorAll("[data-thread-item]:not([inert])");
+    await vi.waitFor(() => expect(items()).toHaveLength(5));
+    await userEvent.click(screen.getByTestId("project-more-threads"));
+    await vi.waitFor(() => expect(items()).toHaveLength(3));
+    await userEvent.click(screen.getByRole("button", { name: "Locate current thread" }));
+    await vi.waitFor(() => expect(items()).toHaveLength(5));
+    await vi.waitFor(() =>
+      expect(document.activeElement?.getAttribute("data-sidebar-row")).toMatch(/thread-582$/),
+    );
+  });
+  it("filters pins without leaking folded sessions or resetting on navigation", async () => {
+    using stack = new DisposableStack();
+    const previous = getClientSettings();
+    stack.defer(() => __setClientSettingsForTests(previous));
+    __setClientSettingsForTests({ ...DEFAULT_CLIENT_SETTINGS, boringSidebarEnabled: true });
+    const group = project("Pinned space");
+    const pinned = { ...threadShell(group.id, 380), pinnedAt: "2026-02-01T00:00:00Z" };
+    vi.mocked(useProjects).mockReturnValue([group]);
+    vi.mocked(useThreadRouteTarget).mockReturnValue(null);
+    vi.mocked(useQuietThreadShells).mockReturnValue([pinned, threadShell(group.id, 381)]);
+    await using screen = await render(
+      <SidebarProvider>
+        <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+      </SidebarProvider>,
+    );
+    const pins = () =>
+      screen.container.querySelector<HTMLButtonElement>('[data-sidebar-activity="pinned"]')!;
+    expect(pins()).not.toBeNull();
+    await act(() => pins().click());
+    await userEvent.click(screen.getByRole("option", { name: /Thread 380/ }));
+    expect(pins().getAttribute("aria-pressed")).toBe("true");
+    expect(screen.container.querySelectorAll("[role=option]")).toHaveLength(1);
+    await act(() => pins().click());
+    await expect
+      .element(screen.getByRole("button", { name: /^Pinned space/ }))
+      .toHaveAttribute("aria-expanded", "false");
+    expect(screen.container.querySelectorAll("[data-thread-item]")).toHaveLength(0);
+  });
+
   it("restores the project list scroll position after checking an empty queue", async () => {
     using stack = new DisposableStack();
     const style = document.createElement("style");
@@ -303,6 +583,7 @@ describe("project folder activity order", () => {
     const viewport = screen.container.querySelector<HTMLElement>(
       '[data-slot="scroll-area-viewport"]',
     )!;
+    await userEvent.click(screen.getByRole("button", { name: /^Long list/ }));
     viewport.scrollTop = 340;
     const top = viewport.scrollTop;
     expect(top).toBeGreaterThan(0);
@@ -391,6 +672,10 @@ describe("project folder activity order", () => {
     await vi.waitFor(() => expect(screen.router!.state.location.pathname).toContain("thread-201"));
     route(child);
     await screen.rerender(tree());
+    await expect
+      .element(screen.getByRole("button", { name: "Needs you 2" }))
+      .toHaveAttribute("aria-pressed", "true");
+    await userEvent.click(screen.getByRole("button", { name: "All", exact: true }));
     await userEvent.click(screen.getByRole("button", { name: "Execution threads 1" }));
     await expect
       .element(screen.getByRole("button", { name: "Execution threads 1" }))
@@ -1188,6 +1473,8 @@ describe("project folder activity order", () => {
         .map((row) =>
           row.querySelector("[data-sidebar-parent]")?.getAttribute("data-sidebar-parent"),
         );
+    expect(parentOf("Thread 1")).toEqual([]);
+    await userEvent.click(screen.getByRole("button", { name: /^folder-pinned/ }));
     await userEvent.click(screen.getByRole("button", { name: /^folder-history/ }));
     await vi.waitFor(() =>
       expect(parentOf("Thread 0")).toEqual([expect.stringMatching(/^folder:/)]),
@@ -1277,15 +1564,17 @@ describe("project folder activity order", () => {
         (item) => item.textContent?.match(names)?.[0],
       );
     const alwaysShown = ["Pinned idle", "Pinned busy", "Waiting on peers", "Unread result"];
-    await vi.waitFor(() => expect(titles()).toEqual(alwaysShown));
-    // The peer's unread result lights nothing; only the user's own hidden rows are counted.
+    await vi.waitFor(() => expect(titles()).toEqual([]));
     const header = screen.getByRole("button", { name: /^order/ });
-    await expect.element(header).toHaveTextContent("ORorder4");
+    expect(header.element().textContent).toContain("Running 2");
+    expect(header.element().textContent).toContain("done");
     await userEvent.click(header);
     await vi.waitFor(() =>
       expect(titles()).toEqual([...alwaysShown, "Idle 7", "Idle 6", "Idle 5"]),
     );
-    expect(screen.container.querySelector('[data-testid="sidebar-execution-folder"]')).toBeNull();
+    await expect
+      .element(screen.getByRole("button", { name: "Execution threads 1" }))
+      .toHaveAttribute("aria-expanded", "false");
     vi.mocked(useThreadRouteTarget).mockReturnValue({
       kind: "server",
       threadRef: scopeThreadRef(pinned.environmentId, pinned.id),

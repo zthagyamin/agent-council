@@ -12,6 +12,7 @@ import {
   TrimmedNonEmptyString,
 } from "./index.ts";
 import {
+  deliveryWorkstream,
   latestProviderTurnForAttempt,
   OrchestrationV2CheckpointFileSummary,
   repositoryRewindCheckpoint,
@@ -743,5 +744,22 @@ describe("withMessageSenderNote", () => {
     [{ createdBy: "agent", creationSource: "server" }, "Hi", "Hi"],
   ] as const)("labels %j's message %j for the provider", (message, text, expected) => {
     expect(withMessageSenderNote(message, text)).toBe(expected);
+  });
+});
+
+describe("deliveryWorkstream", () => {
+  it("derives only known numbered stage forms and preserves explicit workstreams", () => {
+    for (const deliverable of [
+      "series-w01-replay",
+      "series-phase-2-export",
+      "series_stage3",
+      "series-wave-4",
+    ]) {
+      expect(deliveryWorkstream({ deliverable })).toBe("series");
+      expect(deliveryWorkstream({ deliverable, workstream: deliverable })).toBe(deliverable);
+    }
+    for (const deliverable of ["series2", "series-2", "series-phase-model", "series-wavelet-4"]) {
+      expect(deliveryWorkstream({ deliverable })).toBe(deliverable);
+    }
   });
 });

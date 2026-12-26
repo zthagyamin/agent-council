@@ -412,6 +412,7 @@ export function applyServerSettingsPatch(
     projectAgentBrowserAccessOverrides: _legacyBrowserAccess,
     projectAutoPullOverrides: _legacyAutoPull,
     projectScriptOverrides: _legacyScripts,
+    collaboration: collaborationPatch,
     ...patchForMerge
   } = patch;
   const currentBackgroundActivity = normalizeServerBackgroundActivitySettings(current);
@@ -625,6 +626,15 @@ export function applyServerSettingsPatch(
       : {}),
     ...(secretProvidersPatch !== undefined
       ? { secretProviders: mergeSettingsEntries(current.secretProviders, secretProvidersPatch) }
+      : {}),
+    ...(collaborationPatch !== undefined
+      ? {
+          collaboration: {
+            ...current.collaboration,
+            ...collaborationPatch,
+            hubs: mergeSettingsEntries(current.collaboration.hubs, collaborationPatch.hubs ?? {}),
+          },
+        }
       : {}),
     ...(usagePriceOverridesPatch !== undefined
       ? {

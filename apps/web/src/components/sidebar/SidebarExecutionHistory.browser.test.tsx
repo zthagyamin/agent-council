@@ -123,9 +123,10 @@ it.each(["launched", "hand-filed", "roles"] as const)(
       .toHaveAccessibleDescription(
         new RegExp(`Current: ${current}. In history: ${folded}. .*Need attention: 1`),
       );
+    // Direct and historical totals belong in the disclosure details, activity is actionable.
     await expect
-      .element(screen.getByTestId("execution-current-count"))
-      .toHaveTextContent(String(current));
+      .element(screen.getByRole("button", { name: /Need attention: 1.*Waiting work/ }))
+      .toBeVisible();
     await expect.element(screen.getByText("Waiting work").first()).toBeInTheDocument();
     await expect.element(screen.getByText("Open work").first()).toBeInTheDocument();
 

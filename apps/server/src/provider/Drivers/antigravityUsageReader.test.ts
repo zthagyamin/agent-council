@@ -81,7 +81,7 @@ describe("readAntigravityUsage", () => {
       yield* seedDatabase(path.join(dir, "a-usage.db"), (db) =>
         Effect.gen(function* () {
           yield* createTables(db);
-          for (const [idx, id] of [9001, 9002, 1319].entries()) {
+          for (const [idx, id] of [9001, 9002, 1319, 1559, 1525].entries()) {
             yield* db.run("INSERT INTO steps VALUES (?, ?)", [
               idx,
               new Uint8Array(protoBytes(9, [...protoNumber(1, id), ...protoNumber(2, 10)])),
@@ -91,6 +91,8 @@ describe("readAntigravityUsage", () => {
       );
       const first = yield* readAntigravityUsage(dir, 0, cache);
       assert.strictEqual(records(first)[0]?.model, "antigravity-model-9001");
+      assert.strictEqual(records(first)[3]?.model, "gemini-helium");
+      assert.strictEqual(records(first)[4]?.model, "gemini-4-hydrogen");
       const evidence = path.join(dir, "z-names.db");
       yield* seedDatabase(evidence, (db) =>
         Effect.gen(function* () {
@@ -100,6 +102,8 @@ describe("readAntigravityUsage", () => {
               [9001, "Gemini 9.1 Flash (High)"],
               [9002, "Gemini default"],
               [1319, "Gemini 9.2 Flash"],
+              [1559, "Gemini Helium (Thinking High)"],
+              [1525, "Gemini 4 Hydrogen (Thinking High)"],
             ] as const
           ).entries()) {
             yield* db.run("INSERT INTO gen_metadata VALUES (?, ?)", [
@@ -122,6 +126,8 @@ describe("readAntigravityUsage", () => {
           ["gemini-9.1-flash-high", "gemini-9.1-flash"],
           ["antigravity-model-9002", undefined],
           ["gemini-9.2-flash", undefined],
+          ["gemini-helium-thinking-high", "gemini-helium"],
+          ["gemini-4-hydrogen-thinking-high", "gemini-4-hydrogen"],
         ],
       );
       assert.deepStrictEqual(records(yield* readAntigravityUsage(dir, 0, cache)), records(next));

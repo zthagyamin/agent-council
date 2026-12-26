@@ -1,12 +1,12 @@
 import { it, expect } from "@effect/vitest";
 import { routes, resolveCatalogModelForTier } from "./peerCollaboration.ts";
-it("selects the latest published tier without wrapper or custom upgrades across 88 catalog variants", () => {
+it("selects the latest published tier without wrapper or custom upgrades across every routed role", () => {
   const upgrades = {
     astra: "gpt-6.10-astra",
     sol: "gpt-7-sol",
     carbon: "gemini-5-carbon",
     neon: "gemini-5-neon",
-    hydrogen: "gemini-5-hydrogen",
+    helium: "gemini-5-helium",
     opus: "claude-opus-6",
   };
   let cases = 0;
@@ -27,5 +27,19 @@ it("selects the latest published tier without wrapper or custom upgrades across 
       cases++;
     }
   }
-  expect(cases).toBe(88);
+  expect(Object.keys(routes).sort()).toEqual([
+    "analysis",
+    "architecture",
+    "backend",
+    "engineering",
+    "experiment",
+    "implementation",
+    "methods",
+    "paper",
+    "planning",
+    "product",
+    "research",
+    "statistics",
+  ]);
+  expect(cases).toBe(8 * Object.keys(routes).length);
 });

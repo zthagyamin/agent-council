@@ -334,10 +334,12 @@ class AcpModelSelectionError extends Schema.TaggedError<AcpModelSelectionError>(
   "AcpModelSelectionError",
   {
     model: Schema.String,
+    mismatch: Schema.optionalKey(Schema.String),
     cause: Schema.Defect(),
   },
 ) {
   override get message(): string {
+    if (this.mismatch) return this.mismatch;
     return `The agent did not accept the model "${this.model}". Choose another model for this provider, then retry.`;
   }
 }
@@ -541,6 +543,11 @@ export interface AcpAdapterV2Flavor {
    * `reasoningEffort` is its `effortLevel`).
    */
   readonly ownedModelOptionIds?: ReadonlyArray<string>;
+  /** Enforce mandatory settings from the local session snapshot after configure and before use. */
+  readonly appliedSelectionProblem?: (
+    selection: ModelSelection,
+    config: ReadonlyArray<EffectAcpSchema.SessionConfigOption>,
+  ) => string | undefined;
   readonly lockSessionModeToPolicy?: true;
   readonly sessionModeForPolicy?: (
     policy: ProviderAdapter.ProviderAdapterV2RuntimePolicy,
@@ -562,6 +569,11 @@ export interface AcpAdapterV2Flavor {
     readonly readTextFile: (
       request: EffectAcpSchema.ReadTextFileRequest,
       cwd: string | null,
+      context?: {
+        readonly policy?: ProviderAdapter.ProviderAdapterV2RuntimePolicy;
+        readonly sessionKey?: object;
+        readonly turnKey?: string;
+      },
     ) => Effect.Effect<EffectAcpSchema.ReadTextFileResponse, EffectAcpErrors.AcpError>;
     readonly writeTextFile?: (
       request: EffectAcpSchema.WriteTextFileRequest,
@@ -580,7 +592,21 @@ export interface AcpAdapterV2Flavor {
   readonly permissionDisposition?: (
     policy: ProviderAdapter.ProviderAdapterV2RuntimePolicy,
     request: EffectAcpSchema.RequestPermissionRequest,
+    context?: {
+      readonly turnKey?: string;
+      readonly sessionKey?: object;
+      readonly preview?: boolean;
+    },
   ) => AcpPermissionDisposition;
+  /** Optional raw ACP session notification hook invoked before lossy display truncation. */
+  readonly onSessionNotification?: (
+    notification: EffectAcpSchema.SessionNotification,
+    context: {
+      readonly policy: ProviderAdapter.ProviderAdapterV2RuntimePolicy;
+      readonly sessionKey?: object;
+      readonly turnKey: string;
+    },
+  ) => void;
   /**
    * For an agent that ends its turn when a tool call is refused, under a policy where T3 refuses
    * by itself and no user is there to say "go on". `limits` goes with the prompt so the agent
@@ -2173,6 +2199,8 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
     openSession: Effect.fn("AcpAdapterV2.openSession")(
       function* (input: ProviderAdapter.ProviderAdapterV2OpenSessionInput) {
         const sessionScope = yield* Effect.scope;
+        // Distinct even when a provider is shared by concurrently active chats.
+        const sessionKey = {};
         let itemIdentityVersion: 2 | undefined =
           input.initialProviderItemIdentityVersion ??
           (input.initialNativeThreadId === undefined ? 2 : undefined);
@@ -7413,6 +7441,12 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               ) {
                 yield* publishSessionConfiguration(runtime);
               }
+              const activeForNotification = yield* Ref.get(activeTurn);
+              flavor.onSessionNotification?.(notification, {
+                sessionKey,
+                policy: activeForNotification?.input.runtimePolicy ?? latestRuntimePolicy,
+                turnKey: activeForNotification?.providerTurnId ?? "__idle__",
+              });
               const normalized = flavor.normalizeSessionUpdate?.(notification) ?? notification;
               // Turn projection misses compactions that finish while idle or after settlement.
               if (
@@ -7596,9 +7630,15 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           const clientFileSystem = flavor.clientFileSystem;
           if (clientFileSystem !== undefined) {
             yield* targetRuntime.handleReadTextFile((request) =>
-              clientPolicyContext.pipe(
-                Effect.flatMap(({ policy }) => clientFileSystem.readTextFile(request, policy.cwd)),
-              ),
+              Effect.gen(function* () {
+                const { policy } = yield* clientPolicyContext;
+                const active = yield* Ref.get(activeTurn);
+                return yield* clientFileSystem.readTextFile(request, policy.cwd, {
+                  sessionKey,
+                  policy: active?.input.runtimePolicy ?? policy,
+                  turnKey: active?.providerTurnId ?? "__idle__",
+                });
+              }),
             );
             const writeTextFile = clientFileSystem.writeTextFile;
             if (writeTextFile !== undefined) {
@@ -7665,9 +7705,18 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               const dispositionFor = (
                 policy: ProviderAdapter.ProviderAdapterV2RuntimePolicy,
                 request: EffectAcpSchema.RequestPermissionRequest = params,
-              ) => (flavor.permissionDisposition ?? acpPermissionDisposition)(policy, request);
+                context?: { readonly turnKey?: string; readonly preview?: boolean },
+              ) =>
+                (flavor.permissionDisposition ?? acpPermissionDisposition)(policy, request, {
+                  ...context,
+                  sessionKey,
+                });
               if (
-                (followsAgentWorkState && dispositionFor(latestRuntimePolicy) === "ask") ||
+                (followsAgentWorkState &&
+                  dispositionFor(latestRuntimePolicy, params, {
+                    turnKey: trackedTurn?.providerTurnId ?? "__idle__",
+                    preview: true,
+                  }) === "ask") ||
                 (postSettleContinuationEnabled && flavor.wakeOnDetachedRequest)
               ) {
                 if (!(yield* awaitRequestTurn(handlerGeneration)))
@@ -7679,9 +7728,8 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   const context = followsAgentWorkState
                     ? yield* Ref.get(activeTurn)
                     : yield* activeContext;
-                  // Kiro leaves the tool's kind off its permission request and Antigravity can
-                  // omit rawInput. Both were on the earlier `tool_call`, so merge them from the
-                  // tracked call: policy needs them to tell read-only inspection from writes.
+                  // Kiro may omit the kind and Antigravity the raw input. Recover both
+                  // from the original tool call before applying the permission policy.
                   const knownTool = context?.tools.get(params.toolCall.toolCallId);
                   const knownKind = knownTool?.kind;
                   const knownRawInput =
@@ -7705,6 +7753,10 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     resolvedToolCall === params.toolCall
                       ? params
                       : { ...params, toolCall: resolvedToolCall },
+                    {
+                      turnKey: context?.providerTurnId ?? "__idle__",
+                      preview: false,
+                    },
                   );
                   if (disposition === "allow") {
                     const optionId = selectAutoApprovedPermissionOption(answerableParams);
@@ -8402,7 +8454,20 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
 
         const validateModelSelection = Effect.fn("AcpAdapterV2.validateModelSelection")(function* (
           modelSelection: ModelSelection,
+          configured = false,
         ) {
+          if (configured && flavor.appliedSelectionProblem && modelSelection.options?.length) {
+            const mismatch = flavor.appliedSelectionProblem(
+              modelSelection,
+              yield* runtime.getConfigOptions,
+            );
+            if (mismatch)
+              return yield* new AcpModelSelectionError({
+                model: modelSelection.model,
+                mismatch,
+                cause: EffectAcpErrors.AcpRequestError.invalidParams(mismatch),
+              });
+          }
           const model = flavor.resolveModelId?.(modelSelection) ?? modelSelection.model;
           if (
             flavor.applyModelSelection !== undefined ||
@@ -8695,7 +8760,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               nativeBuildConfigurationBySessionId.delete(startResult.sessionId);
             }
           }
-          yield* validateModelSelection(modelSelection);
+          yield* validateModelSelection(modelSelection, true);
           yield* Ref.set(configuredModes, yield* readModes);
           yield* Ref.set(configuredRuntimeMode, runtimePolicy.runtimeMode);
           yield* publishSessionConfiguration(runtime);
@@ -9438,6 +9503,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             hasT3Mcp: mcpSession !== undefined,
             hasDeviceTools: mcpSession?.capabilities?.has("device") === true,
             assignedLeaf: turnInput.runtimePolicy.assignedLeaf === true,
+            coordinatorHub: turnInput.runtimePolicy.coordinatorHub === true,
           } satisfies T3AcpInstructionState;
           const userText =
             flavor.rewriteUserText === undefined
@@ -9951,7 +10017,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 providerThreadId: turnInput.providerThread.id,
               });
             }
-            yield* validateModelSelection(turnInput.modelSelection);
+            yield* validateModelSelection(turnInput.modelSelection, true);
             yield* Ref.set(lastTurnRoute, {
               threadId: turnInput.threadId,
               providerThreadId: turnInput.providerThread.id,

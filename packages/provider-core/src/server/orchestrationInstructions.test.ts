@@ -43,6 +43,7 @@ it("keeps delivery and acceptance policy on the MCP-enabled system and first ACP
       "t3_thread_peek",
       'context:"reset"',
       "Codex Astra",
+      "Gemini Helium",
       "existing credits",
       "weekly limit",
       "alsoWaitFor",

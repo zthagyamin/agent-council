@@ -15,10 +15,13 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
+// @effect-diagnostics-next-line nodeBuiltinImport:off
+import * as NodePath from "node:path";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as ServerSettings from "../serverSettings.ts";
 import * as WorkspaceFolders from "../workspace/WorkspaceFolders.ts";
+import { hubOf } from "./hub.ts";
 import * as ProjectStore from "./ProjectStore.ts";
 
 export class RuntimePolicyResolveError extends Schema.TaggedError<RuntimePolicyResolveError>()(
@@ -261,10 +264,21 @@ export const layerFromProjectStore: Layer.Layer<
           input.thread.runtimeMode,
           supportedRuntimeModes,
         );
+        const currentSettings = yield* getSettings.pipe(Effect.orElseSucceed(() => undefined));
         const advisoryReadOnly = isAdvisoryReadOnlyThread({
           ...input.thread,
           runtimeMode: resolvedRuntimeMode,
         });
+        const hubEntry =
+          currentSettings !== undefined ? hubOf(currentSettings, input.thread.id) : undefined;
+        const coordinatorHub = hubEntry !== undefined;
+        const analysisWritePaths =
+          (input.thread.executionRole === "analysis" ||
+            input.thread.deliveryClaim?.role === "analysis") &&
+          cwd !== null &&
+          (input.thread.deliveryClaim?.writePaths.length ?? 0) > 0
+            ? input.thread.deliveryClaim!.writePaths.map((entry) => NodePath.resolve(cwd, entry))
+            : undefined;
         return ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
           runtimeMode: resolvedRuntimeMode,
           interactionMode: input.thread.interactionMode,
@@ -273,6 +287,16 @@ export const layerFromProjectStore: Layer.Layer<
           ...(advisoryReadOnly && !(yield* resumeRefusedPeers)
             ? { resumeAfterRefusal: false }
             : {}),
+          ...(coordinatorHub
+            ? {
+                coordinatorHub: true,
+                coordinatorHubPolicy: {
+                  ledger: hubEntry.ledger,
+                  ...(hubEntry.scripts?.length ? { scripts: hubEntry.scripts } : {}),
+                },
+              }
+            : {}),
+          ...(analysisWritePaths !== undefined ? { allowedWritePaths: analysisWritePaths } : {}),
           ...(isAssignedLeafThread({ ...input.thread, userTakenOver: input.userTakenOver })
             ? { assignedLeaf: true }
             : {}),

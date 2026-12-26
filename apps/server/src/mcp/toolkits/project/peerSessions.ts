@@ -1,5 +1,5 @@
 import {
-  type CommandId,
+  CommandId,
   deliveryWorkstream,
   peerModelFamily,
   type MessageId,
@@ -17,6 +17,7 @@ import * as Effect from "effect/Effect";
 import { continuationPlan } from "../../../orchestration-v2/DelegationSession.ts";
 import { DeliveryIntent } from "../../../orchestration-v2/Delivery.ts";
 import { DispatchModeLimit } from "../../../orchestration-v2/DispatchModeLimit.ts";
+import { peerSeatKey } from "../../../orchestration-v2/PeerSeatIdentity.ts";
 import * as ThreadManagement from "../../../orchestration-v2/ThreadManagementService.ts";
 import { contextRisk, checkNote } from "../../peerContext.ts";
 import { assertSameLink } from "../../linkOrigin.ts";
@@ -60,6 +61,7 @@ interface Request {
   readonly messageId: MessageId;
   readonly projectId: ProjectId;
   readonly assignment: Assignment;
+  readonly title?: string | undefined;
   readonly text: string;
   readonly attachments?: ThreadManagement.ThreadManagementSendInput["attachments"];
 }
@@ -155,28 +157,26 @@ export const replayPeerSend = Effect.fn("mcp.replayPeerSend")(function* (
   };
 });
 
-export const continuePeer = Effect.fn("mcp.continuePeer")(function* (
-  request: Request,
-  input: {
-    readonly modelSelection: ModelSelection;
-    readonly runtimeMode: RuntimeMode;
-    readonly interactionMode: ProviderInteractionMode;
-    readonly worktreePath: string | null;
-    readonly quota: typeof PeerDecision.Type.quota;
-    readonly routing?: typeof PeerDecision.Type.routing;
-    readonly budgetFallback?: "gemini";
-    readonly outputSchema?: ThreadManagement.ThreadManagementSendInput["outputSchema"];
-  },
-) {
-  const { context, assignment, text, projectId, commandId, messageId } = request;
-  const { caller, threads } = context;
-  const entries = yield* threads
-    .listActiveShellIndex({
-      projectId,
-      owner: caller.id,
-      prefix: "Assigned peer: ",
-    })
-    .pipe(Effect.mapError(unavailable));
+export type PeerSeat = {
+  readonly thread: OrchestrationV2ThreadShell;
+  readonly retired: boolean;
+  readonly mayBeLive: boolean;
+};
+
+// The same ordered snapshot drives continuity and dispatch. The dispatch transaction
+// still checks the chosen seat, so a concurrent change cannot silently redirect work.
+export const readPeerSeats = Effect.fn("mcp.readPeerSeats")(function* (request: Request) {
+  const {
+    projectId,
+    context: { caller, threads },
+  } = request;
+  const seats: PeerSeat[] = [];
+  if (request.assignment.blind) return seats;
+  const entries = yield* threads.listActiveShellIndex({
+    projectId,
+    owner: caller.id,
+    prefix: "Assigned peer: ",
+  });
   const candidates = entries
     .filter(
       (row) =>
@@ -191,6 +191,89 @@ export const continuePeer = Effect.fn("mcp.continuePeer")(function* (
         (b.createdAt ? DateTime.toEpochMillis(b.createdAt) : 0) -
         (a.createdAt ? DateTime.toEpochMillis(a.createdAt) : 0),
     );
+  for (const candidate of candidates) {
+    const thread = yield* threads.getThreadShell(candidate.id);
+    if (
+      !thread ||
+      !ownerMatches(thread, caller.id, projectId) ||
+      (thread.delivery?.isolated && !thread.delivery.parallelSeat) ||
+      thread.delivery?.blind ||
+      !thread.executionRole
+    )
+      continue;
+    const retired = !!(
+      thread.archivedAt ||
+      thread.settledOverride === "settled" ||
+      thread.snoozedUntil ||
+      thread.latestUserAuthoredMessageAt ||
+      thread.goal
+    );
+    seats.push({ thread, retired, mayBeLive: !!candidate.mayBeLive });
+  }
+  return seats;
+}, Effect.mapError(unavailable));
+
+export function priorDeliveryModel(
+  seats: readonly PeerSeat[],
+  assignment: Assignment,
+  worktreePath: string | null,
+  chatPerTopic: boolean,
+): ModelSelection | undefined {
+  if (
+    assignment.fresh ||
+    assignment.blind ||
+    assignment.context === "reset" ||
+    !assignment.deliverable
+  )
+    return;
+  const topic = deliveryWorkstream(assignment);
+  const current = seats.find(
+    ({ thread }) =>
+      thread.executionRole === assignment.role &&
+      !thread.delivery?.parallelSeat &&
+      !thread.delivery?.blind &&
+      !thread.delivery?.isolated &&
+      thread.worktreePath === worktreePath &&
+      thread.delivery?.experimentLane === assignment.experimentLane &&
+      (!chatPerTopic || (thread.delivery && deliveryWorkstream(thread.delivery) === topic)) &&
+      (assignment.role !== "reviewer" ||
+        (thread.delivery?.reviewOf === assignment.reviewOf &&
+          thread.delivery?.reviewKind === assignment.reviewKind)),
+  );
+  if (!current || current.retired) return;
+  const { thread } = current;
+  if (
+    !thread.delivery ||
+    (thread.delivery.deliverable !== assignment.deliverable && assignment.context !== "continue") ||
+    deliveryWorkstream(thread.delivery) !== topic ||
+    thread.delivery.role !== assignment.role ||
+    thread.providerInstanceId !== thread.modelSelection.instanceId
+  )
+    return;
+  return thread.modelSelection;
+}
+
+export const continuePeer = Effect.fn("mcp.continuePeer")(function* (
+  request: Request,
+  input: {
+    readonly modelSelection: ModelSelection;
+    readonly runtimeMode: RuntimeMode;
+    readonly interactionMode: ProviderInteractionMode;
+    readonly worktreePath: string | null;
+    /** A coordinator keeps a chat per workstream, where others keep one per role. */
+    readonly chatPerTopic?: boolean;
+    readonly candidates?: readonly PeerSeat[] | undefined;
+    readonly basis?: typeof PeerDecision.Type.basis;
+    readonly quota: typeof PeerDecision.Type.quota;
+    readonly routing?: typeof PeerDecision.Type.routing;
+    readonly budgetFallback?: "gemini";
+    readonly outputSchema?: ThreadManagement.ThreadManagementSendInput["outputSchema"];
+  },
+) {
+  const { context, assignment, text, projectId, commandId, messageId } = request;
+  if (assignment.blind) return { teamSeats: [] };
+  const { caller, threads } = context;
+  const candidates = input.candidates ?? (yield* readPeerSeats(request));
   const teamSeatMap = new Map<string, NonNullable<typeof PeerDecision.Type.teamSeats>[number]>();
   const targetFamily = peerModelFamily(input.modelSelection.instanceId, input.modelSelection.model);
   type Seat = { readonly thread: OrchestrationV2ThreadShell; readonly busy: boolean };
@@ -205,27 +288,32 @@ export const continuePeer = Effect.fn("mcp.continuePeer")(function* (
       caller.worktreePath === thread.worktreePath &&
       caller.branch !== thread.branch
     );
+  const topicOf = (thread: OrchestrationV2ThreadShell) =>
+    thread.delivery ? deliveryWorkstream(thread.delivery) : undefined;
+  const topic = deliveryWorkstream(assignment);
+  const targetKey = peerSeatKey({
+    role: assignment.role,
+    family: targetFamily,
+    worktreePath: input.worktreePath,
+    lane: assignment.experimentLane,
+    workstream: topic,
+    chatPerTopic: !!input.chatPerTopic,
+  });
   let targetRetired = false;
   for (const candidate of candidates) {
-    const thread = yield* threads.getThreadShell(candidate.id).pipe(Effect.mapError(unavailable));
-    if (
-      !thread ||
-      !ownerMatches(thread, caller.id, projectId) ||
-      (thread.delivery?.isolated && !thread.delivery.parallelSeat) ||
-      thread.delivery?.blind ||
-      !thread.executionRole
-    )
-      continue;
+    const thread = candidate.thread;
+    if (!thread.executionRole) continue;
     const family = peerModelFamily(thread.providerInstanceId, thread.modelSelection.model);
     const lane = thread.delivery?.experimentLane;
-    const seatKey = `${thread.executionRole}\0${thread.executionRole === "reviewer" ? family : ""}\0${thread.worktreePath ?? ""}\0${lane ?? ""}`;
-    const retired = !!(
-      thread.archivedAt ||
-      thread.settledOverride === "settled" ||
-      thread.snoozedUntil ||
-      thread.latestUserAuthoredMessageAt ||
-      thread.goal
-    );
+    const seatKey = peerSeatKey({
+      role: thread.executionRole,
+      family,
+      worktreePath: thread.worktreePath,
+      lane,
+      workstream: topicOf(thread),
+      chatPerTopic: !!input.chatPerTopic,
+    });
+    const retired = candidate.retired;
     const busy = !!(
       candidate.mayBeLive ||
       thread.activeRunId ||
@@ -241,7 +329,7 @@ export const continuePeer = Effect.fn("mcp.continuePeer")(function* (
       (assignment.role !== "reviewer" || family === targetFamily) &&
       thread.worktreePath === input.worktreePath;
     if (sameRole && busy) occupied.push(thread.id);
-    const matches = sameRole && lane === assignment.experimentLane;
+    const matches = seatKey === targetKey && (!input.chatPerTopic || topic !== undefined);
     if (thread.delivery?.parallelSeat) {
       // The chat container may be reused, but never the isolated provider session.
       if (
@@ -268,7 +356,7 @@ export const continuePeer = Effect.fn("mcp.continuePeer")(function* (
         ...(lane ? { experimentLane: lane } : {}),
         state: busy ? "busy" : "idle",
         threadId: thread.id,
-        workstream: thread.delivery ? (deliveryWorkstream(thread.delivery) ?? null) : null,
+        workstream: topicOf(thread) ?? null,
         family,
       });
     }
@@ -296,11 +384,13 @@ export const continuePeer = Effect.fn("mcp.continuePeer")(function* (
     if (busy) {
       if (assignment.fresh) return { parallel: true, teamSeats };
       return yield* invalid(
-        "The " +
-          assignment.role +
-          " peer is busy. Use t3_thread_wait for " +
-          id +
-          " or queue with t3_thread_send.",
+        input.chatPerTopic
+          ? `The ${topic} chat (${id}) is busy. After its result arrives, retry this assignment on the same workstream. No work was started.`
+          : "The " +
+              assignment.role +
+              " peer is busy. Use t3_thread_wait for " +
+              id +
+              " or queue with t3_thread_send.",
       );
     }
     const recovering = thread.status === "failed" || thread.status === "interrupted";
@@ -356,11 +446,27 @@ export const continuePeer = Effect.fn("mcp.continuePeer")(function* (
         }),
         Effect.mapError(threadManagementFailure),
       );
+    const requestedTitle = request.title?.trim();
+    const updatedTitle =
+      requestedTitle && requestedTitle !== thread.title
+        ? yield* Effect.suspend(() =>
+            threads.dispatch({
+              type: "thread.metadata.update",
+              commandId: CommandId.make(`${commandId}:title`),
+              threadId: id,
+              title: requestedTitle,
+            }),
+          ).pipe(
+            Effect.as(requestedTitle),
+            Effect.catchCause(() => Effect.succeed(thread.title)),
+          )
+        : thread.title;
+    const otherSeats = teamSeats.filter((seat) => seat.threadId !== id);
     return {
       result: {
         threadId: id,
         projectId,
-        link: McpInvocationContext.threadLinkFor(context.scope, id, thread.title),
+        link: McpInvocationContext.threadLinkFor(context.scope, id, updatedTitle),
         modelSelection,
         runId: result.run.id,
         status: result.run.status,
@@ -374,9 +480,10 @@ export const continuePeer = Effect.fn("mcp.continuePeer")(function* (
               }
             : {}),
           quota: input.quota,
+          ...(input.basis ? { basis: input.basis } : {}),
           ...(input.routing ? { routing: input.routing } : {}),
           ...(input.budgetFallback ? { budgetFallback: input.budgetFallback } : {}),
-          teamSeats,
+          ...(otherSeats.length ? { teamSeats: otherSeats } : {}),
           session: resetReason ? ("reset" as const) : ("reused" as const),
           ...(resetReason ? { resetReason } : {}),
           ...(health?.reason ? { reason: health.reason } : {}),

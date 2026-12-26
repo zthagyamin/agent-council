@@ -89,6 +89,7 @@ const decodeThreadSearchResult = Schema.decodeUnknownEffect(
 const layerThreadToolkit = McpHttpServer.layerThreadToolkit.pipe(
   Layer.provide(Layer.mock(ThreadSearch.ThreadSearch)({})),
   Layer.provide(Layer.mock(ScheduledTaskService.ScheduledTaskService)({})),
+  Layer.provide(ServerSettings.layerTest()),
   Layer.provide(Layer.mock(PeerForwarding.PeerForwarding)({})),
   Layer.provide(Layer.mock(PeerLinkRequests.PeerLinkRequests)({})),
   Layer.provide(Layer.mock(PeerLinks.PeerLinks)({})),
@@ -677,6 +678,112 @@ it.effect("rejects an unknown organize target instead of archiving the calling t
   );
 });
 
+it.effect("rejects a coordinator organizing another chat it did not start", () => {
+  const dispatched: Array<unknown> = [];
+  const ownExecutor = ThreadId.make("mcp:launch:own-exec");
+  const ownBranch = ThreadId.make("mcp:launch:own-branch");
+  const foreign = ThreadId.make("other-thread");
+  const shellFor = (id: ThreadId) => ({
+    ...McpToolAccessTestkit.liveThreadShell(id),
+    ...(id === ownExecutor ? { launchedByThreadId: threadId } : {}),
+  });
+  return Effect.gen(function* () {
+    const server = yield* McpServer.McpServer;
+    const organize = (args: Record<string, unknown>) =>
+      server
+        .callTool({ name: "t3_thread_organize", arguments: args })
+        .pipe(
+          Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
+          Effect.provideService(McpSchema.McpServerClient, client),
+        );
+    const blocked = yield* organize({ action: "archive", threadId: foreign });
+    expect(declaredFailure(blocked)).toMatchObject({
+      code: "invalid_request",
+      message: expect.stringContaining("chats it started"),
+    });
+    expect(dispatched).toEqual([]);
+    expect((yield* organize({ action: "pin" })).isError).not.toBe(true);
+    expect((yield* organize({ action: "archive", threadId: ownExecutor })).isError).not.toBe(true);
+    expect((yield* organize({ action: "archive", threadId: ownBranch })).isError).not.toBe(true);
+    expect(dispatched).toHaveLength(3);
+
+    // Root hub can attach and detach an existing same-project chat as a line, and owns it once attached.
+    const attachOk = yield* organize({ action: "attach_line", threadId: foreign });
+    expect(attachOk.isError).not.toBe(true);
+    expect((yield* organize({ action: "archive", threadId: foreign })).isError).not.toBe(true);
+    expect(dispatched).toHaveLength(4);
+
+    // Detaching revokes ownership immediately.
+    const detachOk = yield* organize({ action: "detach_line", threadId: foreign });
+    expect(detachOk.isError).not.toBe(true);
+    const blockedAgain = yield* organize({ action: "archive", threadId: foreign });
+    expect(declaredFailure(blockedAgain)).toMatchObject({
+      code: "invalid_request",
+      message: expect.stringContaining("chats it started"),
+    });
+
+    // Cannot attach self or disable another chat.
+    const selfAttach = yield* organize({ action: "attach_line", threadId });
+    expect(declaredFailure(selfAttach)).toMatchObject({
+      code: "invalid_request",
+      message: expect.stringContaining("cannot attach itself"),
+    });
+    // Strict coordinator cannot disable itself or change its own ledger (user uses sidebar menu).
+    const selfDisable = yield* organize({ action: "disable_hub" });
+    expect(declaredFailure(selfDisable)).toMatchObject({
+      code: "invalid_request",
+      message: expect.stringContaining("cannot disable coordinator mode"),
+    });
+    const selfMoveLedger = yield* organize({
+      action: "enable_hub",
+      ledger: "C:\\hub-escaped\\ledger.md",
+    });
+    expect(declaredFailure(selfMoveLedger)).toMatchObject({
+      code: "invalid_request",
+      message: expect.stringContaining("cannot change its own ledger"),
+    });
+    const foreignDisable = yield* organize({ action: "disable_hub", threadId: foreign });
+    expect(declaredFailure(foreignDisable)).toMatchObject({
+      code: "invalid_request",
+      message: expect.stringContaining("cannot disable coordinator mode"),
+    });
+  }).pipe(
+    Effect.provide(
+      McpHttpServer.layerThreadToolkit.pipe(
+        Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+        Layer.provide(NodeCrypto.layer),
+        Layer.provide(
+          ServerSettings.layerTest({
+            collaboration: {
+              hubs: {
+                [threadId]: { ledger: "C:\\hub\\ledger.md" },
+                [ownBranch]: { ledger: "C:\\branch\\ledger.md", parent: threadId },
+              },
+            },
+          }),
+        ),
+        Layer.provide(Layer.mock(ThreadSearch.ThreadSearch)({})),
+        Layer.provide(Layer.mock(ScheduledTaskService.ScheduledTaskService)({})),
+        Layer.provide(Layer.mock(PeerForwarding.PeerForwarding)({})),
+        Layer.provide(Layer.mock(PeerLinkRequests.PeerLinkRequests)({})),
+        Layer.provide(Layer.mock(PeerLinks.PeerLinks)({})),
+        Layer.provide(
+          Layer.mock(ThreadManagement.ThreadManagementService)({
+            getThreadShell: (id) => Effect.succeed(shellFor(id)),
+            getProjectThreadRecords: ({ threadId: id }) =>
+              Effect.succeed(McpToolAccessTestkit.idleThreadProjection(shellFor(id))),
+            listActiveShellIndex: () => Effect.succeed([]),
+            dispatch: (command) => {
+              dispatched.push(command);
+              return Effect.succeed({ sequence: dispatched.length } as never);
+            },
+          }),
+        ),
+      ),
+    ),
+  );
+});
+
 it.effect("keeps unexpected handler defects private through the production registration", () =>
   Effect.gen(function* () {
     const server = yield* McpServer.McpServer;
@@ -937,6 +1044,7 @@ it.effect("search names the calling thread, so an agent can tell its own match a
       McpHttpServer.layerThreadToolkit.pipe(
         Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
         Layer.provide(NodeCrypto.layer),
+        Layer.provide(ServerSettings.layerTest()),
         Layer.provide(McpToolAccessTestkit.liveThreadsLayer),
         Layer.provide(
           Layer.mock(ThreadSearch.ThreadSearch)({
@@ -1178,6 +1286,7 @@ it.effect.each([
       McpHttpServer.layerThreadToolkit.pipe(
         Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
         Layer.provide(NodeCrypto.layer),
+        Layer.provide(ServerSettings.layerTest()),
         Layer.provide(Layer.mock(ThreadManagement.ThreadManagementService)({})),
         Layer.provide(Layer.mock(ThreadSearch.ThreadSearch)({})),
         Layer.provide(Layer.mock(PeerForwarding.PeerForwarding)({})),
@@ -1217,6 +1326,7 @@ it.effect("run_scheduled_task_now reports why a started run failed to dispatch",
       McpHttpServer.layerThreadToolkit.pipe(
         Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
         Layer.provide(NodeCrypto.layer),
+        Layer.provide(ServerSettings.layerTest()),
         Layer.provide(Layer.mock(ThreadManagement.ThreadManagementService)({})),
         Layer.provide(Layer.mock(ThreadSearch.ThreadSearch)({})),
         Layer.provide(Layer.mock(PeerForwarding.PeerForwarding)({})),

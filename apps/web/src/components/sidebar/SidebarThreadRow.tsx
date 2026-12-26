@@ -51,6 +51,7 @@ import {
   ClockIcon,
   FolderGit2Icon,
   GitBranchIcon,
+  GitForkIcon,
   GripVerticalIcon,
   MessageCircleQuestionIcon,
   PinIcon,
@@ -771,6 +772,36 @@ function ThreadAgentMark({
   );
 }
 
+// Horizontal geometry of folder rows by tree depth. The title starts at 32/44/54px, behind a
+// 20px gutter that holds the expand control or the row's identity mark. On touch screens
+// --tree-shift widens the strip before the gutter so the reorder handle stays reachable.
+const FOLDER_ROW_GEOMETRY = {
+  0: {
+    height: "min-h-9",
+    title: "ps-[calc(2rem+var(--tree-shift,0px))]",
+    gutter: "start-[calc(0.75rem+var(--tree-shift,0px))]",
+    activeBar: "after:start-0.5",
+    handle: "start-[calc(0.25rem+var(--tree-shift,0px))] w-7",
+    handleBesideControl: "start-0 w-[calc(0.75rem+var(--tree-shift,0px))]",
+  },
+  1: {
+    height: "min-h-[34px]",
+    title: "ps-[calc(2.75rem+var(--tree-shift,0px))]",
+    gutter: "start-[calc(1.5rem+var(--tree-shift,0px))]",
+    activeBar: "after:start-[calc(1.3125rem+var(--tree-shift,0px))]",
+    handle: "start-[calc(1rem+var(--tree-shift,0px))] w-7",
+    handleBesideControl: "start-1 w-[calc(1.25rem+var(--tree-shift,0px))]",
+  },
+  2: {
+    height: "min-h-8",
+    title: "ps-[calc(3.375rem+var(--tree-shift,0px))]",
+    gutter: "start-[calc(2.125rem+var(--tree-shift,0px))]",
+    activeBar: "after:start-[calc(2rem+var(--tree-shift,0px))]",
+    handle: "start-[calc(1.625rem+var(--tree-shift,0px))] w-7",
+    handleBesideControl: "start-3.5 w-[calc(1.25rem+var(--tree-shift,0px))]",
+  },
+} as const;
+
 type SidebarThreadRowProps = {
   thread: SidebarThreadSummary;
   // "folder" is a one-line row inside a boring sidebar project folder;
@@ -785,6 +816,12 @@ type SidebarThreadRowProps = {
   sortable?: SortableThreadRowBag | undefined;
   folderReorder?: { onMove: (direction: -1 | 1) => void; dropTarget?: boolean } | undefined;
   inExecutionFolder?: boolean | undefined;
+  executionDepth?: 0 | 1 | 2 | undefined;
+  treeRole?: "root-hub" | "branch" | undefined;
+  /** Expand button (size-5, unpositioned) for the gutter before a folder row's title. */
+  treeControl?: ReactNode;
+  /** Descendant activity and optional attention action before the hover actions. */
+  treeSummary?: ReactNode;
   taskRole?: string | undefined;
   teamMember?: boolean | undefined;
   dropVerb: SidebarDropVerb | null;
@@ -1212,7 +1249,9 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
       </span>
     ) : null;
 
-  const assignmentLabel = props.inExecutionFolder ? thread.source.delivery?.label : undefined;
+  const effectiveDepth: 0 | 1 | 2 = props.executionDepth ?? (props.inExecutionFolder ? 1 : 0);
+  const inExecution = effectiveDepth > 0;
+  const assignmentLabel = inExecution ? thread.source.delivery?.label : undefined;
   const lane = thread.source.delivery?.experimentLane;
   const taskRole =
     lane === "prediction"
@@ -1244,6 +1283,16 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
     isActive: props.isActive,
   });
 
+  const inFolder = variant === "folder" || variant === "folder-multiline";
+  const treeControl = inFolder ? props.treeControl : undefined;
+  const treeSummary = inFolder ? props.treeSummary : undefined;
+  // Rows worth reading in full may take a second line; quiet ones stay on one.
+  const titleMayWrap =
+    inFolder &&
+    !isRenaming &&
+    !isRegeneratingTitle &&
+    (props.treeRole !== undefined || props.isActive || isUnread || isWoke || status !== "ready");
+
   const title = isRenaming ? (
     <ThreadRenameInput
       title={renamingTitle}
@@ -1255,18 +1304,35 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
     <span
       ref={isRegeneratingTitle ? observeVisibleAnimation : undefined}
       className={cn(
-        "min-w-0 flex-1 text-start text-sm transition-opacity motion-reduce:transition-none",
-        shouldRecede ? "font-normal" : "font-medium",
+        "min-w-0 flex-1 text-start transition-opacity motion-reduce:transition-none",
+        effectiveDepth === 2 ? "text-xs" : "text-sm",
+        props.treeRole === "root-hub"
+          ? "font-semibold"
+          : props.treeRole === "branch"
+            ? "font-medium"
+            : effectiveDepth === 2
+              ? props.isActive || isUnread || isWoke
+                ? "font-medium"
+                : "font-normal"
+              : shouldRecede
+                ? "font-normal"
+                : "font-medium",
         isRegeneratingTitle
           ? "relative truncate text-muted-foreground"
           : variant !== "slim"
             ? cn(
-                "truncate",
-                shouldRecede
+                titleMayWrap ? "line-clamp-2 text-balance leading-4.5 wrap-anywhere" : "truncate",
+                effectiveDepth === 2 &&
+                  !props.isActive &&
+                  !isUnread &&
+                  !isWoke &&
+                  status !== "working"
                   ? "text-foreground/75 group-hover/sidebar-row:text-foreground group-focus-visible/sidebar-row:text-foreground"
-                  : status === "failed" && !isUnread && !isWoke
-                    ? "text-foreground/95"
-                    : "text-foreground",
+                  : shouldRecede
+                    ? "text-foreground/75 group-hover/sidebar-row:text-foreground group-focus-visible/sidebar-row:text-foreground"
+                    : status === "failed" && !isUnread && !isWoke
+                      ? "text-foreground/95"
+                      : "text-foreground",
               )
             : cn(
                 "truncate group-focus-within/sidebar-row:text-foreground group-hover/sidebar-row:text-foreground",
@@ -1481,19 +1547,47 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
 
   if (variant !== "card") {
     const multiline = variant === "folder-multiline";
-    const inFolder = variant === "folder" || multiline;
+    const geometry = FOLDER_ROW_GEOMETRY[effectiveDepth];
+    const showsWakeTime = variantAction === "unsnooze" && props.snoozeWakeLabelText !== null;
+    const hiddenBehindHandle =
+      folderReorder &&
+      "group-hover/folder-reorder:opacity-0 group-focus-within/folder-reorder:opacity-0 pointer-coarse:opacity-0";
+    const identityMark =
+      props.treeRole === "root-hub" ? (
+        <GitForkIcon aria-hidden className="size-3.5 shrink-0 text-info/85" />
+      ) : inExecution && !multiline ? (
+        <ThreadAgentMark thread={thread} entries={props.providerEntryByInstanceId} />
+      ) : null;
     return (
       <li
         data-thread-item={threadKey}
+        data-execution-depth={inFolder ? effectiveDepth : undefined}
         {...sortableRootProps}
         {...(fileDropHandlers ?? {})}
         className={cn(
           "@container/thread-row list-none [content-visibility:auto] [contain-intrinsic-size:auto_--spacing(9)]",
           metaLine !== null && multiline && "[contain-intrinsic-size:auto_--spacing(13.5)]",
-          folderReorder && "group/folder-reorder relative",
+          inFolder && props.treeRole === "root-hub" && "mt-1 first:mt-0",
+          // A skipped row reports its one-line hint, which would misplace a reveal past it.
+          titleMayWrap && "[content-visibility:visible]",
+          treeControl && "relative",
+          folderReorder && "group/folder-reorder relative pointer-coarse:[--tree-shift:0.75rem]",
           sortable?.isDragging && "relative z-20",
         )}
       >
+        {treeControl ? (
+          <div
+            // Outside the row button; a press here must not start the item's drag either.
+            onPointerDown={(event) => event.stopPropagation()}
+            onContextMenu={handleContextMenu}
+            className={cn(
+              "pointer-events-none absolute inset-y-0 z-10 flex items-center *:pointer-events-auto",
+              geometry.gutter,
+            )}
+          >
+            {treeControl}
+          </div>
+        ) : null}
         <Tooltip disabled={isRenaming || sortable?.isDragging}>
           <TooltipTrigger
             render={
@@ -1511,15 +1605,26 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
                   rowSurfaceClassName,
                   multiline
                     ? "flex flex-col justify-center px-2.5 py-1.5"
-                    : "flex h-9 items-center gap-2.5 px-2.5",
-                  // Lines titles up with the folder name, past its chevron and icon.
-                  inFolder && (props.inExecutionFolder ? "ps-14" : "ps-9"),
+                    : cn("flex items-center gap-2.5 px-2.5", inFolder ? geometry.height : "h-9"),
+                  inFolder && geometry.title,
+                  titleMayWrap && !multiline && "py-1",
                   inFolder && !multiline && "gap-1.5",
+                  treeSummary &&
+                    !props.taskRole &&
+                    !multiline &&
+                    "gap-1 pe-1.5 @max-[15rem]/thread-row:gap-0.5",
+                  inFolder &&
+                    props.treeRole === "root-hub" &&
+                    !props.isActive &&
+                    "bg-sidebar-foreground/[0.035] hover:bg-sidebar-row-hover",
                   props.taskRole &&
                     "h-auto min-h-12 flex-col items-stretch justify-center gap-0 py-1",
                   inFolder &&
                     props.isActive &&
-                    "bg-info/10 after:pointer-events-none after:absolute after:inset-y-2 after:start-0.5 after:w-[3px] after:rounded-full after:bg-info",
+                    cn(
+                      "bg-info/10 after:pointer-events-none after:absolute after:inset-y-1.5 after:w-[3px] after:rounded-full after:bg-info",
+                      geometry.activeBar,
+                    ),
                 )}
                 onClick={handleClick}
                 onPointerEnter={intentPrefetch.onPointerEnter}
@@ -1532,38 +1637,47 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
             }
           >
             {/* `contents` keeps one-line rows a single flex row. */}
-            {props.taskRole && <div className="flex h-5 min-w-0 items-center">{title}</div>}
+            {props.taskRole && <div className="flex min-h-5 min-w-0 items-center">{title}</div>}
             <div
               className={
                 props.taskRole
                   ? "flex min-w-0 items-center gap-1.5 h-5"
                   : multiline
-                    ? "flex h-6 min-w-0 items-center gap-2.5"
+                    ? "flex min-h-6 min-w-0 items-center gap-2.5"
                     : "contents"
               }
             >
-              {inFolder && (
+              {inFolder && effectiveDepth >= 1 && (
                 <span
                   aria-hidden
                   className={cn(
-                    "pointer-events-none absolute inset-y-0 start-[1.1rem] w-px bg-sidebar-border/75",
-                    props.inExecutionFolder &&
-                      "start-[1.45rem] after:absolute after:top-1/2 after:start-0 after:h-px after:w-2 after:bg-sidebar-border",
-                    folderReorder &&
-                      "group-hover/folder-reorder:opacity-0 group-focus-within/folder-reorder:opacity-0 pointer-coarse:opacity-0",
+                    "pointer-events-none absolute inset-y-0 start-[calc(1.375rem+var(--tree-shift,0px))] w-px",
+                    effectiveDepth === 1
+                      ? "bg-sidebar-border/85 after:absolute after:top-1/2 after:start-0 after:h-px after:w-[3px] after:bg-sidebar-border/85"
+                      : "bg-sidebar-border/55",
+                    hiddenBehindHandle,
                   )}
                 />
               )}
-              {inFolder && !multiline && props.inExecutionFolder && (
+              {inFolder && effectiveDepth === 2 && (
                 <span
                   aria-hidden
                   className={cn(
-                    "pointer-events-none absolute start-[2.2rem] flex items-center",
-                    folderReorder &&
-                      "group-hover/folder-reorder:opacity-0 group-focus-within/folder-reorder:opacity-0 pointer-coarse:opacity-0",
+                    "pointer-events-none absolute inset-y-0 start-[calc(2.125rem+var(--tree-shift,0px))] w-px bg-sidebar-border/90 after:absolute after:top-1/2 after:start-0 after:h-px after:w-[3px] after:bg-sidebar-border/90",
+                    hiddenBehindHandle,
+                  )}
+                />
+              )}
+              {inFolder && identityMark && !treeControl && (
+                <span
+                  aria-hidden
+                  className={cn(
+                    "pointer-events-none absolute inset-y-0 flex w-5 items-center justify-center",
+                    geometry.gutter,
+                    hiddenBehindHandle,
                   )}
                 >
-                  <ThreadAgentMark thread={thread} entries={props.providerEntryByInstanceId} />
+                  {identityMark}
                 </span>
               )}
               {inFolder ? null : (
@@ -1594,6 +1708,19 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
               ) : (
                 title
               )}
+              {identityMark && treeControl ? (
+                // The control has the gutter. A narrow row keeps only the coordinator's mark.
+                <span
+                  aria-hidden
+                  className={cn(
+                    "flex shrink-0 items-center",
+                    props.treeRole !== "root-hub" && "@max-[16rem]/thread-row:hidden",
+                    treeSummary && showPin && "@max-[15rem]/thread-row:hidden",
+                  )}
+                >
+                  {identityMark}
+                </span>
+              ) : null}
               {multiline ? titleLineIcons : null}
               {pinIndicator}
               {multiline ? null : terminalStatusIcon}
@@ -1603,6 +1730,11 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
                   <T>Regenerating title</T>
                 </span>
               ) : null}
+              {treeSummary && !sortable?.isDragging && props.sweepAction === null ? (
+                <span className="ml-auto inline-flex shrink-0 text-xs text-secondary-label tabular-nums">
+                  {treeSummary}
+                </span>
+              ) : null}
               {sortable?.isDragging ? (
                 dragDestination
               ) : (
@@ -1610,6 +1742,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
                   className={cn(
                     "relative ml-auto flex h-6 min-w-8 shrink-0 items-center justify-end",
                     inFolder && topStatus && "@max-[16rem]/thread-row:min-w-4",
+                    treeSummary && "ml-0 min-w-4",
                     props.sweepAction !== null && "hidden",
                     jumpHintLabel && JUMP_HINT_SLOT_CLASS_NAME,
                   )}
@@ -1624,7 +1757,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
                       <span className="text-xs">
                         <PendingSyncLabel />
                       </span>
-                    ) : variantAction === "unsnooze" && props.snoozeWakeLabelText !== null ? (
+                    ) : showsWakeTime ? (
                       <span className="inline-flex items-center gap-1 text-xs text-info-foreground tabular-nums">
                         {/* The clock tells a wake time from an age at a glance. */}
                         <AlarmClockIcon aria-hidden className="size-3" />
@@ -1666,13 +1799,15 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
                           className={
                             props.taskRole
                               ? "max-w-[42cqw] truncate"
-                              : "@max-[16rem]/thread-row:sr-only"
+                              : treeSummary
+                                ? "sr-only"
+                                : "@max-[16rem]/thread-row:sr-only"
                           }
                         >
                           {topStatus.label}
                         </span>
                       </span>
-                    ) : (
+                    ) : treeSummary ? null : (
                       <span className="text-xs">
                         <RelativeTimeLabel
                           timestamp={
@@ -1790,8 +1925,8 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
                     });
                   }}
                   className={cn(
-                    "absolute top-1 z-10 flex size-7 cursor-grab touch-none items-center justify-center rounded-sm text-sidebar-muted-foreground opacity-0 outline-none [-webkit-user-select:none] select-none hover:text-sidebar-foreground focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring active:cursor-grabbing group-hover/folder-reorder:opacity-100 pointer-coarse:opacity-100",
-                    props.inExecutionFolder ? "start-6" : "start-1",
+                    "absolute inset-y-0 z-10 my-auto flex h-7 cursor-grab touch-none items-center justify-center rounded-sm text-sidebar-muted-foreground opacity-0 outline-none [-webkit-user-select:none] select-none hover:text-sidebar-foreground focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring active:cursor-grabbing group-hover/folder-reorder:opacity-100 pointer-coarse:opacity-100",
+                    treeControl ? geometry.handleBesideControl : geometry.handle,
                     sortable?.isDragging && "cursor-grabbing opacity-100",
                   )}
                 />
@@ -2045,6 +2180,8 @@ const scrollHighlightedResultIntoView = (node: HTMLLIElement | null) => {
 export const SidebarSearchResultRow = memo(function SidebarSearchResultRow(props: {
   taskRole?: string | undefined;
   controllerTitle?: string | undefined;
+  /** Non-empty when the parent path is already displayed above this group. */
+  resultPath?: string | undefined;
   isSettled: boolean;
   thread: SidebarThreadSummary;
   project: EnvironmentProject | null;
@@ -2175,7 +2312,11 @@ export const SidebarSearchResultRow = memo(function SidebarSearchResultRow(props
               aria-selected={props.isHighlighted}
               aria-current={accessibility.current}
               aria-describedby={`${props.resultId}-pr`}
-              aria-label={accessibility.label}
+              aria-label={
+                props.resultPath
+                  ? accessibility.label + " · " + props.resultPath
+                  : accessibility.label
+              }
               {...dragListeners}
               onMouseMove={props.onHighlight}
               // Focus stays in the search box, as for Enter. A focused result would lose focus as
@@ -2205,7 +2346,7 @@ export const SidebarSearchResultRow = memo(function SidebarSearchResultRow(props
             />
           }
         >
-          {props.project ? (
+          {props.project && !props.resultPath ? (
             <ProjectFavicon
               project={props.project}
               className={cn(
@@ -2253,30 +2394,42 @@ export const SidebarSearchResultRow = memo(function SidebarSearchResultRow(props
                   settled={props.isSettled}
                 />
               </span>
-              <span className="shrink-0 self-start text-right text-xs leading-5 text-sidebar-muted-foreground tabular-nums">
-                <RelativeTimeLabel timestamp={resolveThreadActivityTimestamp(thread)} />
-              </span>
-            </span>
-            <span className="mt-0.5 flex min-w-0 items-center gap-1.5 text-xs leading-5 text-sidebar-muted-foreground">
-              {rowStatus && (
-                <span
-                  className={cn(
-                    "inline-flex min-w-0 shrink-0 items-center gap-1",
-                    rowStatus.className,
-                  )}
-                >
-                  <TopStatusIcon icon={rowStatus.icon} className="size-3" />
-                  {rowStatus.label}
+              {!props.resultPath || !rowStatus ? (
+                <span className="shrink-0 self-start text-right text-xs leading-5 text-sidebar-muted-foreground tabular-nums">
+                  <RelativeTimeLabel timestamp={resolveThreadActivityTimestamp(thread)} />
                 </span>
-              )}
-              <span className="min-w-0 truncate">
-                {props.taskRole ? props.taskRole + " · " : null}
-                {props.controllerTitle ?? props.projectDisplayName ?? props.project?.title}
-              </span>
-              <span className="ms-auto flex shrink-0 items-center">
+              ) : null}
+              {props.resultPath && !rowStatus && !props.taskRole && (
                 <ThreadAgentMark thread={thread} entries={props.providerEntryByInstanceId} />
-              </span>
+              )}
             </span>
+            {(!props.resultPath || rowStatus || props.taskRole) && (
+              <span className="mt-0.5 flex min-w-0 items-center gap-1.5 text-xs leading-5 text-sidebar-muted-foreground">
+                {rowStatus && (
+                  <span
+                    className={cn(
+                      "inline-flex min-w-0 shrink-0 items-center gap-1",
+                      rowStatus.className,
+                    )}
+                  >
+                    <TopStatusIcon icon={rowStatus.icon} className="size-3" />
+                    {rowStatus.label}
+                  </span>
+                )}
+                <span className="min-w-0 truncate">
+                  {props.taskRole}
+                  {!props.resultPath && (
+                    <>
+                      {props.taskRole ? " · " : null}
+                      {props.controllerTitle ?? props.projectDisplayName ?? props.project?.title}
+                    </>
+                  )}
+                </span>
+                <span className="ms-auto flex shrink-0 items-center">
+                  <ThreadAgentMark thread={thread} entries={props.providerEntryByInstanceId} />
+                </span>
+              </span>
+            )}
             {props.searchMatch ? (
               <ThreadSearchMatchExcerpt
                 match={{

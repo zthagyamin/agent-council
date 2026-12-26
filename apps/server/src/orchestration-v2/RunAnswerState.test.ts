@@ -20,7 +20,7 @@ const instanceId = ProviderInstanceId.make("antigravity");
 
 type Step =
   | { readonly ask: string }
-  | { readonly say: string }
+  | { readonly say: string; readonly phase?: "commentary" | "final_answer" }
   | { readonly think: string }
   | { readonly tool: "command_execution" | "dynamic_tool"; readonly failed?: true };
 
@@ -83,7 +83,14 @@ const storeSteps = Effect.fn(function* (runId: RunId, steps: ReadonlyArray<Step>
             attachments: [],
           }
         : "say" in step
-          ? { ...base, type: "assistant_message", messageId, text: step.say, streaming: false }
+          ? {
+              ...base,
+              type: "assistant_message",
+              messageId,
+              text: step.say,
+              streaming: false,
+              ...(step.phase ? { phase: step.phase } : {}),
+            }
           : "think" in step
             ? { ...base, type: "reasoning", text: step.think, streaming: false }
             : step.tool === "command_execution"
@@ -125,6 +132,16 @@ it.effect.each([
 
 it.effect.each([
   { name: "says nothing", steps: [ask], toolCalls: 0 },
+  {
+    name: "only posts a progress update",
+    steps: [ask, read, { say: "Starting", phase: "commentary" }],
+    toolCalls: 1,
+  },
+  {
+    name: "is steered after an answer",
+    steps: [ask, { say: "Done", phase: "final_answer" }, { ask: "Please recheck" }],
+    toolCalls: 0,
+  },
   { name: "only thinks", steps: [ask, read, { think: "Now compute" }, refused], toolCalls: 2 },
   { name: "sends blank text", steps: [ask, refused, { say: " \r\n\t" }], toolCalls: 1 },
   // A first word with a second slash is a path, not a command.
@@ -150,6 +167,13 @@ it.effect.each([
       });
       yield* storeSteps(RunId.make("run:later"), [ask, { say: "Later answer" }]);
       const store = yield* ProjectionStore.ProjectionStoreV2;
+      assert.isNull(
+        yield* store.getRunAnswerExcerpt({
+          threadId,
+          runId: RunId.make(`run:${name}`),
+          maxChars: 500,
+        }),
+      );
       assert.isTrue(
         (yield* store.getRunAnswerState(threadId, RunId.make(`run:${name}`))).unanswered,
       );

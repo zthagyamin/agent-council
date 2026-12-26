@@ -7,12 +7,7 @@
 
 const MAX_NESTING_DEPTH = 8;
 
-const POWERSHELL_EXECUTABLES = new Set([
-  "pwsh",
-  "pwsh.exe",
-  "powershell",
-  "powershell.exe",
-]);
+const POWERSHELL_EXECUTABLES = new Set(["pwsh", "pwsh.exe", "powershell", "powershell.exe"]);
 
 const SAFE_PWSH_FLAGS_NO_ARG = new Set([
   "-noprofile",
@@ -106,6 +101,7 @@ const READ_ONLY_CMDLETS = new Set([
   "convertfrom-json",
   "convertto-json",
   "convertfrom-csv",
+  "import-csv",
   "convertto-csv",
   "convertfrom-stringdata",
   "write-output",
@@ -244,10 +240,18 @@ const SAFE_CONTROL_KEYWORDS = new Set([
 type Token =
   | { readonly kind: "word"; readonly value: string }
   | { readonly kind: "single_string"; readonly value: string }
-  | { readonly kind: "double_string"; readonly value: string; readonly subexpressions: readonly string[] }
+  | {
+      readonly kind: "double_string";
+      readonly value: string;
+      readonly subexpressions: readonly string[];
+    }
   | { readonly kind: "sep"; readonly value: ";" | "\n" | "&&" | "||" }
   | { readonly kind: "pipe" }
-  | { readonly kind: "open"; readonly value: "(" | "{" | "$(" | "@(" | "@{"; readonly adjacent?: boolean }
+  | {
+      readonly kind: "open";
+      readonly value: "(" | "{" | "$(" | "@(" | "@{";
+      readonly adjacent?: boolean;
+    }
   | { readonly kind: "close"; readonly value: ")" | "}" }
   | { readonly kind: "assign"; readonly value: "=" | "+=" }
   | { readonly kind: "safe_redirect" }
@@ -478,7 +482,7 @@ function tokenizePowerShell(input: string): ReadonlyArray<Token> | undefined {
       i += safeRedirectMatch[0].length;
       continue;
     }
-    if (ch === ">" || ch === "<" || (/^[1-6*]>/.test(input.slice(i)))) {
+    if (ch === ">" || ch === "<" || /^[1-6*]>/.test(input.slice(i))) {
       tokens.push({ kind: "forbidden", reason: "redirection" });
       return tokens;
     }
@@ -720,10 +724,7 @@ function isSafeCastPrefix(raw: string): boolean {
  * Checks a single expression or property access word for forbidden static .NET calls
  * or mutating method invocations (e.g., `$item.Delete()`).
  */
-function isSafeWordExpression(
-  word: string,
-  followedByParen: boolean,
-): boolean {
+function isSafeWordExpression(word: string, followedByParen: boolean): boolean {
   if (word.includes("::")) {
     return isAllowedDotNetStaticRef(word);
   }
@@ -823,11 +824,7 @@ function validateArrayOrExpr(tokens: ReadonlyArray<Token>, depth: number): boole
 function isPureExpression(tokens: ReadonlyArray<Token>, depth: number): boolean {
   if (tokens.length === 0) return false;
   const first = tokens[0]!;
-  if (
-    first.kind === "single_string" ||
-    first.kind === "double_string" ||
-    first.kind === "open"
-  ) {
+  if (first.kind === "single_string" || first.kind === "double_string" || first.kind === "open") {
     return validateNestedBlocks(tokens, depth);
   }
   if (first.kind === "word") {
@@ -947,7 +944,12 @@ function validateRgCommand(args: ReadonlyArray<Token>): boolean {
   for (const tok of args) {
     if (tok.kind === "word" || tok.kind === "single_string" || tok.kind === "double_string") {
       const lower = tok.value.toLowerCase();
-      if (lower === "--pre" || lower.startsWith("--pre=") || lower === "--pre-glob" || lower.startsWith("--pre-glob=")) {
+      if (
+        lower === "--pre" ||
+        lower.startsWith("--pre=") ||
+        lower === "--pre-glob" ||
+        lower.startsWith("--pre-glob=")
+      ) {
         return false;
       }
     }
@@ -992,7 +994,14 @@ function validateControlFlowSegment(tokens: ReadonlyArray<Token>, depth: number)
 
     i += 1;
     // Clauses taking a parenthesized header: if/elseif/foreach/for/while/switch
-    if (kw === "if" || kw === "elseif" || kw === "foreach" || kw === "for" || kw === "while" || kw === "switch") {
+    if (
+      kw === "if" ||
+      kw === "elseif" ||
+      kw === "foreach" ||
+      kw === "for" ||
+      kw === "while" ||
+      kw === "switch"
+    ) {
       const open = tokens[i];
       if (open === undefined || open.kind !== "open" || open.value !== "(") return false;
       const closeIdx = findMatchingClose(tokens, i);
@@ -1016,7 +1025,6 @@ function validateControlFlowSegment(tokens: ReadonlyArray<Token>, depth: number)
       i = closeIdx + 1;
     }
 
-    // Body `{ ... }`
     const bodyOpen = tokens[i];
     if (bodyOpen === undefined || bodyOpen.kind !== "open" || bodyOpen.value !== "{") {
       return false;
@@ -1032,7 +1040,8 @@ function validateControlFlowSegment(tokens: ReadonlyArray<Token>, depth: number)
     if (kw === "do" && maybeWhile?.kind === "word" && maybeWhile.value.toLowerCase() === "while") {
       i += 1;
       const condOpen = tokens[i];
-      if (condOpen === undefined || condOpen.kind !== "open" || condOpen.value !== "(") return false;
+      if (condOpen === undefined || condOpen.kind !== "open" || condOpen.value !== "(")
+        return false;
       const condClose = findMatchingClose(tokens, i);
       if (condClose === undefined) return false;
       if (!validateArrayOrExpr(tokens.slice(i + 1, condClose), depth + 1)) return false;
@@ -1051,7 +1060,11 @@ function validatePipelineSegment(segment: ReadonlyArray<Token>, depth: number): 
 
   // 1. Control-flow statement (`if (...) { ... }`, `foreach ($x in ...) { ... }`, etc.)
   if (first.kind === "word" && SAFE_CONTROL_KEYWORDS.has(first.value.toLowerCase())) {
-    if (first.value.toLowerCase() === "foreach" && segment[1]?.kind === "open" && segment[1].value === "{") {
+    if (
+      first.value.toLowerCase() === "foreach" &&
+      segment[1]?.kind === "open" &&
+      segment[1].value === "{"
+    ) {
       // Pipeline alias `foreach { ... }` (ForEach-Object) falls through to cmdlet handling below.
     } else {
       return validateControlFlowSegment(segment, depth);

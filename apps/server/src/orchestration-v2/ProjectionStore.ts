@@ -1,4 +1,5 @@
 import { executionLaunchOwner } from "./ExecutionIndex.ts";
+import * as HubExecutors from "./HubExecutors.ts";
 import type { ProjectThreadAwarenessV2Input } from "@t3tools/shared/agentAwareness";
 import { applyOrchestrationV2ThreadVisit, pendingGuestMessageCount } from "@t3tools/contracts";
 import { applyThreadPullRequestLinkUpdate } from "../sourceControl/threadPullRequests.ts";
@@ -648,12 +649,56 @@ export interface ProjectionStoreV2Shape {
     limit: number,
   ) => Effect.Effect<number, ProjectionStoreV2Error>;
   readonly getSubagentCount: (threadId: ThreadId) => Effect.Effect<number, ProjectionStoreV2Error>;
+  /** Exactly one live sender. Reading it must never walk the sender's history. */
+  readonly getSendingRunId: (
+    threadId: ThreadId,
+  ) => Effect.Effect<RunId | null, ProjectionStoreV2Error>;
   readonly getRunCount: (threadId: ThreadId) => Effect.Effect<number, ProjectionStoreV2Error>;
   /** Reads counts and message texts only, never tool output. */
   readonly getRunAnswerState: (
     threadId: ThreadId,
     runId: RunId,
   ) => Effect.Effect<ProjectionRunAnswerState, ProjectionStoreV2Error>;
+  readonly getRunAnswerExcerpt: (input: {
+    readonly threadId: ThreadId;
+    readonly runId: RunId;
+    readonly maxChars: number;
+  }) => Effect.Effect<
+    { readonly text: string; readonly cut: boolean; readonly totalChars: number } | null,
+    ProjectionStoreV2Error
+  >;
+  readonly hasHeldQueue: (threadId: ThreadId) => Effect.Effect<boolean, ProjectionStoreV2Error>;
+  /** The orders a hub gave the chats it runs, oldest first. */
+  readonly getHubAssignments: (input: {
+    readonly hubId: ThreadId;
+    readonly branches: ReadonlyArray<string>;
+    readonly branchSince?: Readonly<Record<string, string>> | undefined;
+    readonly adoptedLines?: ReadonlyArray<string> | undefined;
+    readonly since?: string | undefined;
+    readonly resumeCurrent?: boolean;
+  }) => Effect.Effect<ReadonlyArray<HubExecutors.HubAssignment>, ProjectionStoreV2Error>;
+  readonly getHubReportMessageIds: (
+    hubId: ThreadId,
+  ) => Effect.Effect<ReadonlyArray<string>, ProjectionStoreV2Error>;
+  /** Validated final-answer receipts keyed by the actual result run id. */
+  readonly getHubLastReadAt: (
+    hubId: ThreadId,
+    options?: {
+      readonly runIds?: ReadonlyArray<string> | undefined;
+      readonly targetIds?: ReadonlyArray<string> | undefined;
+      readonly since?: string | undefined;
+      readonly includeWait?: boolean | undefined;
+    },
+  ) => Effect.Effect<ReadonlyMap<string, string>, ProjectionStoreV2Error>;
+  readonly getAutoCoordinatorIds: (input: {
+    readonly since: string;
+    readonly excludeHubIds: ReadonlyArray<string>;
+  }) => Effect.Effect<ReadonlyArray<ThreadId>, ProjectionStoreV2Error>;
+  readonly getHubBranchDeltas: (input: {
+    readonly hubId: ThreadId;
+    readonly branchIds: ReadonlyArray<string>;
+    readonly since: string;
+  }) => Effect.Effect<ReadonlyArray<HubExecutors.HubBranchDelta>, ProjectionStoreV2Error>;
   /** Child threads of the thread's app-owned tasks, in task order, without decoding the tasks. */
   readonly listAppOwnedChildThreadIds: (
     threadId: ThreadId,
@@ -7060,6 +7105,12 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         Effect.map((rows) => rows[0]?.bytes ?? 0),
         Effect.mapError(controlReadError(threadId)),
       );
+    const getSendingRunId: ProjectionStoreV2Shape["getSendingRunId"] = (threadId) =>
+      sql<{ id: string }>`SELECT run_id id FROM orchestration_v2_projection_runs
+      WHERE thread_id=${threadId} AND status IN ('starting','running') LIMIT 2`.pipe(
+        Effect.map((rows) => (rows.length === 1 ? RunId.make(rows[0]!.id) : null)),
+        Effect.mapError(controlReadError(threadId)),
+      );
     const getRunCount: ProjectionStoreV2Shape["getRunCount"] = (threadId) =>
       sql<{
         count: number;
@@ -7075,19 +7126,21 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         const text = sql`trim(json_extract(payload_json, '$.text'), char(9, 10, 13, 32))`;
         const [row] = yield* sql<{
           readonly tool_calls: number;
-          readonly last_tool: number | null;
+          readonly last_item: number | null;
           readonly last_text: number | null;
         }>`SELECT
             COUNT(CASE WHEN ${isTool} THEN 1 END) AS tool_calls,
-            MAX(CASE WHEN ${isTool} THEN ordinal END) AS last_tool,
-            MAX(CASE WHEN type = 'assistant_message' AND ${text} <> '' THEN ordinal END) AS last_text
+            MAX(CASE WHEN ${isTool} OR type IN ('user_message','assistant_message') THEN ordinal END) AS last_item,
+            MAX(CASE WHEN type = 'assistant_message' AND status='completed'
+              AND coalesce(json_extract(payload_json,'$.phase'),'') IN ('','final_answer')
+              AND coalesce(json_extract(payload_json,'$.streaming'),0)=0
+              AND ${text} <> '' THEN ordinal END) AS last_text
           FROM orchestration_v2_projection_turn_items
           WHERE thread_id = ${threadId} AND run_id = ${runId}`;
         const toolCalls = row?.tool_calls ?? 0;
-        const lastTool = row?.last_tool ?? null;
+        const lastItem = row?.last_item ?? null;
         const lastText = row?.last_text ?? null;
-        if (lastText !== null && (lastTool === null || lastText > lastTool))
-          return { toolCalls, unanswered: false };
+        if (lastText !== null && lastText === lastItem) return { toolCalls, unanswered: false };
         // Native commands and a wake without a message ask for no answer.
         const asks = yield* sql<{ readonly text: string }>`SELECT substr(${text}, 1, 200) AS text
           FROM orchestration_v2_projection_turn_items
@@ -7099,6 +7152,34 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       },
       (effect, threadId) => effect.pipe(Effect.mapError(controlReadError(threadId))),
     );
+    const getRunAnswerExcerpt: ProjectionStoreV2Shape["getRunAnswerExcerpt"] = (input) =>
+      HubExecutors.readRunAnswerExcerpt(sql, input).pipe(
+        Effect.mapError(controlReadError(input.threadId)),
+      );
+    const getHubAssignments: ProjectionStoreV2Shape["getHubAssignments"] = (input) =>
+      HubExecutors.readHubAssignments(sql, input).pipe(
+        Effect.mapError(controlReadError(input.hubId)),
+      );
+    const hasHeldQueue: ProjectionStoreV2Shape["hasHeldQueue"] = (threadId) =>
+      HubExecutors.readHasHeldQueue(sql, threadId).pipe(
+        Effect.mapError(controlReadError(threadId)),
+      );
+    const getHubReportMessageIds: ProjectionStoreV2Shape["getHubReportMessageIds"] = (hubId) =>
+      HubExecutors.readHubReportMessageIds(sql, hubId).pipe(
+        Effect.mapError(controlReadError(hubId)),
+      );
+    const getHubLastReadAt: ProjectionStoreV2Shape["getHubLastReadAt"] = (hubId, options) =>
+      HubExecutors.readHubLastReadAt(sql, hubId, { ...options, completedOwnerOnly: true }).pipe(
+        Effect.mapError(controlReadError(hubId)),
+      );
+    const getAutoCoordinatorIds: ProjectionStoreV2Shape["getAutoCoordinatorIds"] = (input) =>
+      HubExecutors.readAutoCoordinatorIds(sql, input).pipe(
+        Effect.mapError(controlReadError(ThreadId.make("auto-coordinators"))),
+      );
+    const getHubBranchDeltas: ProjectionStoreV2Shape["getHubBranchDeltas"] = (input) =>
+      HubExecutors.readHubBranchDeltas(sql, input).pipe(
+        Effect.mapError(controlReadError(input.hubId)),
+      );
     const getSubagentCount: ProjectionStoreV2Shape["getSubagentCount"] = (threadId) =>
       sql<{
         count: number;
@@ -10357,8 +10438,16 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       getMessageCount: readOnReader(getMessageCount),
       getTranscriptByteFloor: readOnReader(getTranscriptByteFloor),
       getSubagentCount: readOnReader(getSubagentCount),
+      getSendingRunId: readOnReader(getSendingRunId),
       getRunCount: readOnReader(getRunCount),
       getRunAnswerState: readOnReader(getRunAnswerState),
+      getRunAnswerExcerpt: readOnReader(getRunAnswerExcerpt),
+      getHubAssignments: readOnReader(getHubAssignments),
+      hasHeldQueue: readOnReader(hasHeldQueue),
+      getHubReportMessageIds: readOnReader(getHubReportMessageIds),
+      getHubLastReadAt: readOnReader(getHubLastReadAt),
+      getAutoCoordinatorIds: readOnReader(getAutoCoordinatorIds),
+      getHubBranchDeltas: readOnReader(getHubBranchDeltas),
       listAppOwnedChildThreadIds: readOnReader(listAppOwnedChildThreadIds),
       hasPendingDelegatedCompletion: readOnReader(hasPendingDelegatedCompletion),
       getNextTurnItemOrdinal: readOnReader(getNextTurnItemOrdinal),

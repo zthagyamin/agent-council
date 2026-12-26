@@ -33,6 +33,7 @@ import packageJson from "../../package.json" with { type: "json" };
 import { parseBearerToken } from "../auth/EnvironmentAuth.ts";
 import * as SessionStore from "../auth/SessionStore.ts";
 import * as ServerConfig from "../config.ts";
+import { HUB_ADVERTISED_MCP_TOOLS, hubOf } from "../orchestration-v2/hub.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as DeviceService from "../device/DeviceService.ts";
 import * as HtmlRender from "../htmlRender/HtmlRender.ts";
@@ -1589,11 +1590,30 @@ const layerToolExposure = Layer.effect(
 const layerDeferredListing = McpServer.visibility(
   Effect.gen(function* () {
     const exposure = yield* McpToolExposure.McpToolExposure;
+    const settingsService = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
     // Untraced: it runs once per tool on every list request.
     return Effect.fnUntraced(function* ({ method, target, headers }: McpServer.MiddlewareOptions) {
-      if (method !== "tools/list") return true;
+      if (method !== "tools/list" && method !== "tools/call") return true;
       const scope = yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext);
-      const providerSessionId = Option.getOrUndefined(scope)?.thread?.providerSessionId;
+      const thread = Option.getOrUndefined(scope)?.thread;
+      const providerSessionId = thread?.providerSessionId;
+      if (thread !== undefined && Option.isSome(settingsService)) {
+        const currentSettings = yield* settingsService.value.getSettings.pipe(
+          Effect.orElseSucceed(() => undefined),
+        );
+        if (
+          currentSettings !== undefined &&
+          hubOf(currentSettings, thread.threadId) !== undefined
+        ) {
+          const isHubTool =
+            HUB_ADVERTISED_MCP_TOOLS.has(target) ||
+            (method === "tools/call" && target === "t3_thread_wait") ||
+            (headers[MCP_TOOL_EXPOSURE_HEADER] === "deferred" &&
+              target === McpToolExposure.TOOL_SEARCH);
+          if (!isHubTool) return false;
+        }
+      }
+      if (method !== "tools/list") return true;
       if (headers[MCP_TOOL_EXPOSURE_HEADER] !== "deferred" || providerSessionId === undefined) {
         return target !== McpToolExposure.TOOL_SEARCH;
       }

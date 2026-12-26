@@ -1,4 +1,5 @@
 import * as NodeSqlite from "node:sqlite";
+import { LifecycleGuard } from "./LifecycleGuard.ts";
 
 import { assert, it } from "@effect/vitest";
 import {
@@ -402,6 +403,100 @@ it.effect(
         ],
       );
     }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("persists the actual sender turn and wake ancestry through dispatch and replay", () =>
+  Effect.gen(function* () {
+    const orch = yield* Orchestrator.OrchestratorV2;
+    const store = yield* ProjectionStore.ProjectionStoreV2;
+    const branch = ThreadId.make("branch"),
+      leaf = ThreadId.make("mcp:launch:leaf");
+    for (const threadId of [branch, leaf]) {
+      yield* orch.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("create:" + threadId),
+        threadId,
+        projectId: ProjectId.make("p"),
+        title: "t",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdBy: "user",
+        creationSource: "web",
+      });
+    }
+    const now = yield* DateTime.now,
+      id = RunId.make("assigned");
+    yield* store.apply({
+      id: EventId.make("active"),
+      type: "run.created",
+      threadId: branch,
+      occurredAt: now,
+      payload: {
+        id,
+        threadId: branch,
+        ordinal: 1,
+        providerInstanceId: instanceId,
+        modelSelection,
+        providerThreadId: null,
+        userMessageId: MessageId.make("order"),
+        rootNodeId: null,
+        activeAttemptId: null,
+        status: "running",
+        requestedAt: now,
+        startedAt: now,
+        completedAt: null,
+        checkpointId: null,
+        contextHandoffId: null,
+      },
+    });
+    const dispatch = orch.dispatch({
+      type: "message.dispatch",
+      commandId: CommandId.make("send"),
+      threadId: leaf,
+      senderThreadId: branch,
+      messageId: MessageId.make("work"),
+      text: "verify",
+      attachments: [],
+      dispatchMode: { type: "defer_start" },
+      createdBy: "agent",
+      creationSource: "mcp",
+    });
+    yield* dispatch;
+    const check = store.getHubAssignments({ hubId: branch, branches: [leaf] });
+    assert.equal((yield* check)[0]?.senderRunId, id);
+    const active = (yield* store.getThreadProjection(branch)).runs[0]!;
+    yield* store.apply({
+      id: EventId.make("terminal"),
+      type: "run.updated",
+      threadId: branch,
+      occurredAt: now,
+      payload: { ...active, status: "completed", completedAt: now },
+    });
+    yield* dispatch;
+    assert.equal((yield* check)[0]?.senderRunId, id);
+    yield* orch.dispatch({
+      type: "message.dispatch",
+      commandId: CommandId.make("notice"),
+      threadId: branch,
+      messageId: MessageId.make("message:hub-report:abc"),
+      text: "done",
+      attachments: [],
+      notification: {
+        source: { kind: "system" },
+        outcome: "completed",
+        summary: "result",
+        hubSourceRunId: id,
+      },
+      dispatchMode: { type: "queue_after_active" },
+      createdBy: "agent",
+      creationSource: "server",
+    });
+    const messages = (yield* store.getThreadProjection(branch)).messages;
+    assert.equal(messages.at(-1)?.notification?.hubSourceRunId, id);
+  }).pipe(Effect.provide(layerTest)),
 );
 
 it.effect("marks a never-visited thread's first completion unread", () =>
@@ -3283,4 +3378,50 @@ it.each([
     assert.strictEqual(turn, findsFirstLegacy ? providerTurns[size - 2] : undefined);
     assert.isAtMost(reads.count, 2 * (size + size));
   },
+);
+it.effect("locks lifecycle changes, records automatic provenance and protects restored seats", () =>
+  Effect.gen(function* () {
+    const engine = yield* Orchestrator.OrchestratorV2;
+    const store = yield* ProjectionStore.ProjectionStoreV2;
+    const threadId = ThreadId.make("mcp:launch:lifecycle");
+    yield* engine.dispatch({
+      type: "thread.create",
+      commandId: CommandId.make("create-seat"),
+      threadId,
+      projectId: ProjectId.make("project:lifecycle"),
+      title: "Lifecycle",
+      modelSelection,
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+      createdBy: "agent",
+      creationSource: "mcp",
+    });
+    const perform = (id: string, ok: boolean) =>
+      engine
+        .dispatch({ type: "thread.archive", threadId, commandId: CommandId.make(id) })
+        .pipe(Effect.provideService(LifecycleGuard, { commandId: id, check: Effect.succeed(ok) }));
+    assert.isTrue(Exit.isFailure(yield* Effect.exit(perform("changed", false))));
+    assert.isNull((yield* store.getThread(threadId)).archivedAt);
+    yield* perform("automated", true);
+    const archived = yield* store.getThread(threadId);
+    assert.isNotNull(archived.archivedAt);
+    assert.equal(archived.executionArchive?.automatic, true);
+    yield* engine.dispatch({
+      type: "thread.unarchive",
+      threadId,
+      commandId: CommandId.make("restore"),
+    });
+    const restored = yield* store.getThread(threadId);
+    assert.isNull(restored.archivedAt);
+    assert.isUndefined(restored.executionArchive);
+    assert.equal(restored.lifecycleRestored, true);
+    yield* engine.dispatch({
+      type: "thread.archive",
+      threadId,
+      commandId: CommandId.make("manual"),
+    });
+    assert.isUndefined((yield* store.getThread(threadId)).executionArchive);
+  }).pipe(Effect.provide(layerTest)),
 );

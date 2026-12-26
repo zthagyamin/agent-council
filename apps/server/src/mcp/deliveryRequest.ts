@@ -59,9 +59,9 @@ export const deliveryRequest = Effect.fn("mcp.deliveryRequest")(function* (
   if (!deliverable) {
     if (assignment.workstream)
       return yield* fail("Provide the current deliverable together with its workstream.");
-    if (writePaths.length || resources.length || role === "experiment")
+    if (writePaths.length || resources.length || role === "experiment" || role === "analysis")
       return yield* fail(
-        "Declare a stable deliverable key for experiment ownership or write reservations.",
+        "Declare a stable deliverable key for experiment/analysis ownership or write reservations.",
       );
     return;
   }
@@ -71,6 +71,8 @@ export const deliveryRequest = Effect.fn("mcp.deliveryRequest")(function* (
     return yield* fail("Advisory roles cannot claim writes or shared resources.");
   if (role === "experiment" && !writePaths.length && !resources.length)
     return yield* fail("Experiment owners must declare their writePaths or shared resources.");
+  if (role === "analysis" && !writePaths.length)
+    return yield* fail("Analysis peers must declare writePaths for their own output folder.");
   if (!writePaths.every(validPath))
     return yield* fail(
       "Use project-relative writePaths with forward slashes, no traversal or globs.",

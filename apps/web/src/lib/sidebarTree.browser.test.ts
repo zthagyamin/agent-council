@@ -34,6 +34,35 @@ function press(target: HTMLElement, key: string, init: KeyboardEventInit = {}) {
 }
 
 describe("sidebar keyboard navigation", () => {
+  it("treats inline execution toggles and their owner as one arrow-key stop", () => {
+    using tree = setup();
+    const group = tree.row("project");
+    const toggle = tree.row("execution", "owner");
+    toggle.dataset.sidebarToggleFor = "owner";
+    toggle.setAttribute("aria-expanded", "false");
+    const owner = tree.row("owner", "project");
+    const visit = vi.fn();
+    owner.addEventListener("click", visit);
+    toggle.addEventListener("click", () =>
+      toggle.setAttribute("aria-expanded", String(toggle.getAttribute("aria-expanded") !== "true")),
+    );
+    tree.install();
+    group.focus();
+    press(group, "ArrowDown");
+    expect(document.activeElement).toBe(owner);
+    press(owner, "ArrowRight");
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    const child = tree.row("child", "execution");
+    press(owner, "ArrowRight");
+    expect(document.activeElement).toBe(child);
+    press(child, "ArrowLeft");
+    expect(document.activeElement).toBe(owner);
+    press(owner, "ArrowLeft");
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    press(owner, "ArrowUp");
+    expect(document.activeElement).toBe(group);
+    expect(visit).not.toHaveBeenCalled();
+  });
   it("moves focus without activating rows, clamps at the ends, and keeps every row in the Tab order", () => {
     using tree = setup();
     const first = tree.row("first");

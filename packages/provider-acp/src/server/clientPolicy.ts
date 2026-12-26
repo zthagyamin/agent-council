@@ -11,6 +11,13 @@ export interface AcpRuntimePolicy {
   readonly sandboxPolicy?: unknown;
   readonly advisoryReadOnly?: boolean | undefined;
   readonly resumeAfterRefusal?: boolean | undefined;
+  readonly allowedWritePaths?: ReadonlyArray<string> | undefined;
+  readonly coordinatorHubPolicy?:
+    | {
+        readonly ledger: string;
+        readonly scripts?: ReadonlyArray<string> | undefined;
+      }
+    | undefined;
   readonly workspace?: { readonly extraRoots: ReadonlyArray<string> } | undefined;
 }
 
@@ -43,6 +50,20 @@ function acpPathIsWithinRoot(path: string, root: string): boolean {
 // Canonicalize existing ancestors for symlink-aware checks of new paths; fail closed on errors.
 function acpCanonicalPathForContainment(path: string): string | undefined {
   // realpath must resolve symlinks before ..; lexical normalization can hide traversal.
+  // Windows collapses parent segments before resolving directory junctions.
+  // Ambiguous physical vs lexical parents cannot authorize a workspace write.
+  if (NodePath.sep === "\\" && path.includes("..")) {
+    for (const match of path.matchAll(/[\\/]\.\.(?=[\\/]|$)/g)) {
+      const before = path.slice(0, match.index + 1);
+      try {
+        const physicalParent = NodePath.dirname(NodeFS.realpathSync.native(before));
+        const lexicalParent = NodeFS.realpathSync.native(before + "..");
+        if (NodePath.relative(physicalParent, lexicalParent) !== "") return undefined;
+      } catch {
+        return undefined;
+      }
+    }
+  }
   let candidate = path;
   const missingSuffix: Array<string> = [];
 
@@ -189,8 +210,73 @@ function acpOperationDisposition(
   }
 }
 
-function isAcpMutationKind(toolKind: string): boolean {
+export function isAcpMutationKind(toolKind: string): boolean {
   return toolKind === "edit" || toolKind === "delete" || toolKind === "move";
+}
+
+function extractFallbackMutationPaths(rawInput: unknown): ReadonlyArray<string> {
+  const record = unknownRecord(rawInput);
+  if (record === undefined) return [];
+  const paths: Array<string> = [];
+  for (const key of [
+    "Path",
+    "path",
+    "TargetFile",
+    "target_file",
+    "file_path",
+    "filePath",
+    "Destination",
+    "destination",
+    "Source",
+    "source",
+  ]) {
+    const value = record[key];
+    if (typeof value === "string" && value.trim().length > 0) paths.push(value);
+  }
+  return paths;
+}
+
+/**
+ * Verifies every target path of a file-mutating ACP request stays strictly within
+ * `runtimePolicy.allowedWritePaths` (symlink-aware, fail-closed when paths are missing).
+ */
+export function acpWritePathsAllowRequest(
+  runtimePolicy: AcpRuntimePolicy,
+  request: EffectAcpSchema.RequestPermissionRequest,
+  options?: { readonly markdownOnly?: boolean | undefined },
+): boolean {
+  const allowed = runtimePolicy.allowedWritePaths;
+  if (allowed === undefined || allowed.length === 0) return false;
+  const cwd =
+    typeof runtimePolicy.cwd === "string" && runtimePolicy.cwd.trim().length > 0
+      ? (resolveAcpPermissionPath(runtimePolicy.cwd, process.cwd()) ?? null)
+      : null;
+  const roots: Array<string> = [];
+  for (const entry of allowed) {
+    const resolved = resolveAcpPermissionPath(entry, cwd);
+    if (resolved === undefined) continue;
+    const canonical = acpCanonicalPathForContainment(resolved);
+    if (canonical !== undefined) roots.push(canonical);
+  }
+  if (roots.length === 0) return false;
+
+  const locationPaths = (request.toolCall.locations ?? []).map((location) => location.path);
+  const candidatePaths =
+    locationPaths.length > 0
+      ? locationPaths
+      : extractFallbackMutationPaths(request.toolCall.rawInput);
+  if (candidatePaths.length === 0) return false;
+  for (const target of candidatePaths) {
+    if (options?.markdownOnly === true && !/\.md$/i.test(target.trim())) {
+      return false;
+    }
+    const resolved = resolveAcpPermissionPath(target, cwd);
+    const canonical = resolved === undefined ? undefined : acpCanonicalPathForContainment(resolved);
+    if (canonical === undefined || !roots.some((root) => acpPathIsWithinRoot(canonical, root))) {
+      return false;
+    }
+  }
+  return true;
 }
 
 export function acpPermissionDisposition(

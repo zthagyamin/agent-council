@@ -78,6 +78,7 @@ const pick = (
 const verdicts = (model: string, outcome: "confirmed" | "missed_issue" | "false_positive", n = 4) =>
   Array.from({ length: n }, (_, i) => ({
     model,
+    effort: "default",
     instanceId: model === neon ? other : id,
     reviewOf: "codex" as const,
     workstream: "ui",
@@ -316,7 +317,7 @@ describe("review routing", () => {
           ...verdicts(opus, "confirmed", n - 1),
           ...verdicts(opus, "missed_issue", n).slice(-1),
         ];
-        expect((yield* pick(review, undefined, sample(5))).selection.model).toBe(neon);
+        expect((yield* pick(review, undefined, sample(5))).selection.model).toBe(opus);
         expect((yield* pick(review, undefined, sample(6))).selection.model).toBe(opus);
         expect((yield* pick(review, undefined, sample(3))).selection.model).toBe(opus);
       }),

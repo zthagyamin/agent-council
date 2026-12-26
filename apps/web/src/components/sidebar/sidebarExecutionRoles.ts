@@ -3,6 +3,7 @@ import { peerModelFamily } from "@t3tools/contracts";
 const roleOrder = [
   "experiment",
   "methods",
+  "analysis",
   "statistics",
   "paper",
   "engineering",

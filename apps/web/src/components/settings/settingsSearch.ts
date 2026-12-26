@@ -291,6 +291,13 @@ export const SETTINGS_SEARCH_ITEMS = [
     searchTerms: [msg("worktree location folder directory path drive external disk")],
   },
   {
+    id: "storage-threads",
+    title: msg("Thread management"),
+    to: "/settings/maintenance",
+    scope: "environment-defaults",
+    searchTerms: [msg("automatic archive restore sleeping threads storage handoff")],
+  },
+  {
     id: "storage-artifacts",
     title: msg("Artifacts and logs"),
     to: "/settings/maintenance",

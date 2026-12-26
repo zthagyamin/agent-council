@@ -345,7 +345,7 @@ it.effect(
                   status,
                   activeAttemptId: attempt,
                   modelSelection,
-                  deliverySnapshot: delivery,
+                  deliverySnapshot: active.delivery,
                 },
               ],
               providerTurns: [{ runAttemptId: "a", ordinal: 1, model: report, status: turnStatus }],
@@ -357,9 +357,9 @@ it.effect(
           Effect.provide(McpToolAccess.HandlersLayer.layer(ProjectHandlers.layer)),
         );
         const assess = (
-          outcome: "confirmed" | "missed_issue" = "confirmed",
+          outcome: "confirmed" | "missed_issue" | "accepted" | "rework" | "defect" = "confirmed",
           version = revision,
-          replaces?: "confirmed" | "missed_issue",
+          replaces?: "confirmed" | "missed_issue" | "accepted" | "rework",
         ) =>
           toolkit
             .handle("t3_review_outcome", {
@@ -404,6 +404,39 @@ it.effect(
         expect(yield* assess("missed_issue", revision, "confirmed")).toMatchObject({
           status: "duplicate",
         });
+        expect(yield* assess("accepted")).toMatchObject({ code: "invalid_request" });
+        const { advisory: _, ...workerSeat } = seat;
+        const work = {
+          ...workerSeat,
+          executionRole: "implementation",
+          delivery: {
+            revision,
+            workstream: "demo",
+            deliverable: "widget",
+            role: "implementation",
+            label: "Widget",
+          },
+        };
+        active = work;
+        expect(yield* assess()).toMatchObject({ code: "invalid_request" });
+        expect(yield* assess("accepted", revision, "confirmed")).toMatchObject({
+          code: "invalid_request",
+        });
+        expect(yield* assess("accepted")).toMatchObject({
+          status: "recorded",
+          attribution: "reported",
+        });
+        expect(yield* assess("accepted")).toMatchObject({ status: "duplicate" });
+        expect(yield* assess("rework", revision, "accepted")).toMatchObject({
+          status: "corrected",
+        });
+        expect(yield* assess("defect", revision, "accepted")).toMatchObject({
+          code: "invalid_request",
+        });
+        expect(yield* assess("confirmed", revision, "rework")).toMatchObject({
+          code: "invalid_request",
+        });
+        active = seat;
         const next = yield* toolkit
           .handle("t3_thread_launch", {
             projectId,
@@ -428,6 +461,88 @@ it.effect(
         expect(launched).toHaveLength(1);
       }).pipe(Effect.provide(dependencies));
     }),
+);
+
+it.effect.each([
+  { name: "is already listed when its first turn starts", refused: false },
+  { name: "leaves no entry when T3 refuses the launch", refused: true },
+])("a branch a coordinator starts $name", ({ refused }) =>
+  Effect.gen(function* () {
+    const root = ThreadId.make("mcp:launch:root");
+    const instanceId = ProviderInstanceId.make("claudeAgent");
+    const folder = (yield* Path.Path).resolve("hub-test");
+    const launched: ThreadLaunch.ThreadLaunchInput[] = [];
+    const lock = yield* KeyedLock.make<ThreadId>();
+    const controller = {
+      id: root,
+      projectId: ProjectId.make("project:client-target"),
+      providerInstanceId: instanceId,
+      modelSelection: { instanceId, model: "claude-opus-5-6" },
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      status: "running",
+      lineage: { parentThreadId: null, rootThreadId: root, relationshipToParent: null },
+      archivedAt: null,
+      deletedAt: null,
+    } as unknown as OrchestrationV2ThreadShell;
+    const { dependencies, projectId } = clientLaunchHarness({
+      controller,
+      launched,
+      ...(refused ? { refusedByCeiling: true as const } : {}),
+      runtimeModeCeiling: "full-access",
+      settingsOverrides: {
+        collaboration: { hubs: { [root]: { ledger: `${folder}/root/ledger.md` } } },
+      },
+      providers: [
+        {
+          instanceId,
+          driver: ProviderDriverKind.make("claudeAgent"),
+          enabled: true,
+          installed: true,
+          status: "ready",
+          version: null,
+          auth: { status: "authenticated", type: "Claude Pro" },
+          checkedAt: "2026-12-24T12:00:00Z",
+          models: [{ slug: "claude-opus-5-6", name: "Opus", isCustom: false, capabilities: null }],
+          slashCommands: [],
+          skills: [],
+        },
+      ],
+      peers: { withPeerLaunchLock: lock.withLock },
+    });
+    yield* Effect.gen(function* () {
+      const toolkit = yield* ProjectToolkit.pipe(
+        Effect.provide(McpToolAccess.HandlersLayer.layer(ProjectHandlers.layer)),
+      );
+      const launch = (input: object) =>
+        toolkit
+          .handle("t3_thread_launch", {
+            projectId,
+            title: "Data line",
+            message: "Own the data line.",
+            clientRequestId: "branch",
+            ...input,
+          })
+          .pipe(
+            Stream.unwrap,
+            Stream.runCollect,
+            Effect.map((rows) => rows.at(-1)?.result),
+          );
+      expect(yield* launch({})).toMatchObject({ code: "invalid_request" });
+      expect(launched).toHaveLength(0);
+      const started = yield* launch({ branch: { ledger: `${folder}/data/ledger.md` } });
+      expect(launched).toHaveLength(1);
+      const { hubs } = (yield* (yield* ServerSettings.ServerSettingsService).getSettings)
+        .collaboration;
+      if (refused) {
+        expect(started).toMatchObject({ code: "invalid_request" });
+        expect(Object.keys(hubs)).toEqual([root]);
+        return;
+      }
+      expect(started).toMatchObject({ threadId: launched[0]!.threadId });
+      expect(hubs[launched[0]!.threadId!]).toMatchObject({ parent: root });
+    }).pipe(Effect.provide(dependencies));
+  }).pipe(Effect.provide(NodeServices.layer)),
 );
 
 it.effect(
@@ -718,6 +833,44 @@ it.effect("routes peer roles to advertised models without falling back to a proj
     }
     const gemini = providers[2]!;
     const codex = providers[0]!;
+    const count = launched.length;
+    providers[2] = {
+      ...gemini,
+      models: [
+        ...gemini.models,
+        {
+          slug: "gemini-helium",
+          name: "Helium",
+          isCustom: false,
+          capabilities: {
+            optionDescriptors: [
+              {
+                type: "select",
+                id: "thought_level",
+                label: "Thinking",
+                role: "reasoning",
+                currentValue: "xhigh",
+                options: [
+                  { id: "high", label: "High" },
+                  { id: "xhigh", label: "Extra" },
+                ],
+              },
+            ],
+          },
+        },
+      ],
+    };
+    const he = yield* dispatch("implementation", "helium-first");
+    expect(he).toMatchObject({
+      modelSelection: { model: "gemini-helium", options: [{ id: "thought_level", value: "high" }] },
+      collaboration: { basis: "focused" },
+    });
+    expect(launched.at(-1)?.modelSelection).toMatchObject({
+      model: "gemini-helium",
+      options: [{ id: "thought_level", value: "high" }],
+    });
+    expect(launched.length - count).toBe(1);
+    providers[2] = gemini;
     const newer = { instanceId: codex.instanceId, model: "gpt-6.4-astra" };
     providers[0] = { ...codex, models: [{ ...codex.models[0]!, slug: newer.model }] };
     expect(yield* dispatch("backend", "updated-auto")).toMatchObject({ modelSelection: newer });
@@ -787,6 +940,10 @@ it.effect("routes peer roles to advertised models without falling back to a proj
     expect(yield* dispatch("statistics", "limit-without-credits")).toMatchObject({
       code: "model_unavailable",
     });
+    const blockedStats = yield* dispatch("statistics", "limit-without-credits-hint");
+    expect(blockedStats).toMatchObject({ code: "model_unavailable" });
+    expect((blockedStats as { message?: string }).message).toContain("Available roles right now:");
+    expect((blockedStats as { message?: string }).message).toContain("product");
     providers[0] = {
       ...spentCodex,
       usageLimits: { ...spentCodex.usageLimits!, creditsAvailable: true },
@@ -815,7 +972,7 @@ it.effect("routes peer roles to advertised models without falling back to a proj
     expect(yield* dispatch("engineering", "ambiguous")).toMatchObject({ code: "invalid_request" });
     providers.length = 0;
     expect(yield* dispatch("engineering", "offline")).toMatchObject({ code: "model_unavailable" });
-    expect(launched).toHaveLength(routes.length + 8);
+    expect(launched).toHaveLength(routes.length + 9);
   }),
 );
 
@@ -1116,6 +1273,11 @@ it.effect(
       let busy = false;
       let other = false;
       let seatModel: ModelSelection | undefined;
+      let savedDelivery = false;
+      let lookups = 0;
+      const versions = [
+        { slug: "gpt-6.3-astra", name: "Astra", isCustom: false, capabilities: null },
+      ];
       const { dependencies } = clientLaunchHarness({
         launched,
         controller,
@@ -1136,7 +1298,7 @@ it.effect(
             },
             skills: [],
             slashCommands: [],
-            models: [{ slug: "gpt-6.3-astra", name: "Astra", isCustom: false, capabilities: null }],
+            models: versions,
           },
         ],
         peers: {
@@ -1144,8 +1306,9 @@ it.effect(
           receiptThreadId: (id) =>
             Effect.succeed(sent.find((row) => row.commandId === id)?.threadId),
           listActiveShellIndex: () =>
-            Effect.succeed(
-              launched.map((row) => ({
+            Effect.sync(() => {
+              lookups++;
+              return launched.map((row) => ({
                 id: row.threadId!,
                 projectId,
                 launchedByThreadId: other ? ThreadId.make("someone") : controller.id,
@@ -1161,8 +1324,8 @@ it.effect(
                 snoozedUntil: null,
                 pinnedAt: null,
                 pinOrderKey: null,
-              })),
-            ),
+              }));
+            }),
           getThreadShell: (id) => {
             if (id === controller.id) return Effect.succeed(controller);
             const launch = launched.find((row) => row.threadId === id);
@@ -1173,6 +1336,17 @@ it.effect(
                     id,
                     executionRole: "backend",
                     modelSelection: seatModel ?? launch.modelSelection,
+                    ...(savedDelivery
+                      ? {
+                          delivery: {
+                            role: "backend",
+                            workstream: "same",
+                            deliverable: "first-output",
+                            label: "Task",
+                            revision: MessageId.make("work"),
+                          },
+                        }
+                      : {}),
                     launchedByThreadId: controller.id,
                     activeRunId: busy ? RunId.make("busy") : null,
                     latestRunId: RunId.make("first"),
@@ -1260,7 +1434,7 @@ it.effect(
           ),
         ),
       );
-      const dispatch = (key: string, task = key, fresh = false) =>
+      const dispatch = (key: string, task = key, fresh = false, keep = false) =>
         toolkit
           .handle("t3_thread_launch", {
             projectId,
@@ -1271,6 +1445,10 @@ it.effect(
               role: "backend",
               scope: "src/" + task,
               acceptance: "tests pass",
+              ...(savedDelivery
+                ? { workstream: "same", deliverable: task, writePaths: ["src/test.ts"] }
+                : {}),
+              ...(keep ? { context: "continue" as const } : {}),
               ...(task === "eighth" ? { handoff: "Parser fixed. Verify exports." } : {}),
               ...(fresh ? { fresh: true } : {}),
             },
@@ -1447,6 +1625,31 @@ it.effect(
       expect(launched.at(-1)?.initialMessage?.text).toContain("Blind review");
       expect(launched).toHaveLength(4);
       seatModel = { instanceId, model: "gpt-6.2-astra" };
+      versions.push({ ...versions[0]!, slug: seatModel.model });
+      savedDelivery = true;
+      const beforeSeats = lookups;
+      const beforeDispatch = sent.length;
+      expect(yield* dispatch("preserve", "first-output")).toMatchObject({
+        modelSelection: seatModel,
+        collaboration: { basis: "continuation", session: "reused" },
+      });
+      expect(sent.at(-1)).toMatchObject({ modelSelection: seatModel, freshContext: false });
+      expect(lookups - beforeSeats).toBe(1);
+      expect(yield* dispatch("keep-working", "next-output", false, true)).toMatchObject({
+        modelSelection: seatModel,
+        collaboration: { basis: "continuation", session: "reused" },
+      });
+      expect(sent.at(-1)).toMatchObject({ modelSelection: seatModel, freshContext: false });
+      versions.pop();
+      expect(yield* dispatch("missing-version", "first-output")).toMatchObject({
+        code: "model_unavailable",
+      });
+      expect(sent.length - beforeDispatch).toBe(2);
+      expect(yield* dispatch("different-output", "next-output")).toMatchObject({
+        modelSelection: { model: "gpt-6.3-astra" },
+        collaboration: { session: "reset", resetReason: "model_changed" },
+      });
+      savedDelivery = false;
       expect(yield* dispatch("upgrade")).toMatchObject({
         collaboration: { session: "reset", resetReason: "model_changed" },
       });

@@ -1,5 +1,5 @@
 import { useGT } from "gt-react";
-import { CornerLeftUpIcon } from "lucide-react";
+import { CornerLeftUpIcon, PinIcon } from "lucide-react";
 
 import { cn } from "~/lib/utils";
 import { Button } from "../ui/button";
@@ -22,6 +22,7 @@ export function SidebarActivityBar({
   onReturn: () => void;
 }) {
   const gt = useGT();
+  const pinnedLabel = gt("Pinned", { $context: "thread activity filter" });
   const options = [
     { id: "all", label: gt("All", { $context: "thread activity filter" }), count: null },
     {
@@ -72,6 +73,27 @@ export function SidebarActivityBar({
             )}
           </button>
         ))}
+        <Tooltip>
+          <TooltipTrigger
+            render={
+              <button
+                type="button"
+                data-sidebar-activity="pinned"
+                aria-label={pinnedLabel}
+                aria-pressed={active === "pinned"}
+                onClick={() => onChange(active === "pinned" ? "all" : "pinned")}
+                className={cn(
+                  "relative flex w-7 shrink-0 cursor-pointer items-center justify-center rounded-t-md text-sidebar-muted-foreground outline-none hover:bg-sidebar-row-hover hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+                  active === "pinned" &&
+                    "text-sidebar-foreground after:absolute after:inset-x-1.5 after:-bottom-px after:h-0.5 after:rounded-full after:bg-sidebar-foreground",
+                )}
+              >
+                <PinIcon aria-hidden className="size-3" />
+              </button>
+            }
+          />
+          <TooltipPopup side="bottom">{pinnedLabel}</TooltipPopup>
+        </Tooltip>
       </div>
       {controller !== undefined && (
         <div className="mt-1 flex min-w-0">

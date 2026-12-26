@@ -674,8 +674,6 @@ function codexMcpToolOutput(
 
 // A hung MCP resource read must not hold run ingestion open.
 const MCP_APP_CAPTURE_TIMEOUT = "20 seconds";
-// Session setup and turn start requests answer promptly; silence this long means a wedged app-server.
-const CODEX_APP_SERVER_REQUEST_DEADLINE = "2 minutes";
 
 class CodexAppServerUnresponsiveError extends Schema.TaggedError<CodexAppServerUnresponsiveError>()(
   "CodexAppServerUnresponsiveError",
@@ -1061,6 +1059,7 @@ export const buildCodexTurnStartParams = Effect.fn("CodexAdapterV2.buildCodexTur
               reasoningEffort: effort ?? undefined,
               agentFeedback: input.agentFeedback ?? "off",
               assignedLeaf: input.runtimePolicy.assignedLeaf === true,
+              coordinatorHub: input.runtimePolicy.coordinatorHub === true,
               coordinatorBudget: input.coordinatorBudget,
             },
             {
@@ -2438,10 +2437,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                   providerSessionId: input.providerSessionId,
                   method,
                   ...detail,
-                }).pipe(
-                  Effect.andThen(retireAppServer(error)),
-                  Effect.andThen(Effect.fail(error)),
-                );
+                }).pipe(Effect.andThen(retireAppServer(error)), Effect.andThen(Effect.fail(error)));
               },
             });
         // Read per thread: a workspace's project config can add its own servers.
@@ -8864,7 +8860,8 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 Effect.gen(function* () {
                   yield* rejectIfRetired;
                   const nativeThreadId = yield* getNativeThreadId(threadInput.providerThread);
-                  const appThreadId = threadInput.threadId ?? threadInput.providerThread.appThreadId;
+                  const appThreadId =
+                    threadInput.threadId ?? threadInput.providerThread.appThreadId;
                   if (appThreadId != null) appThreadByNativeThread.set(nativeThreadId, appThreadId);
                   const resume = resumeNativeThread(nativeThreadId, {
                     excludeTurns: true,
@@ -9055,7 +9052,10 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                     (candidate) => candidate.providerTurnId === providerTurnId,
                   );
                   const startingRetry = capacityContinuations.get(threadId)?.context;
-                  if (activeTurn === undefined && startingRetry?.providerTurnId === providerTurnId) {
+                  if (
+                    activeTurn === undefined &&
+                    startingRetry?.providerTurnId === providerTurnId
+                  ) {
                     activeTurn = startingRetry;
                   }
                   while (activeTurn?.capacityRetryPending !== undefined) {

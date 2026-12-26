@@ -193,6 +193,19 @@ import * as ServerConfig from "../../config.ts";
 import * as PortScanner from "../../preview/PortScanner.ts";
 import * as ProcessRunner from "../../processRunner.ts";
 import * as ServerSettings from "../../serverSettings.ts";
+import {
+  HUB_INSPECT_TOOLS,
+  NOT_READ_AS_TEXT,
+  hubClaudeDisallowedTools,
+  hubOf,
+  hubPathInLedgerFolder,
+  hubToolDenial,
+  isHubMemoryPath,
+  makeHubTurnInspectionTracker,
+  reconcileHubTurnInspection,
+  resolveHubInspectPath,
+  type HubInspectTool,
+} from "../hub.ts";
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import { spawnAndCollect } from "@t3tools/provider-core/server/snapshotProbe";
 import { signalProcessGroup } from "@t3tools/provider-core/server/processGroup";
@@ -224,6 +237,7 @@ import {
 import type { ManagedServerProvider } from "@t3tools/provider-core/server/snapshot";
 import {
   T3_CODE_DEVICE_TOOL_INSTRUCTIONS_WITH_TOOL_SEARCH,
+  T3_CODE_HUB_INSTRUCTIONS,
   T3_CODE_LEAF_PEER_INSTRUCTIONS,
   T3_CODE_ORCHESTRATION_INSTRUCTIONS,
 } from "@t3tools/provider-core/server/orchestrationInstructions";
@@ -2504,6 +2518,11 @@ const CLAUDE_BACKGROUND_WAIT_INSTRUCTIONS = `
 To wait for a background command or Monitor you started (tests, a build), call \`t3_background_wait\` with its task ID before you end your turn. Do not mark work you leave running, or PRs. T3 MCP tools you do not see listed are deferred: load one with ToolSearch before you call it.
 `;
 
+const CLAUDE_HUB_TOOL_SEARCH_INSTRUCTIONS = `
+
+T3 MCP tools you do not see listed are deferred: load one with ToolSearch before you call it.
+`;
+
 // Claude 5.1+ returns text written before a tool call as a progress update, which the API
 // returns only as a summary.
 const CLAUDE_SEND_TO_USER_INSTRUCTIONS = `
@@ -2540,6 +2559,8 @@ export function makeClaudeQueryOptions(input: {
   readonly agentFeedback?: AgentFeedbackMode;
   /** Assigned peer or delegated child thread: receives the compact leaf specialist contract. */
   readonly assignedLeaf?: boolean;
+  /** Registered Light Hub coordinator thread: receives the dedicated coordinator contract. */
+  readonly coordinatorHub?: boolean;
   /** The thread's T3 MCP session holds the `device` capability. */
   readonly deviceToolsAvailable?: boolean;
   readonly tools?: ClaudeAgentSdkQueryTools;
@@ -2550,6 +2571,10 @@ export function makeClaudeQueryOptions(input: {
   readonly onUserDialog?: ClaudeQueryOptions["onUserDialog"];
   readonly onElicitation?: ClaudeQueryOptions["onElicitation"];
   readonly onStop?: HookCallback;
+  /** Holds a hub to its tools. Claude Code runs hooks even where permissions are bypassed. */
+  readonly onPreToolUse?: HookCallback;
+  /** Reconciles actual returned inspection bytes back into the coordinator hub turn budget. */
+  readonly onPostToolUse?: HookCallback;
   readonly supportedDialogKinds?: ClaudeQueryOptions["supportedDialogKinds"];
   readonly allowDangerouslySkipPermissions?: boolean;
   readonly appendSystemPromptFileText?: string;
@@ -2706,10 +2731,11 @@ export function makeClaudeQueryOptions(input: {
         }) +
           (input.mcpServers === undefined
             ? ""
-            : (input.assignedLeaf === true
-                ? T3_CODE_LEAF_PEER_INSTRUCTIONS
-                : T3_CODE_ORCHESTRATION_INSTRUCTIONS) +
-              CLAUDE_BACKGROUND_WAIT_INSTRUCTIONS +
+            : (input.coordinatorHub === true
+                ? T3_CODE_HUB_INSTRUCTIONS + CLAUDE_HUB_TOOL_SEARCH_INSTRUCTIONS
+                : (input.assignedLeaf === true
+                    ? T3_CODE_LEAF_PEER_INSTRUCTIONS
+                    : T3_CODE_ORCHESTRATION_INSTRUCTIONS) + CLAUDE_BACKGROUND_WAIT_INSTRUCTIONS) +
               CLAUDE_SEND_TO_USER_INSTRUCTIONS +
               (deviceInstructions
                 ? `\n${T3_CODE_DEVICE_TOOL_INSTRUCTIONS_WITH_TOOL_SEARCH}\n`
@@ -2717,13 +2743,22 @@ export function makeClaudeQueryOptions(input: {
         ...launchAppendSystemPrompt,
       ].join("\n\n"),
     },
-    ...(deviceInstructions || input.onStop !== undefined
+    ...(deviceInstructions ||
+    input.onStop !== undefined ||
+    input.onPreToolUse !== undefined ||
+    input.onPostToolUse !== undefined
       ? {
           hooks: {
             ...(deviceInstructions
               ? { SubagentStart: [{ hooks: [subagentDeviceInstructions] }] }
               : {}),
             ...(input.onStop === undefined ? {} : { Stop: [{ hooks: [input.onStop] }] }),
+            ...(input.onPreToolUse === undefined
+              ? {}
+              : { PreToolUse: [{ hooks: [input.onPreToolUse] }] }),
+            ...(input.onPostToolUse === undefined
+              ? {}
+              : { PostToolUse: [{ hooks: [input.onPostToolUse] }] }),
           },
         }
       : {}),
@@ -5580,6 +5615,12 @@ interface ClaudeLiveQueryContext {
   // Root messages this process streamed; what it holds beyond the history it resumed.
   readonly emittedMessageUuids: Set<string>;
   transcriptPath: string | undefined;
+  readonly reconcileHubInspectionResult?: (
+    toolUseId: string,
+    toolName: string,
+    toolInput: unknown,
+    output: unknown,
+  ) => Effect.Effect<void>;
 }
 
 interface ActiveClaudeToolCall {
@@ -6013,6 +6054,15 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const serverSettings = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
   const { attachmentsDir, fileSystem, path, random, idAllocator, queryRunner } = adapterOptions;
+  const readHubOf = (threadId: ThreadId) =>
+    Option.match(serverSettings, {
+      onNone: () => Effect.undefined,
+      onSome: (service) =>
+        service.getSettings.pipe(
+          Effect.map((settings) => hubOf(settings, threadId)),
+          Effect.orElseSucceed(() => undefined),
+        ),
+    });
   const loadModelCatalog = (
     adapterOptions.modelCatalog ?? Effect.succeed(BUNDLED_CLAUDE_MODEL_CATALOG)
   ).pipe(
@@ -12306,6 +12356,20 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 (toolCall.toolName.startsWith("mcp__") ? withoutForgedMcpApp(output) : output),
               completedAt: yield* DateTime.now,
             });
+            if (
+              parentToolUseId === null &&
+              !isClaudeToolResultError(toolResult) &&
+              claudeToolNonExecutionKind(message, toolResult.tool_use_id) === undefined
+            ) {
+              yield* (
+                liveQuery.reconcileHubInspectionResult?.(
+                  toolResult.tool_use_id,
+                  toolCall.toolName,
+                  toolCall.input,
+                  output,
+                ) ?? Effect.void
+              );
+            }
             // Subagents write to the session's shared task store, so their
             // task tools update the parent turn's list. Failed or never-run
             // calls changed nothing.
@@ -13536,6 +13600,159 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 return pendingWake !== undefined && (yield* pendingWake) ? { continue: false } : {};
               }),
             );
+          const readHub = readHubOf(turnInput.threadId);
+          const hubAtOpen = yield* readHub;
+          const homeDir = yield* Effect.serviceOption(HostProcess.HomeDirectory).pipe(
+            Effect.map(Option.getOrUndefined),
+          );
+          const claudeProjectsDir =
+            adapterOptions.environment.CLAUDE_CONFIG_DIR !== undefined
+              ? path.resolve(adapterOptions.environment.CLAUDE_CONFIG_DIR, "projects")
+              : homeDir !== undefined
+                ? path.resolve(
+                    claudeConfigDirOf(path, adapterOptions.environment, homeDir),
+                    "projects",
+                  )
+                : undefined;
+          const memoryRoots = claudeProjectsDir === undefined ? undefined : [claudeProjectsDir];
+          // Read per call, so taking the chat off the list frees its tools at once.
+          // Reset the non-ledger spot-check budget automatically whenever a new Claude turn begins.
+          const inspectionTracker = makeHubTurnInspectionTracker();
+          const claudeInspectionOutputBytes = (value: unknown): number => {
+            if (value === undefined || value === null) return 0;
+            if (typeof value === "string") return Buffer.byteLength(value, "utf8");
+            if (Array.isArray(value)) {
+              let total = 0;
+              for (const item of value) total += claudeInspectionOutputBytes(item);
+              return total;
+            }
+            if (Predicate.isObject(value)) {
+              const rec = value as Record<string, unknown>;
+              if (rec.type === "image") return 0;
+              if (typeof rec.text === "string") return Buffer.byteLength(rec.text, "utf8");
+              if (typeof rec.content === "string") return Buffer.byteLength(rec.content, "utf8");
+              if (rec.content !== undefined) return claudeInspectionOutputBytes(rec.content);
+              if (Predicate.isObject(rec.file)) {
+                const fileRec = rec.file as Record<string, unknown>;
+                if (typeof fileRec.content === "string") {
+                  return Buffer.byteLength(fileRec.content, "utf8");
+                }
+              }
+              return Buffer.byteLength(JSON.stringify(rec), "utf8");
+            }
+            return Buffer.byteLength(String(value), "utf8");
+          };
+          const reconcileHubInspectionResult = Effect.fnUntraced(function* (
+            toolUseId: string,
+            toolName: string,
+            toolInput: unknown,
+            output: unknown,
+          ) {
+            const hub = yield* readHub;
+            if (hub === undefined) return;
+            const activeContext = yield* Ref.get(activeTurn);
+            const turnKey = activeContext?.providerTurnId ?? "__idle__";
+            const budget = inspectionTracker.forTurn(turnKey);
+            const effectiveTool =
+              budget.chargesByCallId.get(toolUseId)?.tool ??
+              (HUB_INSPECT_TOOLS.has(toolName) ? (toolName as HubInspectTool) : undefined);
+            if (effectiveTool === undefined) return;
+            const call = Predicate.isObject(toolInput) ? toolInput : {};
+            const named = Reflect.get(call, "file_path") ?? Reflect.get(call, "path");
+            const effectiveCwd =
+              activeContext?.input.runtimePolicy.cwd ?? turnInput.runtimePolicy.cwd ?? ".";
+            const file =
+              typeof named === "string" ? resolveHubInspectPath(named, effectiveCwd) : undefined;
+            const resolvedLedger = resolveHubInspectPath(hub.ledger, effectiveCwd);
+            const isExempt =
+              (effectiveTool === "Read" && file !== undefined && NOT_READ_AS_TEXT.test(file)) ||
+              (file !== undefined &&
+                (hubPathInLedgerFolder(resolvedLedger, file, effectiveCwd) ||
+                  isHubMemoryPath(file, memoryRoots, effectiveCwd)));
+            reconcileHubTurnInspection(budget, {
+              callId: toolUseId,
+              tool: effectiveTool,
+              actualBytes: claudeInspectionOutputBytes(output),
+              exempt: isExempt,
+              countCallIfUnseen: true,
+              ...(file === undefined ? {} : { path: file }),
+              cwd: effectiveCwd,
+            });
+          });
+          const onPreToolUse: HookCallback = (hook) =>
+            runPromise(
+              Effect.gen(function* () {
+                if (hook.hook_event_name !== "PreToolUse") return {};
+                const hub = yield* readHub;
+                if (hub === undefined) return {};
+                const activeContext = yield* Ref.get(activeTurn);
+                const turnKey = activeContext?.providerTurnId ?? "__idle__";
+                const inspectionBudget = inspectionTracker.forTurn(turnKey);
+                const call = Predicate.isObject(hook.tool_input) ? hook.tool_input : {};
+                const named = Reflect.get(call, "file_path") ?? Reflect.get(call, "path");
+                const effectiveCwd =
+                  activeContext?.input.runtimePolicy.cwd ??
+                  turnInput.runtimePolicy.cwd ??
+                  (typeof hook.cwd === "string" && hook.cwd.length > 0 ? hook.cwd : ".");
+                const file =
+                  typeof named === "string"
+                    ? resolveHubInspectPath(named, effectiveCwd)
+                    : undefined;
+                const bytes =
+                  file === undefined || hook.tool_name !== "Read"
+                    ? undefined
+                    : yield* fileSystem.stat(file).pipe(
+                        Effect.map((info) => Number(info.size)),
+                        Effect.orElseSucceed(() => undefined),
+                      );
+                const denial = hubToolDenial(
+                  {
+                    ...hub,
+                    ledger: resolveHubInspectPath(hub.ledger, effectiveCwd),
+                    ...(hub.scripts === undefined
+                      ? {}
+                      : {
+                          scripts: hub.scripts.map((script) =>
+                            resolveHubInspectPath(script, effectiveCwd),
+                          ),
+                        }),
+                  },
+                  {
+                    tool: hook.tool_name,
+                    path: file,
+                    cwd: effectiveCwd,
+                    limit: Reflect.get(call, "limit"),
+                    bytes,
+                    command: Reflect.get(call, "command"),
+                    memoryRoots,
+                    callId: hook.tool_use_id,
+                    turnBudget: inspectionBudget,
+                  },
+                );
+                return denial === undefined
+                  ? {}
+                  : {
+                      hookSpecificOutput: {
+                        hookEventName: "PreToolUse" as const,
+                        permissionDecision: "deny" as const,
+                        permissionDecisionReason: denial,
+                      },
+                    };
+              }),
+            );
+          const onPostToolUse: HookCallback = (hook) =>
+            runPromise(
+              Effect.gen(function* () {
+                if (hook.hook_event_name !== "PostToolUse") return {};
+                yield* reconcileHubInspectionResult(
+                  hook.tool_use_id,
+                  hook.tool_name,
+                  hook.tool_input,
+                  hook.tool_response,
+                );
+                return {};
+              }),
+            );
           const mcpOverrides = claudeMcpQueryOverrides({
             mcpSession,
             readOnlySandbox:
@@ -13544,11 +13761,14 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               ? {}
               : { allowedTools: queryPolicy.allowedTools }),
           });
-          const queryPolicyKey = claudeEffectiveQueryPolicyKey(
-            queryPolicy,
-            mcpOverrides,
-            turnInput.runtimePolicy.workspace,
-          );
+          // Part of the key, so listing a chat as a hub or changing its scripts replaces a stale process.
+          const queryPolicyKey =
+            claudeEffectiveQueryPolicyKey(
+              queryPolicy,
+              mcpOverrides,
+              turnInput.runtimePolicy.workspace,
+            ) +
+            (hubAtOpen === undefined ? "" : hubAtOpen.scripts?.length ? ":hub:scripts" : ":hub");
           const resumeSessionAt = yield* getNativeConversationHeadId(turnInput.providerThread);
           const existing = yield* Ref.get(queryContext);
           // Continuations drain existing output without prompting; retain the live process regardless of selection.
@@ -13755,6 +13975,10 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               : { mcpServers: mcpOverrides.mcpServers }),
             deviceToolsAvailable: mcpSession?.capabilities?.has("device") === true,
             assignedLeaf: turnInput.runtimePolicy.assignedLeaf === true,
+            coordinatorHub: hubAtOpen !== undefined,
+            ...(hubAtOpen === undefined
+              ? {}
+              : { disallowedTools: hubClaudeDisallowedTools(hubAtOpen) }),
             permissionMode: queryPolicy.permissionMode,
             ...(queryPolicy.allowDangerouslySkipPermissions === undefined
               ? {}
@@ -13765,6 +13989,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             onUserDialog,
             onElicitation,
             onStop,
+            ...(hubAtOpen === undefined ? {} : { onPreToolUse, onPostToolUse }),
             supportedDialogKinds: ["resume_return"],
             ...(appendSystemPromptFileText === undefined ? {} : { appendSystemPromptFileText }),
             ...(toolSearchOverride === undefined ? {} : { toolSearchOverride }),
@@ -13860,6 +14085,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             ),
             emittedMessageUuids: new Set(),
             transcriptPath: undefined,
+            reconcileHubInspectionResult,
           };
           // One step, so the replaced process cannot exit between the install and the handoff.
           yield* Ref.update(queryContext, (replaced) => {

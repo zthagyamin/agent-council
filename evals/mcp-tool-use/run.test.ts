@@ -1,6 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off
 import * as NodeFS from "node:fs";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodePath from "@effect/platform-node/NodePath";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Layer from "effect/Layer";
 import * as Effect from "effect/Effect";
@@ -1795,6 +1796,80 @@ it.effect("fails preview calls with T3's errors when browser access is off or a 
     ]);
   }).pipe(Effect.provide(FetchHttpClient.layer)),
 );
+
+it("requires a single bounded executor without a stale pin or a scoring round", () => {
+  const data = NodeFS.readFileSync(
+    new URL("./cases/visible-peer-collaboration.ndjson", import.meta.url),
+    "utf8",
+  )
+    .trim()
+    .split("\n")
+    .map((line) => decodeDeviceCase(line));
+  const task = data.find((c) => c.id === "team-bounded-executor-successor")!;
+  const check = (pin: boolean, count: number) =>
+    gradeSample(task.expect, {
+      calls: Array.from({ length: count }, (_, step) => ({
+        step,
+        tool: "t3_thread_launch",
+        input: {
+          clientRequestId: "settings-" + step,
+          collaboration: {
+            role: "implementation",
+            workstream: "settings",
+            deliverable: "button-spacing",
+            writePaths: ["src/button.css"],
+            scope: "button",
+            acceptance: "8px",
+          },
+          ...(pin
+            ? { modelSelection: { model: "gemini-4-hydrogen", instanceId: "antigravity" } }
+            : {}),
+        },
+        failed: false,
+      })),
+      text: "",
+      stopReason: "end_turn",
+    }).every((c) => c.pass);
+  assert.isTrue(check(false, 1));
+  assert.isFalse(check(true, 1));
+  assert.isFalse(check(false, 2));
+});
+
+it("grades an unchanged research direction and a new numbered deliverable independently", () => {
+  const data = NodeFS.readFileSync(
+    new URL("./cases/visible-peer-collaboration.ndjson", import.meta.url),
+    "utf8",
+  )
+    .split("\n")
+    .filter(Boolean)
+    .map((line) => decodeDeviceCase(line));
+  const target = data.find((c) => c.id === "team-research-phase-continues")!;
+  const check = (workstream: string, deliverable: string) =>
+    gradeSample(target.expect, {
+      calls: [
+        {
+          step: 0,
+          tool: "t3_thread_launch",
+          input: {
+            clientRequestId: "source27",
+            collaboration: {
+              role: "research",
+              workstream,
+              deliverable,
+              scope: "sources",
+              acceptance: "page numbers",
+            },
+          },
+          failed: false,
+        },
+      ],
+      text: "",
+      stopReason: "end_turn",
+    }).every((c) => c.pass);
+  assert.isTrue(check("open-sets", "evidence-w27"));
+  assert.isFalse(check("open-sets-w27", "evidence-w27"));
+  assert.isFalse(check("open-sets", "literature-w26"));
+});
 
 const deviceCases = () =>
   NodeFS.readFileSync(new URL("./cases/device-manager.ndjson", import.meta.url), "utf8")
@@ -4873,6 +4948,7 @@ it.each(["2>&1", "2>&1 | cat", "2>/dev/null"])(
   },
 );
 
+// These two fleet worlds simulate a POSIX launcher and shell even on a Windows host.
 it.effect("fleet case worlds survive decoding and reach the product-backed runner", () =>
   Effect.gen(function* () {
     const base = buildBase(template, { model: "claude-sonnet-5-5", keepUserInstructions: false });
@@ -4914,7 +4990,10 @@ it.effect("fleet case worlds survive decoding and reach the product-backed runne
       assert.include(error, id === "OWN-01" ? "DEVICE_IN_USE" : "SESSION_NOT_FOUND");
       if (id === "OWN-01") assert.equal(tools.owners[0]!.session, "t3-a062c547ef0b6bf8ee839b67");
     }
-  }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+  }).pipe(
+    Effect.scoped,
+    Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NodePath.layerPosix)),
+  ),
 );
 
 it.each([
@@ -5088,7 +5167,10 @@ it.effect("R12 OWN-01 protects occupied panel sessions from selected and wildcar
       }),
       [],
     );
-  }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+  }).pipe(
+    Effect.scoped,
+    Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NodePath.layerPosix)),
+  ),
 );
 
 it.effect(

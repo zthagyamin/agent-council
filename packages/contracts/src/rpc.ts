@@ -595,6 +595,7 @@ export const WS_METHODS = {
   serverCommitDesktopUpdate: "server.commitDesktopUpdate",
   serverUpsertKeybinding: "server.upsertKeybinding",
   serverRemoveKeybinding: "server.removeKeybinding",
+  serverThreadLifecycle: "server.threadLifecycle",
   serverRunStorageCleanup: "server.runStorageCleanup",
   serverGetStorageCleanupReport: "server.getStorageCleanupReport",
   serverGetDatabaseStorage: "server.getDatabaseStorage",
@@ -933,6 +934,108 @@ const WsServerCommitDesktopUpdateRpc = Rpc.make(WS_METHODS.serverCommitDesktopUp
   error: Schema.Union([ServerSelfUpdateError, EnvironmentAuthorizationError]),
 });
 
+export const ThreadLifecycleRow = Schema.Struct({
+  threadId: Schema.String,
+  projectId: Schema.String,
+  project: Schema.String,
+  title: Schema.String,
+  updatedAt: Schema.String,
+  bytes: Schema.Number,
+  state: Schema.Literals(["active", "sleeping", "archived"]),
+  reason: Schema.Literals([
+    "hub",
+    "busy",
+    "protected",
+    "current",
+    "temporary",
+    "replaced",
+    "personal",
+    "suggestion",
+    "manual",
+    "automatic",
+  ]),
+  eligible: Schema.Boolean,
+  reusable: Schema.Boolean,
+  legacyReview: Schema.optionalKey(Schema.Literal(true)),
+});
+export type ThreadLifecycleRow = typeof ThreadLifecycleRow.Type;
+export const CollaborationHealthLevel = Schema.Literals(["ok", "risk", "confirmed", "unknown"]);
+export type CollaborationHealthLevel = typeof CollaborationHealthLevel.Type;
+/** One check of the agent chats, from local records alone. It never leads to an action. */
+export const CollaborationHealthSignal = Schema.Struct({
+  kind: Schema.Literals([
+    "duplicate_reports",
+    "undelivered",
+    "long_running",
+    "failure_unreported",
+    "seat_growth",
+  ]),
+  /** `confirmed` rests on stored ids; `risk` is a pattern; `unknown` means the records were unreadable. */
+  level: CollaborationHealthLevel,
+  /** How far back it looks; 0 checks what is open now. */
+  windowHours: Schema.Number,
+  /** Reports of one run, minutes, or new seats, by kind. */
+  threshold: Schema.Number,
+  /** Times the baseline for growth; times the threshold while a coordinator is busy for delivery. */
+  factor: Schema.optionalKey(Schema.Number),
+  /** All affected chats; `seats` holds the first of them. */
+  count: Schema.Number,
+  seats: Schema.Array(
+    Schema.Struct({
+      threadId: Schema.String,
+      title: Schema.String,
+      project: Schema.String,
+      level: Schema.Literals(["risk", "confirmed"]),
+      detail: Schema.Literals([
+        "same_receipt",
+        "second_receipt",
+        "owner_idle",
+        "owner_busy",
+        "still_open",
+        "not_reported",
+        "holds_owner",
+        "new_seats",
+      ]),
+      count: Schema.Number,
+      since: Schema.String,
+    }),
+  ),
+});
+export type CollaborationHealthSignal = typeof CollaborationHealthSignal.Type;
+export const CollaborationHealthReport = Schema.Struct({
+  checkedAt: Schema.String,
+  signals: Schema.Array(CollaborationHealthSignal),
+});
+export type CollaborationHealthReport = typeof CollaborationHealthReport.Type;
+export const ThreadLifecycleReport = Schema.Struct({
+  enabled: Schema.Boolean,
+  intervalHours: Schema.Number,
+  rows: Schema.Array(ThreadLifecycleRow),
+  handoff: Schema.optionalKey(Schema.String),
+  /** Absent on servers without the check. */
+  health: Schema.optionalKey(CollaborationHealthReport),
+});
+export type ThreadLifecycleReport = typeof ThreadLifecycleReport.Type;
+export const ThreadLifecycleInput = Schema.Struct({
+  action: Schema.Literals(["preview", "restore", "configure", "handoff"]),
+  measure: Schema.optionalKey(Schema.Boolean),
+  /** With `preview`: check the collaboration again instead of returning the last result. */
+  health: Schema.optionalKey(Schema.Boolean),
+  threadId: Schema.optionalKey(Schema.String),
+  updatedAt: Schema.optionalKey(Schema.String),
+  enabled: Schema.optionalKey(Schema.Boolean),
+  intervalHours: Schema.optionalKey(Schema.Number),
+});
+export type ThreadLifecycleInput = typeof ThreadLifecycleInput.Type;
+export class ThreadLifecycleError extends Schema.TaggedError<ThreadLifecycleError>()(
+  "ThreadLifecycleError",
+  { message: Schema.String },
+) {}
+const WsServerThreadLifecycleRpc = Rpc.make(WS_METHODS.serverThreadLifecycle, {
+  payload: ThreadLifecycleInput,
+  success: ThreadLifecycleReport,
+  error: Schema.Union([ThreadLifecycleError, EnvironmentAuthorizationError]),
+});
 const WsServerRunStorageCleanupRpc = Rpc.make(WS_METHODS.serverRunStorageCleanup, {
   payload: Schema.Struct({}),
   success: StorageCleanupReport,
@@ -2516,6 +2619,7 @@ export const WsRpcGroup = RpcGroup.make(
   WsServerCommitDesktopUpdateRpc,
   WsServerUpsertKeybindingRpc,
   WsServerRemoveKeybindingRpc,
+  WsServerThreadLifecycleRpc,
   WsServerRunStorageCleanupRpc,
   WsServerGetStorageCleanupReportRpc,
   WsServerGetDatabaseStorageRpc,

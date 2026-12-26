@@ -210,6 +210,7 @@ import {
   type OlderSettledThreadsQuery,
   type ShellSnapshotOptions,
 } from "./ProjectionStore.ts";
+import { LifecycleGuard } from "./LifecycleGuard.ts";
 import { ProviderAdapterRegistryV2 } from "./ProviderAdapterRegistry.ts";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
@@ -5075,7 +5076,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             updatedAt: now,
           };
         case "thread.unarchive":
-          return { ...thread, executionArchive: undefined, archivedAt: null, updatedAt: now };
+          return {
+            ...thread,
+            ...(thread.executionArchive?.automatic ? { lifecycleRestored: true as const } : {}),
+            executionArchive: undefined,
+            archivedAt: null,
+            updatedAt: now,
+          };
         case "thread.settle": {
           const wasPinned = thread.pinnedAt != null;
           const alreadySettled =
@@ -6491,6 +6498,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     readonly creationSource: OrchestrationV2ConversationMessage["creationSource"];
     readonly scheduledTaskId?: OrchestrationV2ConversationMessage["scheduledTaskId"];
     readonly senderThreadId?: OrchestrationV2ConversationMessage["senderThreadId"];
+    readonly senderRunId?: OrchestrationV2ConversationMessage["senderRunId"];
     readonly linkedSender?: OrchestrationV2ConversationMessage["linkedSender"];
     readonly idleCompaction?: OrchestrationV2ConversationMessage["idleCompaction"];
     readonly delegatedCompletion?: OrchestrationV2ConversationMessage["delegatedCompletion"];
@@ -6642,6 +6650,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             ? {}
             : { delegatedCompletion: input.delegatedCompletion }),
           ...(input.notification === undefined ? {} : { notification: input.notification }),
+          ...(input.senderRunId === undefined ? {} : { senderRunId: input.senderRunId }),
           ...(input.scheduledTaskId === undefined
             ? {}
             : { scheduledTaskId: input.scheduledTaskId }),
@@ -8051,6 +8060,21 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         }
       }
     }
+    // Read the actual sending turn at intake, before a queue or restart can change it.
+    // Never trust a caller-supplied id or guess a new one when a queued message starts.
+    const senderOrigin =
+      command.creationSource === "mcp" && command.senderThreadId !== undefined
+        ? {
+            senderRunId: yield* projectionStore
+              .getSendingRunId(command.senderThreadId)
+              .pipe(
+                Effect.mapError(
+                  (cause) =>
+                    new OrchestratorProjectionError({ threadId: command.senderThreadId!, cause }),
+                ),
+              ),
+          }
+        : {};
     const notification =
       command.manualContinuationOfRunId === undefined
         ? command.notification
@@ -8177,6 +8201,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...(command.senderThreadId === undefined ? {} : { senderThreadId: command.senderThreadId }),
         ...(command.linkedSender === undefined ? {} : { linkedSender: command.linkedSender }),
         ...(command.idleCompaction === undefined ? {} : { idleCompaction: command.idleCompaction }),
+        ...senderOrigin,
         forceRestart: dispatchMode.type === "restart_active",
       });
       return;
@@ -8483,6 +8508,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       };
       const message: OrchestrationV2ConversationMessage = {
         createdBy: command.createdBy,
+        ...senderOrigin,
         creationSource: command.creationSource,
         ...(command.scheduledTaskId === undefined
           ? {}
@@ -8913,6 +8939,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       };
       const message: OrchestrationV2ConversationMessage = {
         createdBy: command.createdBy,
+        ...senderOrigin,
         creationSource: command.creationSource,
         ...(command.scheduledTaskId === undefined
           ? {}
@@ -9738,6 +9765,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     };
     const message: OrchestrationV2ConversationMessage = {
       createdBy: command.createdBy,
+      ...senderOrigin,
       creationSource: command.creationSource,
       ...(command.scheduledTaskId === undefined
         ? {}
@@ -16346,6 +16374,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       case "thread.archive":
       case "thread.unarchive": {
         const parent = yield* findThread(command.threadId);
+        const guard = yield* LifecycleGuard;
+        const guarded = guard && guard.commandId === command.commandId;
+        if (guarded && (sideChatIds.length > 0 || !(yield* guard.check))) {
+          return yield* new OrchestratorDispatchError({
+            commandId: command.commandId,
+            commandType: command.type,
+            cause: "Thread lifecycle changed. Refresh the preview.",
+          });
+        }
         const parentArchivedAt = parent?.archivedAt ?? null;
         const group =
           command.type === "thread.archive" && command.executionScope?.members.length
@@ -16355,7 +16392,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           command,
           events,
           effects,
-          group ? { ...group, members: sideChatIds } : undefined,
+          guarded && command.type === "thread.archive"
+            ? {
+                controller: command.threadId,
+                operation: command.commandId,
+                members: [],
+                automatic: true,
+              }
+            : group
+              ? { ...group, members: sideChatIds }
+              : undefined,
         );
         // Unarchive restores the side chats this parent's archive took, not ones archived before it.
         for (const threadId of sideChatIds) {

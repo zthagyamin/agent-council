@@ -57,11 +57,31 @@ import {
   advisoryRole,
   peerBrief,
   type PeerDecision,
+  selectionBasis,
   selectPeerModel,
+  hasWorkAlternatives,
 } from "./peerCollaboration.ts";
-import { continuePeer, localPeer, replayPeerSend, serializePeerLaunch } from "./peerSessions.ts";
-import { recordReview, reviewHistory } from "./reviewOutcomes.ts";
+import {
+  continuePeer,
+  localPeer,
+  replayPeerSend,
+  serializePeerLaunch,
+  readPeerSeats,
+  priorDeliveryModel,
+  type PeerSeat,
+} from "./peerSessions.ts";
+import { WorkVerdict } from "./qualityFeedback.ts";
+import { ReviewVerdict } from "./reviewRouting.ts";
+import { addBranch, branchRequest, callerIsHub, removeBranch } from "./hubLaunch.ts";
+import {
+  qualityHistory,
+  recordWorkOutcome,
+  recordReview,
+  reviewHistory,
+} from "./reviewOutcomes.ts";
 
+const isReviewVerdict = Schema.is(ReviewVerdict);
+const isWorkVerdict = Schema.is(WorkVerdict);
 const isAboveCeilingError = Schema.is(OrchestratorRuntimeModeAboveCeilingError);
 
 function projectFailure(error: Project.ProjectServiceError) {
@@ -235,8 +255,17 @@ const withSavedProjectSettingsAfterCreate = withSavedProjectSettings.pipe(
 );
 
 export const layer = McpToolAccess.toLayer(ProjectToolkit, {
-  t3_review_outcome: McpToolAccess.actsAsCaller((input) =>
-    recordReview(input).pipe(serializePeerLaunch(true)),
+  t3_review_outcome: McpToolAccess.actsAsCaller(({ outcome, replaces, ...target }) =>
+    Effect.gen(function* () {
+      if (isReviewVerdict(outcome) && (replaces === undefined || isReviewVerdict(replaces)))
+        return yield* recordReview({ ...target, outcome, replaces });
+      if (isWorkVerdict(outcome) && (replaces === undefined || isWorkVerdict(replaces)))
+        return yield* recordWorkOutcome({ ...target, outcome, replaces });
+      return yield* new OrchestratorMcpFailure({
+        code: "invalid_request",
+        message: "A correction must use the same kind of verdict.",
+      });
+    }).pipe(serializePeerLaunch(true)),
   ),
   t3_thread_launch: McpToolAccess.startsThreads(
     (input) => input,
@@ -263,6 +292,7 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
             message:
               "A visible peer needs message and clientRequestId and cannot use delegatedFrom.",
           });
+        const branch = yield* branchRequest(input, caller?.id);
         const firstMessage = assignment ? peerBrief(assignment, input.message!) : input.message;
         // A retry with the same key replays the first launch: the ids derive
         // from the caller and the key, and the launch service replays a
@@ -324,6 +354,7 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
                 context,
                 assignment,
                 attachments,
+                title: input.title,
                 text: firstMessage,
                 projectId,
                 commandId,
@@ -368,6 +399,9 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
         const replaying = launchedModel !== undefined;
         let decision: typeof PeerDecision.Type | undefined;
         let minimumRemaining: number | undefined;
+        let selectedProvider: ServerProvider | undefined;
+        let candidates: readonly PeerSeat[] | undefined;
+        let chatPerTopic = false;
         if (assignment && launchedModel) {
           // Several roles share a model. Check the actual accepted brief, including pre-upgrade launches.
           const original = yield* context.threads
@@ -426,16 +460,38 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
           const settings = yield* (yield* ServerSettings.ServerSettingsService).getSettings.pipe(
             Effect.mapError(unavailable),
           );
+          if (peerRequest && !assignment.blind && workspaceStrategy?.type !== "worktree") {
+            chatPerTopic = yield* callerIsHub(caller?.id);
+            if (
+              !input.modelSelection &&
+              assignment.deliverable &&
+              !assignment.fresh &&
+              assignment.context !== "reset"
+            ) {
+              candidates = yield* readPeerSeats(peerRequest);
+            }
+          }
+          const previous = candidates
+            ? priorDeliveryModel(
+                candidates,
+                assignment,
+                workspaceStrategy?.type === "existing_worktree"
+                  ? workspaceStrategy.worktreePath
+                  : null,
+                chatPerTopic,
+              )
+            : undefined;
+          const enabledProviders = OrchestrationMcp.withWorkspaceModels(
+            providers,
+            workspaceStrategy?.type === "existing_worktree"
+              ? workspaceStrategy.worktreePath
+              : project?.workspaceRoot,
+          ).filter((provider) =>
+            resolveProjectProviderInstanceEnabled(settings, projectId, provider.instanceId),
+          );
           const choice = yield* selectPeerModel(
             assignment,
-            OrchestrationMcp.withWorkspaceModels(
-              providers,
-              workspaceStrategy?.type === "existing_worktree"
-                ? workspaceStrategy.worktreePath
-                : project?.workspaceRoot,
-            ).filter((provider) =>
-              resolveProjectProviderInstanceEnabled(settings, projectId, provider.instanceId),
-            ),
+            enabledProviders,
             input.modelSelection,
             caller?.modelSelection,
             peerRequest &&
@@ -447,12 +503,29 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
               peerRequest.context.caller.projectId === projectId
               ? yield* reviewHistory(projectId, peerRequest.context.caller.id)
               : [],
+            {
+              previous,
+              quality:
+                peerRequest &&
+                !previous &&
+                !assignment.blind &&
+                !input.modelSelection &&
+                assignment.deliverable &&
+                hasWorkAlternatives(assignment.role, enabledProviders) &&
+                peerRequest.context.caller.projectId === projectId
+                  ? yield* qualityHistory(projectId, peerRequest.context.caller.id)
+                  : undefined,
+            },
           );
           validatedModelSelection = choice.selection;
           minimumRemaining = choice.minimumRemaining;
+          selectedProvider = enabledProviders.find(
+            (p) => p.instanceId === choice.selection.instanceId,
+          );
           decision = {
             role: assignment.role,
             quota: choice.quota,
+            basis: selectionBasis(assignment, choice, input.modelSelection, previous),
             ...(choice.routing ? { routing: choice.routing } : {}),
             ...(choice.budgetFallback ? { budgetFallback: choice.budgetFallback } : {}),
             session: assignment.blind ? "fresh" : "new",
@@ -587,9 +660,7 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
             providers,
             modelSelection,
             undefined,
-            decision && minimumRemaining !== undefined
-              ? { ...decision, minimumRemaining }
-              : decision,
+            decision ? { ...decision, minimumRemaining, selectedProvider } : undefined,
           );
           if (decision && quota) decision = { ...decision, quota };
           startedRuntimeMode = yield* resolveRuntimeMode(
@@ -615,6 +686,9 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
             runtimeMode: startedRuntimeMode,
             interactionMode: advisory ? "plan" : interactionMode,
             worktreePath: strategy?.type === "existing_worktree" ? strategy.worktreePath : null,
+            chatPerTopic,
+            candidates,
+            basis: decision.basis,
             quota: decision.quota,
             ...(decision.routing ? { routing: decision.routing } : {}),
             ...(decision.budgetFallback ? { budgetFallback: decision.budgetFallback } : {}),
@@ -624,7 +698,7 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
             Effect.provideService(DeliveryIntent, delivery),
           );
           if (continuation?.result) return continuation.result;
-          if (continuation?.teamSeats)
+          if (continuation?.teamSeats?.length)
             decision = { ...decision, teamSeats: continuation.teamSeats };
           if (continuation?.parallel) {
             decision = { ...decision, session: "ephemeral_parallel" };
@@ -652,7 +726,21 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
             workstream: delivery.workstream,
             revision: messageId,
           };
-        const result = yield* ThreadMessageIntake.launchThread({
+        let branchAdded = false;
+        if (branch !== undefined && !replaying) {
+          const driver = (yield* (yield* ProviderRegistry.ProviderRegistry).getProviders).find(
+            (provider) => provider.instanceId === modelSelection.instanceId,
+          )?.driver;
+          if (driver !== "claudeAgent" && driver !== "antigravity")
+            return yield* new OrchestratorMcpFailure({
+              code: "invalid_request",
+              message:
+                "A branch coordinator runs on Claude or Gemini (Antigravity), where T3 enforces coordinator tool limits.",
+            });
+          // Listed before it starts, so its first turn already has a coordinator's tools.
+          branchAdded = yield* addBranch(threadId, branch);
+        }
+        const launch = ThreadMessageIntake.launchThread({
           commandId,
           threadId,
           projectId,
@@ -714,6 +802,9 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
             return unavailable();
           }),
         );
+        const result = yield* branchAdded
+          ? launch.pipe(Effect.tapError(() => removeBranch(threadId)))
+          : launch;
         const thread = result.projection.thread;
         const run = result.projection.runs.find((run) => run.userMessageId === messageId);
         return {
@@ -725,7 +816,7 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
           runId: run?.id ?? null,
           status: run?.status ?? null,
         };
-      }).pipe(serializePeerLaunch(input.collaboration !== undefined)),
+      }).pipe(serializePeerLaunch(input.collaboration !== undefined || input.branch !== undefined)),
     // The launched thread carries the caller's link, if it has one.
     "stamped",
   ),

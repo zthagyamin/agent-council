@@ -7,7 +7,11 @@ import {
   OrchestratorMcpFailure,
   type OrchestrationV2Command,
 } from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import { modelSelectionCommandType } from "@t3tools/shared/model";
 import { topOfPinnedRunOrderKey } from "@t3tools/shared/pinOrderKey";
 
@@ -21,9 +25,20 @@ import {
   unavailable,
 } from "../../threadAccess.ts";
 import type * as ThreadManagement from "../../../orchestration-v2/ThreadManagementService.ts";
+import * as Project from "../../../project/ProjectService.ts";
 import * as ThreadMessageIntake from "../../../orchestration-v2/ThreadMessageIntake.ts";
+import { hubPageBudget } from "../../hubPageBudget.ts";
 import * as ThreadSearch from "../../../orchestration-v2/ThreadSearch.ts";
 import * as ScheduledTasks from "../../../scheduledTasks/ScheduledTaskService.ts";
+import * as ServerSettings from "../../../serverSettings.ts";
+import {
+  hubBranches,
+  hubLedgerDir,
+  hubOf,
+  hubOwnsThread,
+  hubParentOf,
+  MAX_HUB_BRANCHES,
+} from "../../../orchestration-v2/hub.ts";
 import { queuedRunsInDeliveryOrder } from "../../../orchestration-v2/QueuedRunOrder.ts";
 import { ThreadToolkit } from "./tools.ts";
 
@@ -143,19 +158,37 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
   ),
   t3_thread_search: McpToolAccess.reads((input) =>
     Effect.gen(function* () {
-      const { caller } = yield* readCaller();
-      const scope = yield* McpInvocationContext.McpInvocationContext;
+      const { caller, threads, scope } = yield* readCaller();
+      const run = caller?.activeRunId ?? caller?.latestRunId;
+      const current =
+        caller && run
+          ? yield* (yield* ServerSettings.ServerSettingsService).getSettings.pipe(
+              Effect.mapError(unavailable),
+            )
+          : undefined;
+      const budget =
+        caller && run && current && hubOf(current, caller.id)
+          ? hubPageBudget(threads, caller.id, run)
+          : undefined;
       const threadSearch = yield* ThreadSearch.ThreadSearch;
       const { matches } = yield* threadSearch
-        .searchThreads({ ...input, projectId: input.projectId ?? caller?.projectId })
+        .searchThreads({
+          ...input,
+          ...(budget && input.limit === undefined
+            ? { limit: Math.ceil(budget.pageBytes / 2000) }
+            : {}),
+          projectId: input.projectId ?? caller?.projectId,
+        })
         .pipe(Effect.mapError(unavailable));
-      return {
+      const result = {
         currentThreadId: scope.thread?.threadId ?? null,
         matches: matches.map((match) => ({
           ...match,
           link: McpInvocationContext.threadLinkFor(scope, match.threadId, match.title),
         })),
       };
+      budget?.record(result);
+      return result;
     }),
   ),
   t3_thread_transfer: McpToolAccess.either(
@@ -403,6 +436,234 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
   t3_thread_organize: writesThread((input) =>
     Effect.gen(function* () {
       const { threads, projection, caller } = yield* readThread(input.threadId);
+      const settingsService = yield* ServerSettings.ServerSettingsService;
+      const settings = yield* settingsService.getSettings.pipe(Effect.mapError(unavailable));
+      const targetId = projection.thread.id;
+
+      if (
+        input.action === "enable_hub" ||
+        input.action === "disable_hub" ||
+        input.action === "attach_line" ||
+        input.action === "detach_line"
+      ) {
+        const fail = (message: string) =>
+          new OrchestratorMcpFailure({ code: "invalid_request", message });
+        const targetShell = yield* threads
+          .getThreadShell(targetId)
+          .pipe(Effect.mapError(unavailable));
+        const isBusy =
+          targetShell !== null &&
+          (["queued", "preparing", "starting", "running"].includes(targetShell.status) ||
+            (targetShell.pendingBackgroundTasks?.length ?? 0) > 0);
+        const nowIso = DateTime.formatIso(yield* DateTime.now);
+
+        if (input.action === "enable_hub") {
+          if (caller !== undefined && hubOf(settings, caller.id) !== undefined) {
+            return yield* fail(
+              "A strict coordinator cannot change its own ledger or convert other chats into hubs. Ask the user to manage hubs from the sidebar menu.",
+            );
+          }
+          // Switching strict hub mode restarts Claude sessions and fails if background work is running.
+          if (caller?.id !== targetId && isBusy) {
+            return yield* fail(
+              "Cannot enable coordinator hub while the target chat is busy or has background tasks running.",
+            );
+          }
+          const pathOpt = yield* Effect.serviceOption(Path.Path);
+          const fsOpt = yield* Effect.serviceOption(FileSystem.FileSystem);
+          const normalizePath = (value: string) =>
+            Option.isSome(pathOpt) ? pathOpt.value.normalize(value) : value;
+          const isAbsPath = (value: string) =>
+            Option.isSome(pathOpt)
+              ? pathOpt.value.isAbsolute(value)
+              : /^([A-Za-z]:[\\/]|\/)/.test(value);
+          let ledger = input.ledger ? normalizePath(input.ledger) : undefined;
+          if (ledger === undefined) {
+            const projectService = yield* Effect.serviceOption(Project.ProjectService);
+            const project = Option.isSome(projectService)
+              ? yield* projectService.value
+                  .getById(projection.thread.projectId)
+                  .pipe(Effect.map(Option.getOrUndefined), Effect.mapError(unavailable))
+              : undefined;
+            if (project === undefined) {
+              return yield* fail("Provide an absolute .md `ledger` path for this chat.");
+            }
+            const slug =
+              projection.thread.title
+                .replace(/[<>:"/\\|?*\x00-\x1f]/g, "-")
+                .replace(/\s+/g, "-")
+                .replace(/-+/g, "-")
+                .replace(/^-|-$/g, "")
+                .slice(0, 40) || targetId.replace(/[^a-zA-Z0-9_-]/g, "").slice(-12);
+            ledger = Option.isSome(pathOpt)
+              ? pathOpt.value.join(project.workspaceRoot, ".t3-hubs", slug, "ledger.md")
+              : `${project.workspaceRoot.replace(/[\\/]+$/, "")}/.t3-hubs/${slug}/ledger.md`;
+          }
+          if (!isAbsPath(ledger) || !/\.md$/i.test(ledger)) {
+            return yield* fail("ledger must be the absolute path of an .md file.");
+          }
+          const folderKey = (file: string) =>
+            hubLedgerDir(normalizePath(file)).replaceAll("\\", "/").toLowerCase();
+          const conflict = Object.entries(settings.collaboration.hubs).find(
+            ([id, existing]) =>
+              id !== targetId && folderKey(existing.ledger) === folderKey(ledger!),
+          );
+          if (conflict !== undefined) {
+            return yield* fail(
+              "Another coordinator already keeps its ledger in that folder. Pick another.",
+            );
+          }
+          if (Option.isSome(fsOpt)) {
+            const fs = fsOpt.value;
+            const exists = yield* fs.exists(ledger).pipe(Effect.orElseSucceed(() => false));
+            if (!exists) {
+              yield* fs
+                .makeDirectory(hubLedgerDir(ledger), { recursive: true })
+                .pipe(Effect.mapError(unavailable));
+              yield* fs
+                .writeFileString(
+                  ledger,
+                  `# ${projection.thread.title} · 总控账本\n\n建立：${nowIso.slice(0, 10)}\n\n## 目标与红线\n\n## 进度\n\n## 待决项\n`,
+                )
+                .pipe(Effect.mapError(unavailable));
+            }
+          }
+          const existing = settings.collaboration.hubs[targetId];
+          yield* settingsService
+            .updateSettings({
+              collaboration: {
+                hubs: {
+                  [targetId]: {
+                    ...existing,
+                    ledger,
+                    since: existing?.since ?? nowIso,
+                  },
+                },
+              },
+            })
+            .pipe(Effect.mapError(unavailable));
+          const otherRootHubs = Object.entries(settings.collaboration.hubs).filter(
+            ([id, entry]) => id !== targetId && entry.parent === undefined,
+          );
+          return {
+            hubUpdated: true as const,
+            threadId: targetId,
+            ledger,
+            ...(otherRootHubs.length > 0
+              ? {
+                  warning:
+                    "Another root coordinator hub already exists; avoid splitting one project's single source of truth.",
+                }
+              : {}),
+          };
+        }
+
+        if (input.action === "disable_hub") {
+          if (caller !== undefined && hubOf(settings, caller.id) !== undefined) {
+            return yield* fail(
+              "A strict coordinator cannot disable coordinator mode. Ask the user to disable it from the sidebar menu.",
+            );
+          }
+          if (caller?.id !== targetId && isBusy) {
+            return yield* fail(
+              "Cannot disable coordinator hub while the target chat is busy or has background tasks running.",
+            );
+          }
+          yield* settingsService
+            .updateSettings({ collaboration: { hubs: { [targetId]: null } } })
+            .pipe(Effect.mapError(unavailable));
+          return { hubUpdated: true as const, threadId: targetId };
+        }
+
+        // attach_line / detach_line operate on the caller's root hub.
+        if (caller === undefined) {
+          return yield* fail(
+            "attach_line and detach_line must be called from a root coordinator hub.",
+          );
+        }
+        const callerHub = hubOf(settings, caller.id);
+        if (callerHub === undefined || callerHub.parent !== undefined) {
+          return yield* fail("Only a top-level (root) coordinator hub can attach or detach lines.");
+        }
+        if (targetId === caller.id) {
+          return yield* fail("A coordinator hub cannot attach itself as a line.");
+        }
+
+        if (input.action === "detach_line") {
+          const currentLines = { ...callerHub.lines };
+          delete currentLines[targetId];
+          const nextHub = {
+            ledger: callerHub.ledger,
+            ...(callerHub.since === undefined ? {} : { since: callerHub.since }),
+            ...(callerHub.scripts === undefined ? {} : { scripts: callerHub.scripts }),
+            ...(Object.keys(currentLines).length > 0 ? { lines: currentLines } : {}),
+          };
+          yield* settingsService
+            .updateSettings({ collaboration: { hubs: { [caller.id]: nextHub } } })
+            .pipe(Effect.mapError(unavailable));
+          return { hubUpdated: true as const, threadId: targetId };
+        }
+
+        // attach_line validation
+        if (projection.thread.projectId !== caller.projectId) {
+          return yield* fail("Can only attach an existing chat from the same project.");
+        }
+        if (hubBranches(settings, targetId).length > 0) {
+          return yield* fail(
+            "Cannot attach a chat that already manages its own branches or lines (max tree depth is 3).",
+          );
+        }
+        const existingParent = hubParentOf(settings, targetId);
+        if (existingParent !== undefined && existingParent !== caller.id) {
+          return yield* fail("This chat is already attached under another coordinator hub.");
+        }
+        const isPeerSeat =
+          projection.thread.deliveryClaim?.role !== undefined &&
+          targetShell?.latestUserAuthoredMessageAt == null;
+        if (isPeerSeat) {
+          return yield* fail(
+            "Cannot attach an active assigned peer seat; release or take it over first so its prior owner will not reuse it.",
+          );
+        }
+        const currentBranches = hubBranches(settings, caller.id);
+        if (!currentBranches.includes(targetId) && currentBranches.length >= MAX_HUB_BRANCHES) {
+          return yield* fail(
+            `A coordinator has at most ${MAX_HUB_BRANCHES} branches/lines. Detach or finish one first.`,
+          );
+        }
+        const nextLines = {
+          ...callerHub.lines,
+          [targetId]: { since: callerHub.lines?.[targetId]?.since ?? nowIso },
+        };
+        yield* settingsService
+          .updateSettings({
+            collaboration: {
+              hubs: {
+                [caller.id]: { ...callerHub, lines: nextLines },
+              },
+            },
+          })
+          .pipe(Effect.mapError(unavailable));
+        return { hubUpdated: true as const, threadId: targetId };
+      }
+
+      if (caller !== undefined && caller.id !== targetId) {
+        if (hubOf(settings, caller.id) !== undefined) {
+          const isOwn = hubOwnsThread(settings, caller.id, {
+            id: targetId,
+            deliveryClaimOwner: projection.thread.deliveryClaim?.owner,
+            launchedByThreadId: (yield* threads
+              .getThreadShell(targetId)
+              .pipe(Effect.mapError(unavailable)))?.launchedByThreadId,
+          });
+          if (!isOwn)
+            return yield* new OrchestratorMcpFailure({
+              code: "invalid_request",
+              message:
+                "A coordinator organizes only itself and the chats it started. Ask the user about this one.",
+            });
+        }
+      }
       const common = { commandId: yield* newCommandId(), threadId: projection.thread.id };
       if (input.action === "settle") {
         return yield* threads

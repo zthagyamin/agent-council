@@ -752,13 +752,22 @@ it.effect(
             })
             .pipe(Effect.provideService(DeliveryIntent, intent));
         } else {
-          const request = { context, assignment, projectId, text, commandId, messageId };
+          const request = {
+            context,
+            assignment,
+            title: "Stage " + n,
+            projectId,
+            text,
+            commandId,
+            messageId,
+          };
           const resumed = yield* continuePeer(request, settings).pipe(
             Effect.provideService(DeliveryIntent, intent),
           );
           assert.equal(resumed?.result?.threadId, peer);
           assert.equal(resumed?.result?.collaboration.workstream, "series");
           assert.equal(resumed?.result?.collaboration.session, "reused");
+          assert.include(resumed?.result?.link ?? "", "Stage " + n);
           assert.equal(
             (yield* replayPeerSend(request, modelSelection))?.runId,
             resumed?.result?.runId,
@@ -789,6 +798,7 @@ it.effect(
       assert.equal(new Set(stored.runs.map((run) => run.deliverySnapshot?.revision)).size, 5);
       assert.equal(new Set(stored.runs.map((run) => run.id)).size, 5);
       assert.equal(stored.thread.deliveryClaim?.label, "Stage 30");
+      assert.equal(stored.thread.title, "Stage 30");
       const assignment = {
         role: "experiment" as const,
         deliverable: "score",
@@ -803,6 +813,7 @@ it.effect(
           context,
           projectId,
           assignment,
+          title: "Scoring",
           commandId,
           messageId: MessageId.make(commandId),
           text: "score only",
@@ -816,6 +827,7 @@ it.effect(
       );
       assert.equal(result?.result?.threadId, peer);
       assert.equal(result?.result?.collaboration.resetReason, "workstream_changed");
+      assert.include(result?.result?.link ?? "", "Scoring");
       const after = yield* orch.getThreadRecords(peer, [
         "runs",
         "providerThreads",
@@ -1189,4 +1201,129 @@ it.effect.each([
       assert.equal(next?.result?.collaboration.resetReason, "compaction_burst");
       assert.equal((yield* orch.getThreadRecords(peer, ["runs"])).runs.length, 3);
     }).pipe(Effect.provide(layer)),
+);
+
+it.effect("keeps a coordinator's chats apart by workstream, where others share one per role", () =>
+  Effect.gen(function* () {
+    const orch = yield* Orchestrator.OrchestratorV2;
+    const threads = yield* ThreadManagement.ThreadManagementService;
+    const sink = yield* EventSink.EventSinkV2;
+    const parent = ThreadId.make("hub-parent");
+    const projectId = ProjectId.make("hub-project");
+    const role = "engineering" as const;
+    const claim = (name: string, workstream: string) => ({
+      commandId: CommandId.make("mcp:launch:" + name),
+      owner: parent,
+      role,
+      label: name,
+      workstream,
+      deliverable: name,
+      resources: [],
+      writePaths: [name],
+      advisory: false,
+    });
+    const start = Effect.fn(function* (name: string, workstream: string | null, idle: boolean) {
+      const id = workstream === null ? parent : ThreadId.make("mcp:launch:" + name);
+      const actor =
+        id === parent
+          ? { createdBy: "user" as const, creationSource: "web" as const }
+          : { createdBy: "agent" as const, creationSource: "mcp" as const };
+      yield* orch
+        .dispatch({
+          type: "thread.create",
+          commandId: CommandId.make(id),
+          threadId: id,
+          projectId,
+          title: name,
+          modelSelection,
+          ...modes,
+          branch: null,
+          worktreePath: null,
+          initialMessage: {
+            messageId: MessageId.make(id),
+            ...(id === parent ? {} : { senderThreadId: parent }),
+            text: "Assigned peer: engineering\n" + name,
+            attachments: [],
+          },
+          ...actor,
+        })
+        .pipe(
+          Effect.provideService(
+            DeliveryIntent,
+            workstream === null ? undefined : claim(name, workstream),
+          ),
+        );
+      if (idle) {
+        const run = (yield* orch.getThreadRecords(id, ["runs"])).runs[0]!;
+        const at = yield* DateTime.now;
+        yield* sink.write({
+          events: [
+            {
+              type: "run.updated",
+              id: EventId.make("done-" + name),
+              threadId: id,
+              occurredAt: at,
+              payload: { ...run, completedAt: at, status: "completed", activeAttemptId: null },
+            },
+          ],
+        });
+      }
+      return id;
+    });
+    yield* start("parent", null, false);
+    const data = yield* start("data-1", "data", true);
+    const figures = yield* start("figures-1", "figures", false);
+    const caller = yield* threads.getThreadShell(parent);
+    assert.ok(caller);
+    const launch = Effect.fn(function* (
+      name: string,
+      workstream: string | undefined,
+      chatPerTopic: boolean,
+    ) {
+      const { commandId, label: _, owner: __, ...work } = claim(name, workstream ?? "data");
+      const assignment = { ...work, workstream, scope: "work", acceptance: "verify" };
+      const delivery = yield* deliveryRequest(assignment, parent, commandId, name, false);
+      return yield* continuePeer(
+        {
+          context: {
+            caller,
+            threads,
+            limits: modes,
+            scope: {
+              issuedAt: 0,
+              requestNamespace: "owner",
+              environmentId: EnvironmentId.make("environment"),
+              capabilities: new Set(["orchestration" as const]),
+              thread: { threadId: parent, providerInstanceId: instanceId, providerSessionId: "s" },
+              client: undefined,
+            },
+          },
+          projectId,
+          assignment,
+          commandId,
+          messageId: MessageId.make(commandId),
+          text: peerBrief(assignment, "work"),
+        },
+        { modelSelection, ...modes, worktreePath: null, quota: "available", chatPerTopic },
+      ).pipe(Effect.provideService(DeliveryIntent, delivery));
+    });
+    assert.include(String(yield* Effect.flip(launch("paper-0", "paper", false))), figures);
+    const fresh = yield* launch("paper-1", "paper", true);
+    assert.isUndefined(fresh.result);
+    assert.isUndefined(fresh.parallel);
+    assert.sameMembers(
+      fresh.teamSeats.map(({ workstream }) => workstream),
+      ["data", "figures"],
+    );
+    assert.include(String(yield* Effect.flip(launch("figures-2", "figures", true))), figures);
+    const separate = yield* launch("data-phase-2-export", "data-phase-2-export", true);
+    assert.isUndefined(separate.result);
+    const again = yield* launch("data-phase-2-export", undefined, true);
+    assert.equal(again.result?.threadId, data);
+    assert.equal(again.result?.collaboration.session, "reused");
+    assert.deepEqual(
+      again.result?.collaboration.teamSeats?.map((seat) => seat.threadId),
+      [figures],
+    );
+  }).pipe(Effect.provide(layer)),
 );

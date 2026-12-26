@@ -27,12 +27,13 @@ import { McpSchema, Tool, Toolkit } from "effect/ai";
 
 import * as ThreadSearch from "../../../orchestration-v2/ThreadSearch.ts";
 import * as ScheduledTaskService from "../../../scheduledTasks/ScheduledTaskService.ts";
+import * as ServerSettings from "../../../serverSettings.ts";
 import * as ThreadManagementService from "../../../orchestration-v2/ThreadManagementService.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 
 const ThreadOrganizeTool = Tool.make("t3_thread_organize", {
   description:
-    "Pin, snooze, settle, archive, or mark a thread unread. Omit `threadId` for this thread. `snooze` needs `snoozedUntil`. Settling this thread applies at turn end. A failed turn or queued message leaves it active.",
+    "Pin, snooze, settle, archive, mark unread, or manage coordinator hub tree (`enable_hub`, `disable_hub`, `attach_line`, `detach_line`). Omit `threadId` for this thread. `snooze` needs `snoozedUntil`. `enable_hub`/`disable_hub` require an idle thread without background tasks. `attach_line` adopts an existing same-project thread under this root hub without altering its tools or deleting it with the hub.",
   parameters: Schema.Struct({
     environmentId: OrchestratorMcpEnvironmentTarget,
     threadId: Schema.optional(ThreadId),
@@ -46,18 +47,30 @@ const ThreadOrganizeTool = Tool.make("t3_thread_organize", {
       "archive",
       "unarchive",
       "mark_unread",
+      "enable_hub",
+      "disable_hub",
+      "attach_line",
+      "detach_line",
     ]),
     snoozedUntil: Schema.optional(IsoDateTime),
+    ledger: Schema.optional(TrimmedNonEmptyString),
   }),
   success: Schema.Union([
     OrchestrationV2DispatchCommandResult,
     Schema.Struct({ settlesWhenTurnEnds: Schema.Literal(true) }),
+    Schema.Struct({
+      hubUpdated: Schema.Literal(true),
+      threadId: ThreadId,
+      ledger: Schema.optional(Schema.String),
+      warning: Schema.optional(Schema.String),
+    }),
   ]),
   failure: OrchestratorMcpFailure,
   failureMode: "return" as const,
   dependencies: [
     McpInvocationContext.McpInvocationContext,
     ThreadManagementService.ThreadManagementService,
+    ServerSettings.ServerSettingsService,
     SecureRandom.SecureRandom,
   ],
 })
@@ -72,6 +85,7 @@ const commandTool = {
   dependencies: [
     McpInvocationContext.McpInvocationContext,
     ThreadManagementService.ThreadManagementService,
+    ServerSettings.ServerSettingsService,
     SecureRandom.SecureRandom,
   ],
 };

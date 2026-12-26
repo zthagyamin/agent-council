@@ -105,8 +105,23 @@ export function installSidebarTree(root: HTMLElement) {
     )
       return;
     if (!(row instanceof HTMLElement) || !row.matches(ROW)) return;
-    const rows = visibleRows();
-    const index = rows.indexOf(row);
+    // A disclosure shares the visual row with its thread. Arrow keys traverse
+    // it once; Tab can still reach the button without opening the thread.
+    const controls = new Map<string, HTMLElement>();
+    const parentOwners = new Map<string, string>();
+    const rows = visibleRows().filter((candidate) => {
+      const { sidebarToggleFor, sidebarRow } = candidate.dataset;
+      if (!sidebarToggleFor || !sidebarRow) return true;
+      controls.set(sidebarToggleFor, candidate);
+      parentOwners.set(sidebarRow, sidebarToggleFor);
+      return false;
+    });
+    const current = row.dataset.sidebarToggleFor
+      ? rows.find((node) => node.dataset.sidebarRow === row.dataset.sidebarToggleFor)
+      : row;
+    if (!current) return;
+    const control = controls.get(current.dataset.sidebarRow ?? "") ?? current;
+    const index = rows.indexOf(current);
     if (index < 0) return;
     let target: HTMLElement | undefined;
     switch (event.key) {
@@ -123,17 +138,20 @@ export function installSidebarTree(root: HTMLElement) {
         target = rows.at(-1);
         break;
       case "ArrowRight":
-        if (row.getAttribute("aria-expanded") === "false") row.click();
+        if (control.getAttribute("aria-expanded") === "false") control.click();
         else
           target = rows.find(
-            (candidate) => candidate.dataset.sidebarParent === row.dataset.sidebarRow,
+            (candidate) => candidate.dataset.sidebarParent === control.dataset.sidebarRow,
           );
         break;
       case "ArrowLeft":
-        if (row.getAttribute("aria-expanded") === "true") row.click();
+        if (control.getAttribute("aria-expanded") === "true") control.click();
         else
           target = rows.find(
-            (candidate) => candidate.dataset.sidebarRow === row.dataset.sidebarParent,
+            (candidate) =>
+              candidate.dataset.sidebarRow ===
+              (parentOwners.get(current.dataset.sidebarParent ?? "") ??
+                current.dataset.sidebarParent),
           );
         break;
       // Row handlers own Enter, Space, F2 rename, and the context menu.

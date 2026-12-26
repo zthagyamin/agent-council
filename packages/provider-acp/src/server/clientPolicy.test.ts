@@ -6,6 +6,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import type * as EffectAcpSchema from "effect-acp/compat";
 import * as NodePath from "node:path";
+import * as NodeFSP from "node:fs/promises";
 
 import {
   acpClientExecuteDisposition,
@@ -144,8 +145,17 @@ describe("acpPermissionDisposition", () => {
       });
       const outsideFile = path.join(outside, "existing.ts");
       yield* fileSystem.writeFileString(outsideFile, "outside");
-      yield* fileSystem.symlink(outsideFile, path.join(workspace, "linked-file.ts"));
-      yield* fileSystem.symlink(outside, path.join(workspace, "linked-directory"));
+      // Junctions on Windows are real directory reparse points and do not need elevation.
+      const linkedFile = NodePath.sep === "\\" ? "linked-directory/existing.ts" : "linked-file.ts";
+      if (NodePath.sep !== "\\")
+        yield* fileSystem.symlink(outsideFile, path.join(workspace, linkedFile));
+      yield* Effect.promise(() =>
+        NodeFSP.symlink(
+          outside,
+          path.join(workspace, "linked-directory"),
+          NodePath.sep === "\\" ? "junction" : "dir",
+        ),
+      );
 
       const realPolicy: AcpRuntimePolicy = {
         runtimeMode: "full-access",
@@ -159,10 +169,7 @@ describe("acpPermissionDisposition", () => {
       };
 
       assert.equal(
-        acpPermissionDisposition(
-          realPolicy,
-          permissionRequest("edit", [{ path: "linked-file.ts" }]),
-        ),
+        acpPermissionDisposition(realPolicy, permissionRequest("edit", [{ path: linkedFile }])),
         "deny",
       );
       assert.equal(
@@ -197,7 +204,9 @@ describe("acpPermissionDisposition", () => {
       const workspaceLink = path.join(workspaceLinkParent, "workspace-link");
       yield* fileSystem.makeDirectory(path.join(workspace, "src"), { recursive: true });
       yield* fileSystem.writeFileString(path.join(workspace, "src", "existing.ts"), "existing");
-      yield* fileSystem.symlink(workspace, workspaceLink);
+      yield* Effect.promise(() =>
+        NodeFSP.symlink(workspace, workspaceLink, NodePath.sep === "\\" ? "junction" : "dir"),
+      );
 
       const realPolicy: AcpRuntimePolicy = {
         runtimeMode: "full-access",
@@ -210,6 +219,13 @@ describe("acpPermissionDisposition", () => {
         },
       };
 
+      assert.equal(
+        acpPermissionDisposition(
+          realPolicy,
+          permissionRequest("edit", [{ path: "src/../safe.ts" }]),
+        ),
+        "allow",
+      );
       assert.equal(
         acpPermissionDisposition(
           realPolicy,

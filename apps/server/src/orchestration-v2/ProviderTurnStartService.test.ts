@@ -50,6 +50,7 @@ import * as McpAppModelContext from "../mcpApps/McpAppModelContext.ts";
 import * as PreviewAgentActivity from "../preview/PreviewAgentActivity.ts";
 import * as CheckpointService from "./CheckpointService.ts";
 import { COLLABORATION_CHECK } from "./collaborationCheck.ts";
+import { hubBrief, hubReminder } from "./hub.ts";
 import * as ProviderEventIngestor from "./ProviderEventIngestor.ts";
 import {
   withCheckpointRestoreReservation,
@@ -500,7 +501,7 @@ function makeLocalCommandHarness(input: {
   readonly previousNativeSession?: boolean;
   readonly previousMessages?: ReadonlyArray<string>;
   readonly createdBy?: "agent" | "system";
-  readonly creationSource?: "mobile" | "server";
+  readonly creationSource?: "mobile" | "mcp" | "server";
   readonly scheduledTaskId?: ScheduledTaskId;
   readonly logoutFailure?: string;
   readonly openFailure?: unknown;
@@ -1301,7 +1302,7 @@ function makeLocalCommandHarness(input: {
       : Effect.succeed(input.nativeThreadHealth === undefined),
   );
   const writeIfRunCurrent = vi.fn<EventSink.EventSinkV2["Service"]["writeIfRunCurrent"]>(
-    ({ events: incoming, activeAttemptId, expectedStatus }) =>
+    ({ runId: writeRunId, events: incoming, activeAttemptId, expectedStatus }) =>
       "writeFailure" in input
         ? Effect.fail(
             new EventSink.EventSinkWriteError({
@@ -1310,7 +1311,7 @@ function makeLocalCommandHarness(input: {
             }),
           )
         : Effect.sync(() => {
-            const current = projection.runs.find((candidate) => candidate.id === runId);
+            const current = projection.runs.find((candidate) => candidate.id === writeRunId);
             const committed =
               current !== undefined &&
               current.activeAttemptId === activeAttemptId &&
@@ -2494,6 +2495,149 @@ effectIt.effect.each<{
     expect(harness.startTurn).toHaveBeenCalledTimes(1);
     expect(harness.startTurn.mock.calls[0]?.[0].message.text).not.toContain(COLLABORATION_CHECK);
   }),
+);
+
+effectIt.effect.each([
+  { name: "the user", input: {}, briefed: true },
+  {
+    name: "the coordinator above",
+    input: { createdBy: "agent", creationSource: "mcp" },
+    briefed: true,
+  },
+  { name: "T3", input: { createdBy: "agent", creationSource: "server" }, briefed: true },
+  { name: "a slash command", input: { text: "/compact" }, briefed: false },
+] as const)("tells a coordinator chat its role with a message from $name", ({ input, briefed }) =>
+  Effect.gen(function* () {
+    const hub = { ledger: "C:\\hub\\ledger.md" };
+    const threadId = claudeChat(input).projection().thread.id;
+    const harness = claudeChat({
+      ...input,
+      settings: { collaboration: { hubs: { [threadId]: hub } } },
+    });
+    yield* harness.start;
+    const text = harness.startTurn.mock.calls[0]?.[0].message.text ?? "";
+    expect(text.includes(hubBrief(hub))).toBe(briefed);
+    expect(text).not.toContain(COLLABORATION_CHECK);
+  }),
+);
+
+effectIt.effect(
+  "gives a coordinator the full brief once, reminds next, and re-briefs after compaction",
+  () =>
+    Effect.gen(function* () {
+      const hub = { ledger: "C:\\hub\\ledger.md" };
+      const threadId = claudeChat().projection().thread.id;
+      const harness = claudeChat({
+        settings: { collaboration: { hubs: { [threadId]: hub } } },
+      });
+      // Start with no native session id yet (like a brand-new coordinator's first turn).
+      const initial = harness.projection();
+      const run = initial.runs.find((candidate) => candidate.status === "starting")!;
+      const initialAttempt = initial.attempts[0]!;
+      const initialNode = initial.nodes[0]!;
+      expect(initial.providerThreads[0]?.nativeThreadRef).toBeNull();
+      const queueNextRun = (
+        current: OrchestrationV2ThreadProjection,
+        prevRunId: RunId,
+        suffix: string,
+        ordinalOffset: number,
+        text: string,
+        extraTurnItems: OrchestrationV2ThreadProjection["turnItems"] = [],
+      ) => {
+        const nextRunId = RunId.make(`hub-turn-${suffix}`);
+        const nextMsgId = MessageId.make(`hub-msg-${suffix}`);
+        const nextAttemptId = RunAttemptId.make(`hub-attempt-${suffix}`);
+        const nextNodeId = NodeId.make(`hub-node-${suffix}`);
+        harness.setProjection({
+          ...current,
+          messages: [
+            ...current.messages,
+            {
+              ...current.messages.at(-1)!,
+              id: nextMsgId,
+              runId: nextRunId,
+              nodeId: nextNodeId,
+              text,
+            },
+          ],
+          turnItems: [...current.turnItems, ...extraTurnItems],
+          attempts: [
+            ...current.attempts,
+            {
+              ...initialAttempt,
+              id: nextAttemptId,
+              runId: nextRunId,
+              rootNodeId: nextNodeId,
+              status: "pending",
+            },
+          ],
+          nodes: [
+            ...current.nodes,
+            {
+              ...initialNode,
+              id: nextNodeId,
+              runId: nextRunId,
+              rootNodeId: nextNodeId,
+              status: "pending",
+            },
+          ],
+          runs: [
+            ...current.runs.map((r) =>
+              r.id === prevRunId
+                ? { ...r, status: "completed" as const, activeAttemptId: null }
+                : r,
+            ),
+            {
+              ...run,
+              id: nextRunId,
+              ordinal: run.ordinal + ordinalOffset,
+              userMessageId: nextMsgId,
+              rootNodeId: nextNodeId,
+              activeAttemptId: nextAttemptId,
+              status: "starting",
+              startedAt: null,
+              completedAt: null,
+            },
+          ],
+        });
+        return nextRunId;
+      };
+      yield* Effect.gen(function* () {
+        const service = yield* ProviderTurnStart.ProviderTurnStartServiceV2;
+        yield* service.start({ threadId, runId: run.id });
+        expect(harness.startTurn.mock.calls[0]?.[0].message.text).toContain(hubBrief(hub));
+
+        // Turn 2 on the same session (now carrying its assigned native session id) gets the short reminder.
+        const after1 = harness.projection();
+        expect(after1.providerThreads[0]?.nativeThreadRef?.nativeId).toBe("side-chat-native");
+        const run2Id = queueNextRun(after1, run.id, "2", 1, "Next step");
+        yield* service.start({ threadId, runId: run2Id });
+        const turn2Text = harness.startTurn.mock.calls[1]?.[0].message.text ?? "";
+        expect(turn2Text).toContain(hubReminder);
+        expect(turn2Text).not.toContain(hubBrief(hub));
+
+        // After a compaction item appears, Turn 3 gets the full brief again.
+        const after2 = harness.projection();
+        const run3Id = queueNextRun(after2, run2Id, "3", 2, "After compact", [
+          {
+            id: TurnItemId.make("hub-compaction-1"),
+            threadId,
+            runId: run2Id,
+            attemptId: null,
+            providerThreadId: after2.providerThreads[0]!.id,
+            providerTurnId: null,
+            ordinal: 99,
+            type: "compaction",
+            status: "completed",
+            createdAt: after2.thread.createdAt,
+            updatedAt: after2.thread.updatedAt,
+            payload: { summary: "compacted" },
+          } as never,
+        ]);
+        yield* service.start({ threadId, runId: run3Id });
+        expect(harness.startTurn.mock.calls[2]?.[0].message.text).toContain(hubBrief(hub));
+      }).pipe(Effect.provide(harness.layer));
+    }),
 );
 
 effectIt.effect("continues a stopped Claude turn natively, without the question", () =>

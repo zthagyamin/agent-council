@@ -511,7 +511,7 @@ const OrchestrationV2LastTitleRegeneration = Schema.Struct({
 });
 
 export const DeliveryKey = Schema.String.check(Schema.isPattern(/^[a-z0-9][a-z0-9_-]{0,63}$/));
-// Earlier clients used series-w01-result keys. Never infer continuity from a chat title or free text.
+// Earlier clients encoded numbered stages in deliverable keys. Never infer continuity from a chat title or free text.
 export function deliveryWorkstream(input: {
   readonly deliverable?: string | undefined;
   readonly workstream?: string | undefined;
@@ -519,7 +519,7 @@ export function deliveryWorkstream(input: {
   if (!input.deliverable) return undefined;
   return (
     input.workstream ??
-    /^([a-z][a-z0-9_-]*?)[-_]w[0-9]{1,5}(?:[-_][a-z0-9][a-z0-9_-]*)?$/.exec(
+    /^([a-z][a-z0-9_-]*?)[-_](?:w|(?:phase|stage|wave)[-_]?)[0-9]{1,5}(?:[-_][a-z0-9][a-z0-9_-]*)?$/.exec(
       input.deliverable,
     )?.[1] ??
     input.deliverable
@@ -568,9 +568,11 @@ export type ThreadDelivery = typeof ThreadDelivery.Type;
 
 export const OrchestrationV2AppThread = Schema.Struct({
   ...OrchestrationV2CreationFields,
+  lifecycleRestored: Schema.optionalKey(Schema.Literal(true)),
   executionArchive: Schema.optional(
     Schema.Struct({
       controller: ThreadId,
+      automatic: Schema.optionalKey(Schema.Literal(true)),
       operation: CommandId,
       members: Schema.optionalKey(Schema.Array(ThreadId)),
     }),
@@ -1600,6 +1602,8 @@ export const OrchestrationV2NotificationSource = kindUnionWithFallback(
 export type OrchestrationV2NotificationSource = typeof OrchestrationV2NotificationSource.Type;
 
 export const OrchestrationV2Notification = Schema.Struct({
+  /** Hub wake-ups follow the run which actually delegated the work. Null means unowned. */
+  hubSourceRunId: Schema.optional(Schema.NullOr(RunId)),
   source: OrchestrationV2NotificationSource,
   outcome: OrchestrationV2NotificationOutcome,
   summary: TrimmedNonEmptyString,
@@ -1612,6 +1616,8 @@ export const OrchestrationV2IdleCompaction = Schema.Literals(["beforeCacheExpire
 export type OrchestrationV2IdleCompaction = typeof OrchestrationV2IdleCompaction.Type;
 
 export const OrchestrationV2ConversationMessage = Schema.Struct({
+  /** Server-captured sender state, preserved while queued and on replay. */
+  senderRunId: Schema.optional(Schema.NullOr(RunId)),
   notification: Schema.optional(OrchestrationV2Notification),
   ...OrchestrationV2CreationFields,
   scheduledTaskId: Schema.optional(ScheduledTaskId),

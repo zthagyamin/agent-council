@@ -4,11 +4,33 @@ import { ChevronRightIcon } from "lucide-react";
 import { cn } from "~/lib/utils";
 import type { SidebarExecutionRole } from "./sidebarExecutionRoles";
 
+export function SidebarExecutionGuides({ nested }: { nested: boolean }) {
+  return (
+    <>
+      <span
+        aria-hidden
+        className={cn(
+          "pointer-events-none absolute inset-y-0 start-[1.375rem] w-px pointer-coarse:start-[2.125rem]",
+          nested ? "bg-sidebar-border/55" : "bg-sidebar-border/85",
+        )}
+      />
+      {nested && (
+        <span
+          aria-hidden
+          className="pointer-events-none absolute inset-y-0 start-[2.125rem] w-px pointer-coarse:start-[2.875rem] bg-sidebar-border/90"
+        />
+      )}
+    </>
+  );
+}
+
 export function SidebarExecutionRoleHeader({
   role,
   history,
+  nested = false,
 }: {
   role: SidebarExecutionRole | undefined;
+  nested?: boolean;
   history?: {
     rowId: string;
     parentRow: string;
@@ -20,8 +42,11 @@ export function SidebarExecutionRoleHeader({
   const gt = useGT();
   const labels = useExecutionRoleLabels();
   const label = role ? labels[role] : undefined;
+  const rails = <SidebarExecutionGuides nested={nested} />;
+  const indent = nested ? "ps-10 pointer-coarse:ps-13" : "ps-7 pointer-coarse:ps-10";
   return history ? (
-    <li className="ms-8 list-none border-s border-sidebar-border/70">
+    <li className={cn("relative list-none", indent)}>
+      {rails}
       <button
         type="button"
         data-sidebar-row={history.rowId}
@@ -33,7 +58,7 @@ export function SidebarExecutionRoleHeader({
         }
         aria-expanded={history.expanded}
         onClick={history.onToggle}
-        className="flex min-h-6 w-full cursor-pointer items-center gap-1 rounded-(--control-radius) px-2 py-0.5 text-start text-xs text-sidebar-muted-foreground outline-none hover:bg-sidebar-row-hover focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+        className="flex min-h-6 w-full cursor-pointer items-center gap-1 rounded-(--control-radius) px-2 py-0.5 text-start text-2xs text-sidebar-muted-foreground outline-none hover:bg-sidebar-row-hover focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
       >
         <ChevronRightIcon
           aria-hidden
@@ -44,8 +69,9 @@ export function SidebarExecutionRoleHeader({
       </button>
     </li>
   ) : (
-    <li data-execution-role={role} className="ms-8 list-none border-s border-sidebar-border/70">
-      <div className="break-words px-2 py-0.5 text-xs font-medium text-sidebar-muted-foreground">
+    <li data-execution-role={role} className={cn("relative list-none", indent)}>
+      {rails}
+      <div className="break-words px-2 py-0.5 text-2xs font-medium text-sidebar-muted-foreground">
         {label}
       </div>
     </li>
@@ -56,6 +82,7 @@ export function useExecutionRoleLabels(): Record<SidebarExecutionRole, string> {
   return {
     experiment: gt("Experiment owner"),
     methods: gt("Methods researcher"),
+    analysis: gt("Analysis & recompute"),
     statistics: gt("Statistical auditor"),
     paper: gt("Paper reviewer"),
     engineering: gt("Engineering executor"),

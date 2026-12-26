@@ -61,6 +61,108 @@ describe("subscription dispatch gate", () => {
       expect(yield* checkDispatchBudget([provider], selection)).toBe("credits");
     }),
   );
+  it.effect(
+    "checks the subscription again when a normal paid-capable provider changes after selection",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(now);
+        for (const [driver, type, model] of [
+          ["codex", "chatgpt", "gpt-6.3-astra"],
+          ["claudeAgent", "Claude Pro", "claude-opus-5-6"],
+        ] as const) {
+          const base = {
+            ...gemini(40, 10),
+            driver: ProviderDriverKind.make(driver),
+            auth: { status: "authenticated" as const, type },
+            usageLimits: {
+              checkedAt: stamp,
+              windows: [
+                {
+                  id: driver === "codex" ? "secondary" : "seven_day",
+                  kind: "weekly" as const,
+                  label: "weekly",
+                  usedPercent: 40,
+                },
+              ],
+            },
+          };
+          const plan = (provider: ServerProvider) =>
+            checkDispatchBudget([provider], { model, instanceId: id }, undefined, {
+              role: driver === "codex" ? "backend" : "product",
+              quota: "available",
+            });
+          expect(yield* plan(base)).toBe("available");
+          for (const changed of [
+            { ...base, auth: { ...base.auth, type: "apiKey" } },
+            { ...base, installed: false },
+            { ...base, auth: { ...base.auth, endpoint: "https://other.example" } },
+            { ...base, usageLimits: undefined },
+          ]) {
+            expect((yield* Effect.flip(plan(changed))).code).toBe("model_unavailable");
+          }
+        }
+      }),
+  );
+  it.effect("rejects account drift inside a refresh and between selection and submission", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(now);
+      const g = gemini(20, 20);
+      const initial = {
+        ...g,
+        auth: {
+          ...g.auth,
+          profileId: "profile-a",
+          workspaceId: "org-a",
+          email: "user@example.invalid",
+        },
+      };
+      const target = { instanceId: id, model: "gemini-helium" };
+      const route = { role: "implementation", quota: "available", selectedProvider: initial };
+      for (const patch of [
+        { email: "new@example.invalid" },
+        { profileId: "profile-b" },
+        { workspaceId: "org-b" },
+      ]) {
+        const other = { ...initial, auth: { ...initial.auth, ...patch } };
+        const mock = Layer.mock(ProviderRegistry.ProviderRegistry)({
+          refreshUsage: () => Effect.succeed([other]),
+        });
+        const stale = { ...initial, usageLimits: undefined };
+        for (const row of [other, stale]) {
+          const failure = yield* Effect.flip(
+            checkDispatchBudget([row], target, undefined, route),
+          ).pipe(Effect.provide(mock));
+          expect(failure.code).toBe("model_unavailable");
+          expect(failure.message).not.toContain("@example.invalid");
+        }
+      }
+      expect(yield* checkDispatchBudget([initial], target, undefined, route)).toBe("available");
+    }),
+  );
+  it.effect(
+    "rechecks the selected subscription and availability before a Gemini assignment starts",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(now);
+        const live = gemini(40, 10);
+        const model = "gemini-helium";
+        for (const provider of [
+          { ...live, auth: { status: "authenticated" as const, type: "apiKey" } },
+          { ...live, auth: { ...live.auth, endpoint: "https://proxy.example" } },
+          { ...live, enabled: false },
+          { ...live, installed: false },
+          { ...live, status: "error" as const },
+        ]) {
+          const failure = yield* Effect.flip(
+            checkDispatchBudget([provider], { model, instanceId: id }, undefined, {
+              role: "implementation",
+              quota: "available",
+            }),
+          );
+          expect(failure.code).toBe("model_unavailable");
+        }
+      }),
+  );
   it.effect("protects direct targets and resumes only after a confirmed reading", () =>
     Effect.gen(function* () {
       yield* TestClock.setTime(now);

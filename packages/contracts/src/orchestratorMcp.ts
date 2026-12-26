@@ -414,6 +414,7 @@ export const OrchestratorMcpThreadListInput = Schema.Struct({
   settled: Schema.optional(Schema.Boolean),
   snoozed: Schema.optional(Schema.Boolean),
   includeSubagents: Schema.optional(Schema.Boolean),
+  treeOnly: Schema.optional(Schema.Boolean),
   cursor: Schema.optional(NonNegativeInt),
   limit: Schema.optional(clampedPositiveInt(100)),
 });
@@ -478,16 +479,31 @@ export const OrchestratorMcpThreadListItem = Schema.Struct({
   /** The linked environment's thread that delegated this one; absent otherwise. */
   delegatedFrom: Schema.optional(OrchestrationV2DelegatedFrom),
   itemCount: NonNegativeInt,
+  hubRole: Schema.optional(Schema.Literals(["root", "branch", "adopted_line", "executor"])),
+  hubOwnerId: Schema.optional(ThreadId),
   createdAt: IsoDateTime,
   updatedAt: IsoDateTime,
 });
 export type OrchestratorMcpThreadListItem = typeof OrchestratorMcpThreadListItem.Type;
+
+export const OrchestratorMcpProviderQuotaSummary = Schema.Struct({
+  instanceId: ProviderInstanceId,
+  driver: Schema.String,
+  windows: Schema.Array(
+    Schema.Struct({
+      label: Schema.String,
+      remainingPercent: Schema.Number,
+      resetsAt: Schema.optional(Schema.NullOr(Schema.String)),
+    }),
+  ),
+});
 
 export const OrchestratorMcpThreadListResult = Schema.Struct({
   /** null with `allProjects`. */
   projectId: Schema.NullOr(ProjectId),
   currentThreadId: Schema.NullOr(ThreadId),
   threads: Schema.Array(OrchestratorMcpThreadListItem),
+  providerQuotas: Schema.optional(Schema.Array(OrchestratorMcpProviderQuotaSummary)),
   nextCursor: Schema.NullOr(NonNegativeInt),
   total: NonNegativeInt,
 });

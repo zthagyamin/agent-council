@@ -6,6 +6,7 @@ import { buildRuntimeInstructions } from "@t3tools/provider-core/server/runtimeI
 import {
   T3_CODE_BROWSER_TOOL_INSTRUCTIONS,
   T3_CODE_DEVICE_TOOL_INSTRUCTIONS,
+  T3_CODE_HUB_SECTIONS,
   T3_CODE_LEAF_PEER_SECTIONS,
   T3_CODE_ORCHESTRATION_SECTIONS,
 } from "@t3tools/provider-core/server/orchestrationInstructions";
@@ -38,6 +39,7 @@ export interface CodexRuntimeInfo {
   readonly coordinatorBudget?: CoordinatorBand | undefined;
   readonly agentFeedback?: AgentFeedbackMode;
   readonly assignedLeaf?: boolean | undefined;
+  readonly coordinatorHub?: boolean | undefined;
   readonly model: string;
   readonly modelName?: string | undefined;
   readonly reasoningEffort?: string | undefined;
@@ -50,7 +52,11 @@ export function buildCodexAdditionalContext(
 ): Record<string, V2TurnStartParams__AdditionalContextEntry> {
   const tools = toolInstructions(toolsAvailable);
   const sections =
-    runtime.assignedLeaf === true ? T3_CODE_LEAF_PEER_SECTIONS : T3_CODE_ORCHESTRATION_SECTIONS;
+    runtime.coordinatorHub === true
+      ? T3_CODE_HUB_SECTIONS
+      : runtime.assignedLeaf === true
+        ? T3_CODE_LEAF_PEER_SECTIONS
+        : T3_CODE_ORCHESTRATION_SECTIONS;
   // Split values to fit per-entry caps; number keys because Codex emits them in key order.
   return {
     ...Object.fromEntries(

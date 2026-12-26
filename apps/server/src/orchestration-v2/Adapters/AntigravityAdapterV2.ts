@@ -29,8 +29,14 @@ import {
   antigravitySteersWithPrompt,
   applyAntigravityAcpModelSelection,
   buildAntigravityPrompt,
+  defaultAntigravityHubMemoryRoots,
+  makeAntigravityHubNotificationReconciler,
   type AntigravityAcpRuntimeInput,
 } from "../../provider/acp/AntigravityAcpSupport.ts";
+import {
+  enforceHubClientTextRead,
+  makeHubTurnInspectionTracker,
+} from "../../orchestration-v2/hub.ts";
 import {
   ANTIGRAVITY_SUBAGENT_BATCH_TITLE,
   antigravitySubagentLaunches,
@@ -170,6 +176,7 @@ export function makeAntigravityAcpAdapterFlavor(
       const sessionSystemPromptAppend = hasT3Mcp
         ? `${PULL_REQUEST_LINKING_INSTRUCTIONS}\n\n${t3AcpSessionSystemInstructions({
             assignedLeaf: input.runtimePolicy.assignedLeaf === true,
+            coordinatorHub: input.runtimePolicy.coordinatorHub === true,
           })}`
         : PULL_REQUEST_LINKING_INSTRUCTIONS;
       const runtime = yield* options
@@ -238,6 +245,21 @@ export function makeAntigravityAcpAdapterFlavor(
     ),
   );
 
+  const memoryRoots = defaultAntigravityHubMemoryRoots();
+  const newInspection = () => ({
+    tracker: makeHubTurnInspectionTracker(),
+    reconcile: makeAntigravityHubNotificationReconciler(memoryRoots),
+  });
+  const inspections = new WeakMap<object, ReturnType<typeof newInspection>>();
+  function inspection(key: object) {
+    let state = inspections.get(key);
+    if (!state) {
+      state = newInspection();
+      inspections.set(key, state);
+    }
+    return state;
+  }
+
   return {
     driver: ANTIGRAVITY_PROVIDER,
     runtimeHarness: "Antigravity",
@@ -280,6 +302,22 @@ export function makeAntigravityAcpAdapterFlavor(
     // `agy acp` reads a prompt sent mid-turn as a steer; cancel-and-restart killed its subagents.
     steersWithPrompt: antigravitySteersWithPrompt,
     ...(options.onSessionEvent === undefined ? {} : { onSessionEvent: options.onSessionEvent }),
+    // A rejected setting otherwise silently falls through to the agent's default (e.g. xhigh).
+    // This checks effective configuration, not the model behind a completed provider turn.
+    appliedSelectionProblem: (selection, config) => {
+      if (!/^gemini-(?:\d+(?:\.\d+)*-)?(?:helium|hydrogen)$/i.test(selection.model)) return;
+      const thinking = config.find((o) => o.category === "thought_level");
+      const requested = selection.options?.find(
+        (o) => o.id === "thought_level" || o.id === thinking?.id || o.id === "reasoning_effort",
+      );
+      if (!requested) return;
+      const active = config.find((o) => o.id === "model");
+      if (active?.type === "select" && active.currentValue !== selection.model)
+        return "The active Gemini session model differs from the requested model. No prompt was sent.";
+      const actual = config.find((o) => o.id === requested.id);
+      if (actual?.type !== "select" || actual.currentValue !== requested.value)
+        return "The Gemini session did not confirm the requested thought_level. No prompt was sent.";
+    },
     applyModelSelection: Effect.fn("AntigravityAdapterV2.applyModelSelection")(function* ({
       runtime,
       modelSelection,
@@ -296,15 +334,56 @@ export function makeAntigravityAcpAdapterFlavor(
     sessionModeForPolicy: (policy) => antigravityPermissionMode(policy.runtimeMode),
     runtimeModeForSessionMode: antigravityRuntimeModeForSessionMode,
     clientFileSystem: {
-      readTextFile: (request, cwd) =>
-        readAntigravityClientTextFile({
-          fileSystem: options.fileSystem,
-          path: options.path,
-          allowedRoots: antigravityClientFileRoots(cwd),
-          request,
-        }),
+      readTextFile: Effect.fn("AntigravityAdapterV2.readTextFile")(
+        function* (request, cwd, context) {
+          const response = yield* readAntigravityClientTextFile({
+            fileSystem: options.fileSystem,
+            path: options.path,
+            allowedRoots: antigravityClientFileRoots(cwd),
+            request,
+          });
+          const hub = context?.policy?.coordinatorHubPolicy;
+          if (hub !== undefined) {
+            const denial = enforceHubClientTextRead(
+              hub,
+              inspection(context?.sessionKey ?? hub).tracker.forTurn(context?.turnKey),
+              {
+                path: request.path,
+                cwd: context?.policy?.cwd ?? cwd,
+                memoryRoots,
+                actualBytes: Buffer.byteLength(response.content, "utf8"),
+              },
+            );
+            if (denial !== undefined) {
+              return yield* new EffectAcpErrors.AcpRequestError({
+                code: -32602,
+                errorMessage: denial,
+              });
+            }
+          }
+          return response;
+        },
+      ),
     },
-    permissionDisposition: antigravityPermissionDisposition,
+    permissionDisposition: (policy, request, context) =>
+      antigravityPermissionDisposition(policy, request, {
+        turnKey: context?.turnKey,
+        preview: context?.preview,
+        budget: inspection(
+          context?.sessionKey ?? policy.coordinatorHubPolicy ?? policy,
+        ).tracker.forTurn(context?.turnKey),
+        memoryRoots,
+      }),
+    onSessionNotification: (notification, context) => {
+      if (!context.policy.coordinatorHubPolicy) return;
+      const session = inspection(context.sessionKey ?? context.policy.coordinatorHubPolicy);
+      session.reconcile(
+        notification,
+        context.policy,
+        context.turnKey,
+        session.tracker.forTurn(context.turnKey),
+      );
+    },
     automaticRefusals: antigravityAutomaticRefusals,
     approvalOptions: antigravityApprovalOptions,
     extractPermissionQuestion: (request) => {

@@ -759,7 +759,7 @@ it("readThread keeps an activity page within an MCP client's output limit and pa
   }));
 
   const layer = layerOrchestratorService.pipe(
-    Layer.provide(
+    Layer.provideMerge(
       Layer.mergeAll(
         Layer.mock(ThreadManagementService.ThreadManagementService)({
           getTimelinePage: (_threadId, options) => {
@@ -842,6 +842,38 @@ it("readThread keeps an activity page within an MCP client's output limit and pa
     expect(pages.length).toBeGreaterThan(1);
     expect(pages.join("")).toBe(longText);
 
+    // Broad reads and peeks in a registered coordinator should get smaller pages
+    // as they consume their allowance. A targeted item remains fully pageable.
+    const settings = yield* ServerSettings.ServerSettingsService;
+    yield* settings.updateSettings({
+      collaboration: { hubs: { [parentThreadId]: { ledger: "/test/ledger.md" } } },
+    });
+    Object.assign(projection.thread, { activeRunId });
+    const broad = {
+      threadId: parentThreadId,
+      view: "activity" as const,
+      limit: 100,
+      afterPosition: 1,
+      maxCharsPerItem: 1500,
+    };
+    const firstHub = yield* service.readThread(makeScope(), broad);
+    const size = (x: unknown) => Buffer.byteLength(JSON.stringify(x));
+    expect(size(firstHub)).toBeLessThanOrEqual(18500);
+    for (let j = 0; j < 4; j++) yield* service.readThread(makeScope(), broad, true);
+    const later = yield* service.readThread(makeScope(), broad);
+    expect(size(later)).toBeLessThan(size(firstHub));
+    expect(later.items.length).toBeGreaterThan(0);
+    const targeted = yield* service.readThread(makeScope(), {
+      threadId: parentThreadId,
+      view: "activity",
+      itemId: rows[0]!.sourceItemId,
+      maxCharsPerItem: 20_000,
+    });
+    expect(size(targeted)).toBeGreaterThan(size(later));
+    expect(targeted.items[0]?.nextTextOffset).toBeGreaterThan(0);
+    Object.assign(projection.thread, { activeRunId: RunId.make("next-hub-run") });
+    expect(size(yield* service.readThread(makeScope(), broad))).toBe(size(firstHub));
+    yield* settings.updateSettings({ collaboration: { hubs: { [parentThreadId]: null } } });
     (projection.thread as { title: string }).title = "標".repeat(30_000);
     const underHugeTitle = yield* service.readThread(makeScope(), {
       threadId: parentThreadId,

@@ -135,7 +135,7 @@ const MODEL_IDS: Record<number, string> = {
   1532: "gemini-4-neon",
   1535: "gemini-4-neon",
   1537: "gemini-pro-orchestrator-neon",
-  1559: "gemini-4-helium",
+  1559: "gemini-helium",
   1667: "gemini-pro-orchestrator",
 };
 
@@ -183,7 +183,8 @@ function modelName(name: string): string {
 
 function isConcreteModel(model: string): boolean {
   return (
-    /^(?:gemini-\d|claude-(?:sonnet|opus|haiku)-\d|gpt-)/.test(model) &&
+    (/^(?:gemini-\d|claude-(?:sonnet|opus|haiku)-\d|gpt-)/.test(model) ||
+      antigravityRateModel(model) === "gemini-helium") &&
     !/^gemini-3-flash-(?:agent(?:-[ab])?|[ab])$/.test(model)
   );
 }

@@ -1,12 +1,18 @@
 import { afterEach, beforeEach, describe, it, expect, vi } from "@effect/vitest";
-import { ProviderDriverKind, ProviderInstanceId, type ServerProvider } from "@t3tools/contracts";
+import {
+  MessageId,
+  RunId,
+  ProviderDriverKind,
+  ProviderInstanceId,
+  type ServerProvider,
+} from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Ref from "effect/Ref";
 import * as TestClock from "effect/testing/TestClock";
 import * as ProviderRegistry from "../../../provider/ProviderRegistry.ts";
 import { checkDispatchBudget } from "../../dispatchQuota.ts";
-import { selectPeerModel, type PeerAssignment } from "./peerCollaboration.ts";
+import { selectionBasis, selectPeerModel, type PeerAssignment } from "./peerCollaboration.ts";
 
 const stamp = "2026-12-22T03:00:00Z";
 const staleStamp = "2026-12-22T02:00:00Z";
@@ -195,6 +201,494 @@ const implAssignment = (
 // These cases cover a server whose owner allowed credits.
 beforeEach(() => vi.stubEnv("AGENT_COUNCIL_ALLOW_CODEX_CREDITS", "1"));
 afterEach(() => vi.unstubAllEnvs());
+
+describe("V6 model and quota boundaries", () => {
+  const helium = "gemini-helium",
+    hydrogen = "gemini-4-hydrogen";
+  const sol = "gpt-6.2-sol";
+  const he = (levels = ["high", "xhigh"]) => ({
+    slug: helium,
+    name: "Gemini Helium",
+    isCustom: false,
+    capabilities: {
+      optionDescriptors: [
+        {
+          type: "select" as const,
+          id: "thought_level",
+          label: "Thinking",
+          role: "reasoning" as const,
+          options: levels.map((id) => ({ id, label: id, isDefault: id === "xhigh" })),
+          currentValue: "xhigh",
+        },
+      ],
+    },
+  });
+  const gem = (opts?: Parameters<typeof makeAntigravity>[0], available = [he()]) => {
+    const p = makeAntigravity(opts);
+    return { ...p, models: [...available, ...p.models] };
+  };
+  const pick = (
+    g: ServerProvider,
+    selection?: Parameters<typeof selectPeerModel>[2],
+    assignment = implAssignment(),
+  ) => selectPeerModel(assignment, [g, makeCodex({ weeklyUsed: 15 })], selection, undefined);
+  it.effect(
+    "an advertised regression can return to the approved same-tier model without changing provider or buying credits",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(now);
+        const current = "gpt-6.3-astra",
+          upgrade = "gpt-6.4-astra";
+        const task = implAssignment({
+          role: "backend",
+          workstream: "sync",
+          deliverable: "new",
+          writePaths: ["src/sync.ts"],
+        });
+        const provider = makeCodex({ models: [{ slug: upgrade }, { slug: current }] });
+        const quality = [current, upgrade].flatMap((model) =>
+          Array.from({ length: 4 }, (_, index) => ({
+            instanceId: codexId,
+            model,
+            effort: "default",
+            role: "backend",
+            workload: "focused" as const,
+            workstream: "sync",
+            deliverable: model + index,
+            revision: MessageId.make(model + index),
+            runId: RunId.make(model + index),
+            at: now - index,
+            outcome: model === current ? ("accepted" as const) : ("defect" as const),
+          })),
+        );
+        const auto = (p = provider, rows = quality) =>
+          selectPeerModel(task, [p], undefined, undefined, [], { quality: rows });
+        expect((yield* auto(provider, [])).selection.model).toBe(upgrade);
+        expect((yield* auto()).selection.model).toBe(current);
+        expect(
+          (yield* auto(
+            provider,
+            quality.map((row) => ({ ...row, workstream: "other" })),
+          )).selection.model,
+        ).toBe(upgrade);
+        expect(
+          (yield* auto({
+            ...provider,
+            models: provider.models.map((m) => (m.slug === current ? { ...m, isLegacy: true } : m)),
+          })).selection.model,
+        ).toBe(upgrade);
+        const noOldQuota = {
+          ...provider,
+          usageLimits: {
+            ...provider.usageLimits!,
+            windows: [
+              ...provider.usageLimits!.windows,
+              {
+                kind: "weekly" as const,
+                id: "previous",
+                label: "old",
+                modelIds: [current],
+                usedPercent: 100,
+              },
+            ],
+          },
+        };
+        expect((yield* auto(noOldQuota)).selection.model).toBe(upgrade);
+        expect(
+          (yield* selectPeerModel(
+            task,
+            [provider],
+            { instanceId: codexId, model: upgrade },
+            undefined,
+            [],
+            { quality },
+          )).selection.model,
+        ).toBe(upgrade);
+        const staged = {
+          ...provider,
+          models: provider.models.map((m) =>
+            m.slug === upgrade ? { ...m, badge: "new" as const } : m,
+          ),
+        };
+        expect((yield* auto(staged, [])).selection.model).toBe(current);
+        expect(
+          (yield* auto(
+            {
+              ...staged,
+              models: staged.models.map((m) => ({ ...m, isDefault: m.slug === upgrade })),
+            },
+            [],
+          )).selection.model,
+        ).toBe(upgrade);
+      }),
+  );
+  it.effect(
+    "avoids new series for migrations and reports why when Sol is stale or within reserve",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(now);
+        const migration = implAssignment({ writePaths: ["db/migrations/042.sql"] });
+        const g = gem(),
+          fresh = {
+            ...g,
+            models: g.models.map((m) => (m.slug === helium ? { ...m, badge: "new" as const } : m)),
+          };
+        for (const c of [
+          makeCodex({ checkedAt: staleStamp }),
+          makeCodex({ weeklyUsed: 76 }),
+          makeCodex({ weeklyUsed: 100, creditsAvailable: true }),
+        ]) {
+          const choice = yield* selectPeerModel(migration, [fresh, c], undefined, undefined);
+          expect(choice.selection.model).toBe(hydrogen);
+          expect(selectionBasis(migration, choice, undefined, undefined)).toBe("migration");
+        }
+        const selected = yield* selectPeerModel(
+          migration,
+          [fresh, makeCodex({ weeklyUsed: 75 })],
+          undefined,
+          undefined,
+        );
+        expect(selected.selection.model).toBe(sol);
+        expect(selectionBasis(migration, selected, undefined, undefined)).toBe("migration");
+        expect((yield* pick(fresh)).selection.model).toBe(helium);
+        // A provisional successor alone is not a migration model. Use the funded
+        // engineer if available, otherwise require a deliberate choice.
+        const solo = { ...fresh, models: fresh.models.filter((m) => m.slug === helium) };
+        expect((yield* pick(solo, undefined, migration)).selection.model).toBe(sol);
+        const empty = yield* Effect.flip(
+          selectPeerModel(migration, [solo, makeCodex({ weeklyUsed: 76 })], undefined, undefined),
+        );
+        expect(empty.code).toBe("model_unavailable");
+      }),
+  );
+  it.effect("does not lift an advertised lower thinking setting on automatic bounded work", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(now);
+      for (const level of ["low", "medium"]) {
+        const d = he([level, "high", "xhigh"]);
+        d.capabilities.optionDescriptors[0]!.currentValue = level;
+        expect((yield* pick(gem({}, [d]))).selection).toMatchObject({
+          model: helium,
+          options: [{ id: "thought_level", value: level }],
+        });
+      }
+    }),
+  );
+  it.effect("accepts directory and file module boundaries consistently", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(now);
+      for (const writePaths of [
+        ["packages/one", "apps/two", "services/three"],
+        ["apps/web/a", "apps/web/b", "apps/server/c", "packages/lib"],
+      ]) {
+        expect(
+          (yield* pick(gem(), undefined, implAssignment({ writePaths }))).selection.model,
+        ).toBe(sol);
+      }
+    }),
+  );
+  it.effect(
+    "verified evidence changes only equivalent unpinned routes, not the task class or an active owner",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(now);
+        const task = implAssignment({
+          workstream: "task",
+          deliverable: "next",
+          writePaths: ["apps/web/button.tsx"],
+        });
+        const quality = [helium, hydrogen].flatMap((model) =>
+          Array.from({ length: 4 }, (_, index) => ({
+            instanceId: antigravityId,
+            model,
+            effort: model === helium ? "thought_level=high" : "default",
+            role: "implementation",
+            workload: "focused" as const,
+            workstream: "task",
+            deliverable: model + index,
+            revision: MessageId.make(model + index),
+            runId: RunId.make(model + index),
+            at: now - index,
+            outcome: model === helium ? ("rework" as const) : ("accepted" as const),
+          })),
+        );
+        const choices = [gem(), makeCodex()];
+        const choose = (assignment = task, rows = quality) =>
+          selectPeerModel(assignment, choices, undefined, undefined, [], { quality: rows });
+        const evidence = yield* choose();
+        expect(evidence.selection.model).toBe(hydrogen);
+        expect(evidence.routing).toMatchObject({ reason: "verified", samples: 4 });
+        const pin = { instanceId: antigravityId, model: helium };
+        expect(
+          (yield* selectPeerModel(task, choices, undefined, undefined, [], {
+            quality,
+            previous: pin,
+          })).selection,
+        ).toEqual(pin);
+        expect(
+          (yield* selectPeerModel(task, choices, pin, undefined, [], { quality })).selection,
+        ).toEqual(pin);
+        expect((yield* choose({ ...task, blind: true, fresh: true })).selection.model).toBe(helium);
+        expect(
+          (yield* choose({ ...task, writePaths: ["migrations/003.sql"] })).selection.model,
+        ).toBe(sol);
+        expect(
+          (yield* choose(
+            task,
+            quality.map((row) => ({ ...row, assignedOnly: true as const })),
+          )).selection.model,
+        ).toBe(helium);
+        expect(
+          (yield* choose(
+            task,
+            quality.filter((row) => row.runId !== hydrogen + "1"),
+          )).selection.model,
+        ).toBe(helium);
+      }),
+  );
+  it.effect(
+    "chooses the named successor at high on an ordinary launch, regardless of numeric name or catalog order",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(now);
+        for (const g of [
+          gem(),
+          gem({ models: [] }),
+          gem({
+            models: [
+              { slug: "gemini-8-hydrogen" },
+              { slug: "gemini-supernova" },
+              { slug: "gemini-4-helium-beta" },
+            ],
+          }),
+          { ...gem(), models: gem().models.toReversed() },
+        ]) {
+          const chosen = yield* pick(g);
+          expect(chosen.selection).toEqual({
+            model: helium,
+            instanceId: antigravityId,
+            options: [{ id: "thought_level", value: "high" }],
+          });
+          expect(chosen.quota).toBe("available");
+        }
+      }),
+  );
+  it.effect(
+    "keeps user model and effort choices and refuses unrelated models, unsupported wrappers and paid proxies",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(now);
+        for (const model of [helium, hydrogen]) {
+          const pin = {
+            instanceId: antigravityId,
+            model,
+            options: [{ id: "thought_level", value: "xhigh" }],
+          };
+          expect((yield* pick(gem(), pin)).selection).toEqual(pin);
+          expect((yield* Effect.flip(pick(gem({ sessionUsed: 95 }), pin))).code).toBe(
+            "model_unavailable",
+          );
+        }
+        const alias = "gemini-4-helium-beta";
+        expect(
+          (yield* Effect.flip(
+            pick(gem({ models: [{ slug: alias }] }), { model: alias, instanceId: antigravityId }),
+          )).code,
+        ).toBe("invalid_request");
+        for (const item of [
+          gem({ endpoint: "https://proxy.example" }),
+          gem({ authType: "apiKey" }),
+          gem({ models: [{ slug: "gemini-4-helium-orchestrator" }] }, []),
+        ]) {
+          expect((yield* Effect.flip(pick(item))).code).toBe("model_unavailable");
+        }
+      }),
+  );
+  it.effect(
+    "never uses an unoffered higher level and keeps the prior executor as an eligible alternative",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(now);
+        expect((yield* pick(gem({}, [he(["xhigh"])]))).selection.model).toBe(hydrogen);
+        expect(
+          (yield* pick({
+            ...gem(),
+            models: [{ ...he(), isCustom: true }, ...makeAntigravity().models],
+          })).selection.model,
+        ).toBe(hydrogen);
+        expect(
+          (yield* pick({
+            ...gem(),
+            models: [{ ...he(), isLegacy: true }, ...makeAntigravity().models],
+          })).selection.model,
+        ).toBe(hydrogen);
+        expect((yield* Effect.flip(pick(gem({ models: [] }, [he(["xhigh"])])))).code).toBe(
+          "model_unavailable",
+        );
+      }),
+  );
+  it.effect("no downgrade across a stale or exhausted Gemini pool, no credit fallback", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(now);
+      expect((yield* Effect.flip(pick(gem({ checkedAt: staleStamp })))).code).toBe(
+        "model_unavailable",
+      );
+      for (const used of [95, 100]) {
+        const c = yield* pick(gem({ weeklyUsed: used }));
+        expect(c.selection.model).toBe(sol);
+        expect(c.budgetFallback).toBe("gemini");
+        const blocked = yield* Effect.flip(
+          selectPeerModel(
+            implAssignment(),
+            [gem({ weeklyUsed: used }), makeCodex({ weeklyUsed: 100, creditsAvailable: true })],
+            undefined,
+            undefined,
+          ),
+        );
+        expect(blocked.code).toBe("model_unavailable");
+      }
+    }),
+  );
+  it.effect(
+    "does not ask for a second reading for an unused fallback or borrow fresh numbers from a changed login",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(now);
+        let calls = 0;
+        const refreshed = Layer.mock(ProviderRegistry.ProviderRegistry)({
+          refreshUsage: () =>
+            Effect.sync(() => {
+              calls++;
+              return [gem({ authType: "apiKey" }), makeCodex()];
+            }),
+        });
+        const g = gem();
+        const filtered = {
+          ...g,
+          usageLimits: {
+            ...g.usageLimits!,
+            windows: g.usageLimits!.windows.map((w) => ({ ...w, modelIds: [helium] })),
+          },
+        };
+        const result = yield* pick(filtered).pipe(Effect.provide(refreshed));
+        expect(result.selection.model).toBe(helium);
+        expect(calls).toBe(0);
+        const invalid = yield* Effect.flip(
+          pick(gem({ checkedAt: staleStamp })).pipe(Effect.provide(refreshed)),
+        );
+        expect(invalid.code).toBe("model_unavailable");
+        expect(calls).toBe(1);
+      }),
+  );
+  it.effect("does not spend credits for a retained alternate or switch the owner on a retry", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(now);
+      const task = implAssignment({ workstream: "task", deliverable: "one" });
+      const previous = { instanceId: codexId, model: sol };
+      for (const c of [
+        makeCodex({ weeklyUsed: 100, creditsAvailable: true }),
+        makeCodex({ weeklyUsed: 95 }),
+      ]) {
+        const problem = yield* Effect.flip(
+          selectPeerModel(task, [gem(), c], undefined, undefined, [], { previous }),
+        );
+        expect(problem.code).toBe("model_unavailable");
+      }
+      const retained = yield* selectPeerModel(
+        task,
+        [gem(), makeCodex()],
+        undefined,
+        undefined,
+        [],
+        { previous },
+      );
+      expect(retained.selection).toEqual(previous);
+      expect(retained.quota).toBe("available");
+      const force = yield* selectPeerModel(
+        { ...task, fresh: true },
+        [gem(), makeCodex()],
+        undefined,
+        undefined,
+        [],
+        { previous },
+      );
+      expect(force.selection.model).toBe(helium);
+    }),
+  );
+  it.effect(
+    "does not refresh a stale optional second provider for a migration with a healthy primary",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(now);
+        let calls = 0;
+        const registry = Layer.mock(ProviderRegistry.ProviderRegistry)({
+          refreshUsage: () =>
+            Effect.sync(() => {
+              calls++;
+              return [makeCodex()];
+            }),
+        });
+        const choice = yield* selectPeerModel(
+          implAssignment({ writePaths: ["migrations/003.sql"] }),
+          [gem(), makeCodex({ checkedAt: staleStamp })],
+          undefined,
+          undefined,
+        ).pipe(Effect.provide(registry));
+        expect(calls).toBe(0);
+        expect(choice.selection.model).toBe(helium);
+      }),
+  );
+  it.effect(
+    "model-specific exhaustion can fall back inside the pool without routing to an unrelated model",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(now);
+        const g = gem();
+        const limited = {
+          ...g,
+          usageLimits: {
+            ...g.usageLimits!,
+            windows: [
+              ...g.usageLimits!.windows,
+              {
+                id: "gemini-helium-cap",
+                kind: "weekly" as const,
+                label: "Helium",
+                modelIds: [helium],
+                usedPercent: 100,
+              },
+            ],
+          },
+        };
+        expect((yield* pick(limited)).selection.model).toBe(hydrogen);
+        expect((yield* pick(g)).selection.model).toBe(helium);
+      }),
+  );
+  it.effect(
+    "explicit migration paths choose an already approved engineering model without joining a new plan",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(now);
+        const migration = implAssignment({ writePaths: ["db/migrations/042.sql"] });
+        expect((yield* pick(gem(), undefined, migration)).selection.model).toBe(sol);
+        const pinned = { instanceId: antigravityId, model: helium };
+        expect((yield* pick(gem(), pinned, migration)).selection).toEqual(pinned);
+        const cheaper = yield* selectPeerModel(
+          migration,
+          [gem(), makeCodex({ weeklyUsed: 100, creditsAvailable: true })],
+          undefined,
+          undefined,
+        );
+        expect(cheaper.selection.model).toBe(helium);
+        expect(cheaper.quota).toBe("available");
+        const textOnly = implAssignment({
+          scope: "migrations were mentioned in a document",
+          writePaths: ["docs/notes.md"],
+        });
+        expect((yield* pick(gem(), undefined, textOnly)).selection.model).toBe(helium);
+      }),
+  );
+});
 
 describe("bounded implementation quota routing", () => {
   it.effect(

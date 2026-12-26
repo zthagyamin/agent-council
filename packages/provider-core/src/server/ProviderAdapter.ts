@@ -81,6 +81,25 @@ export const ProviderAdapterV2RuntimePolicy = Schema.Struct({
    */
   assignedLeaf: Schema.optional(Schema.Boolean),
   /**
+   * Registered Light Hub coordinator thread: receives the dedicated coordinator contract
+   * instead of the general chat manual.
+   */
+  coordinatorHub: Schema.optional(Schema.Boolean),
+  /**
+   * Hard-enforced Light Hub boundaries (ledger folder for `.md` edits and allowlisted scripts).
+   */
+  coordinatorHubPolicy: Schema.optional(
+    Schema.Struct({
+      ledger: Schema.String,
+      scripts: Schema.optional(Schema.Array(Schema.String)),
+    }),
+  ),
+  /**
+   * Absolute directory paths this peer may mutate (e.g. `analysis` recompute seats).
+   * Adapters enforcing write scope deny file mutations outside these roots while allowing scripts.
+   */
+  allowedWritePaths: Schema.optional(Schema.Array(Schema.String)),
+  /**
    * The administrator's ceiling, when a managed policy sets one. `runtimeMode` is already under
    * it; adapters use it to refuse native mode choices a user makes beside T3 Code's own.
    */

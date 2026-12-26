@@ -1,5 +1,4 @@
 import {
-  isProviderAvailable,
   OrchestratorMcpFailure,
   OrchestratorMcpDeliveryFields,
   MessageId,
@@ -13,56 +12,37 @@ import {
 } from "@t3tools/contracts";
 import {
   dispatchBudget,
-  isClaudeProSubscription,
+  readyPeerSubscription,
   needsDispatchRefresh,
   refreshDispatchUsage,
   reviewAllowance,
   STALE_GEMINI_QUOTA_MESSAGE,
 } from "../../dispatchQuota.ts";
 import { chooseReview, type Observation, RoutingExplanation } from "./reviewRouting.ts";
+import { chooseByQuality, type QualityObservation } from "./qualityFeedback.ts";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
-const neon = {
-  driver: "antigravity",
-  tier: "neon",
-  preferredModel: "gemini-4-neon",
-  family: "gemini",
-} as const;
-const astra = {
-  driver: "codex",
-  tier: "astra",
-  preferredModel: "gpt-6.3-astra",
-  family: "codex",
-} as const;
-const opus = {
-  driver: "claudeAgent",
-  tier: "opus",
-  preferredModel: "claude-opus-5-5",
-  family: "claude",
-} as const;
+import {
+  routes,
+  reviewers,
+  specialties,
+  executors,
+  explicitRoute,
+  catalogForTier,
+  isProvisional,
+  resolveCatalogModelForTier,
+  executionWorkload,
+  executorOptions,
+  astra,
+  opus,
+  type Route,
+} from "./modelPolicy.ts";
+export { routes, resolveCatalogModelForTier } from "./modelPolicy.ts";
 const ALTERNATE_RESERVE_PERCENT = 25;
 const LOW_IMPLEMENTATION_MARGIN_PERCENT = 15;
 
-export const routes = {
-  planning: neon,
-  backend: astra,
-  engineering: { ...astra, tier: "sol", preferredModel: "gpt-6.2-sol" },
-  implementation: { ...neon, tier: "hydrogen", preferredModel: "gemini-4-hydrogen" },
-  architecture: { ...neon, tier: "carbon", preferredModel: "gemini-4-carbon" },
-  product: opus,
-  research: neon,
-  methods: { ...neon, tier: "carbon", preferredModel: "gemini-4-carbon" },
-  statistics: astra,
-  experiment: astra,
-  paper: opus,
-} as const;
-const reviewers = [opus, neon, astra] as const;
-const specialties = {
-  verification: { ...opus, tier: "sonnet", preferredModel: "claude-sonnet" },
-  editorial: { ...opus, tier: "fable", preferredModel: "claude-fable" },
-} as const;
 const peerRole = Schema.Literals([
   ...(Object.keys(routes) as Array<keyof typeof routes>),
   "reviewer",
@@ -112,6 +92,19 @@ export const PeerAssignment = Schema.Struct({
 
 export const PeerDecision = Schema.Struct({
   routing: Schema.optional(RoutingExplanation),
+  basis: Schema.optional(
+    Schema.Literals([
+      "focused",
+      "migration",
+      "multi_module",
+      "legacy",
+      "continuation",
+      "requested",
+      "quota",
+      "role",
+      "evidence",
+    ]),
+  ),
   workstream: Schema.optional(DeliveryKey),
   deliverable: Schema.optional(DeliveryKey),
   revision: Schema.optional(MessageId),
@@ -158,72 +151,47 @@ export const advisoryRole = (role: Assignment["role"]) =>
   role === "methods" ||
   role === "statistics" ||
   role === "paper";
-type Route = (typeof routes)[keyof typeof routes] | (typeof specialties)[keyof typeof specialties];
-
-function explicitRoute(slug: string, route: Route, role: Assignment["role"]) {
-  return role === "reviewer" && route.driver !== "claudeAgent"
-    ? Object.values(routes).some(
-        (other) => other.driver === route.driver && matchesTier(slug, other, true),
-      )
-    : matchesTier(slug, route, true);
-}
-function matchesTier(slug: string, route: Route, explicit = false) {
-  const name = slug.toLowerCase();
-  return (
-    (explicit || !name.includes("orchestrator")) &&
-    name.split("-").includes(route.tier) &&
-    name.startsWith(route.preferredModel.split("-")[0] + "-")
-  );
-}
-export function resolveCatalogModelForTier(
-  models: ReadonlyArray<{ slug: string; isCustom?: boolean; isLegacy?: boolean | undefined }>,
-  route: Route,
+/** Avoid even a local feedback read unless the catalog contains competing models. */
+export function hasWorkAlternatives(
+  role: Assignment["role"],
+  providers: readonly ServerProvider[],
 ) {
-  const version = (slug: string) => slug.match(/\d+/g)?.map(Number) ?? [];
-  return models
-    .filter(
-      (m) =>
-        !m.isCustom &&
-        matchesTier(m.slug, route) &&
-        (route.driver !== "claudeAgent" ||
-          (!m.isLegacy && /^claude-(opus|sonnet|fable)-\d+(?:-\d+)*$/i.test(m.slug))),
-    )
-    .sort((a, b) => {
-      const x = version(a.slug),
-        y = version(b.slug);
-      for (let j = 0; j < Math.max(x.length, y.length); j++) {
-        const diff = (y[j] ?? 0) - (x[j] ?? 0);
-        if (diff) return diff;
-      }
-      return (
-        Number(b.slug === route.preferredModel) - Number(a.slug === route.preferredModel) ||
-        a.slug.localeCompare(b.slug)
-      );
-    })[0]?.slug;
-}
-function subscription(provider: ServerProvider) {
-  const { auth } = provider;
-  if (auth.status !== "authenticated" || auth.endpoint) return false;
-  switch (provider.driver) {
-    case "codex":
-      return auth.type === "chatgpt";
-    case "antigravity":
-      return auth.type === "oauth-personal";
-    case "claudeAgent":
-      return isClaudeProSubscription(provider);
-    default:
-      return false;
-  }
+  if (role === "reviewer") return false;
+  const tiers = role === "implementation" ? executors : [routes[role]];
+  return providers.some(
+    (provider) =>
+      provider.driver === tiers[0]!.driver &&
+      tiers.flatMap((tier) => catalogForTier(provider.models, tier)).length > 1,
+  );
 }
 
 export const selectPeerModel = Effect.fn("mcp.selectPeerModel")(function* (
   assignment: Assignment,
   providers: ReadonlyArray<ServerProvider>,
-  selection: ModelSelection | undefined,
+  pinned: ModelSelection | undefined,
   caller: ModelSelection | undefined,
   observations: readonly Observation[] | null = [],
+  policy: {
+    readonly previous?: ModelSelection | undefined;
+    readonly quality?: readonly QualityObservation[] | null | undefined;
+  } = {},
 ) {
   const { role, reviewOf } = assignment;
+  const held =
+    !pinned &&
+    !assignment.blind &&
+    !assignment.fresh &&
+    assignment.context !== "reset" &&
+    assignment.deliverable
+      ? policy.previous
+      : undefined;
+  const selection = pinned ?? held;
+  const heldBackup =
+    held && role === "implementation" && explicitRoute(held.model, routes.engineering, role)
+      ? routes.engineering
+      : held && (role === "research" || role === "planning" || role === "architecture")
+        ? [astra, opus].find((r) => explicitRoute(held.model, r, role))
+        : undefined;
   if (
     assignment.reviewKind &&
     (role !== "reviewer" || assignment.blind || !assignment.deliverable || !assignment.workstream)
@@ -236,12 +204,15 @@ export const selectPeerModel = Effect.fn("mcp.selectPeerModel")(function* (
     assignment.reviewKind && (observations !== null || selection)
       ? specialties[assignment.reviewKind]
       : undefined;
-  const eligible: readonly Route[] =
-    role === "reviewer"
+  const eligible: readonly Route[] = heldBackup
+    ? [heldBackup]
+    : role === "reviewer"
       ? [...(specialty ? [specialty] : []), ...reviewers].filter(
           (route) => route.family !== reviewOf,
         )
-      : [routes[role]];
+      : role === "implementation"
+        ? executors
+        : [routes[role]];
   if (
     (role === "reviewer") !== (reviewOf !== undefined) ||
     (selection && !eligible.some((route) => explicitRoute(selection.model, route, role)))
@@ -266,6 +237,12 @@ export const selectPeerModel = Effect.fn("mcp.selectPeerModel")(function* (
   let blocked: string | undefined;
   let lowImplementationRemaining: number | undefined;
   let unconfirmedImplementation = false;
+  let provisionalOnly = false;
+  const workload = executionWorkload(assignment);
+  const complex =
+    role === "implementation" && !selection && !assignment.blind && workload !== "focused";
+  const critical =
+    complex || !["implementation", "engineering", "research", "planning"].includes(role);
   // Only an unpinned automatic role can use an alternate. Independent
   // methods checks, named providers and blind reviews retain their identity.
   const alternates: readonly Route[] =
@@ -278,12 +255,15 @@ export const selectPeerModel = Effect.fn("mcp.selectPeerModel")(function* (
           : [];
   for (const route of [...eligible, ...alternates]) {
     const { driver } = route;
-    const backup = alternates.includes(route);
+    const backup = !!heldBackup || alternates.includes(route);
     if (
+      !heldBackup &&
       backup &&
       (unconfirmedImplementation ||
-        choices.some((c) => c.quota === "available") ||
-        (!blocked && !choices.some((c) => c.quota === "low")))
+        (!complex && choices.some((c) => c.quota === "available")) ||
+        (!blocked &&
+          !(complex && (choices.length || provisionalOnly)) &&
+          !choices.some((c) => c.quota === "low")))
     )
       continue;
     if (selection && !explicitRoute(selection.model, route, role)) continue;
@@ -298,18 +278,37 @@ export const selectPeerModel = Effect.fn("mcp.selectPeerModel")(function* (
       continue;
     }
     let match = same ?? instances[0];
-    const model = selection?.model ?? resolveCatalogModelForTier(match?.models ?? [], route);
+    const automaticExecutor = role === "implementation" && !selection && !backup;
+    const catalog = catalogForTier(match?.models ?? [], route, critical);
+    const model =
+      selection?.model ??
+      catalog.find(
+        (m) =>
+          (!automaticExecutor || executorOptions(m) !== null) && (!complex || !isProvisional(m)),
+      )?.slug;
+    if (
+      automaticExecutor &&
+      complex &&
+      !model &&
+      match &&
+      readyPeerSubscription(match) &&
+      catalog.some(isProvisional)
+    )
+      provisionalOnly = true;
     if (
       !match ||
       !model ||
-      !isProviderAvailable(match) ||
-      !match.enabled ||
-      !match.installed ||
-      match.status !== "ready" ||
-      !subscription(match) ||
+      !readyPeerSubscription(match) ||
       !match.models.some((entry) => entry.slug === model && !entry.isCustom)
     )
       continue;
+    const level = automaticExecutor
+      ? executorOptions(match.models.find((m) => m.slug === model)!)
+      : undefined;
+    // An optional second choice can use existing readings, never add a probe
+    // when the primary already has a usable plan.
+    const optional = role === "implementation" && choices.some((c) => c.quota === "available");
+    if (optional && needsDispatchRefresh(match, model, now)) continue;
     if (!refreshedInstances.has(match.instanceId) && needsDispatchRefresh(match, model, now)) {
       refreshedInstances.add(match.instanceId);
       currentProviders = yield* refreshDispatchUsage(currentProviders, match.instanceId, model);
@@ -334,15 +333,16 @@ export const selectPeerModel = Effect.fn("mcp.selectPeerModel")(function* (
       continue;
     }
     if (route === specialty) specialtyModel = model;
-    // Preserve Opus capacity for its primary product and paper assignments,
-    // and keep low-quota implementation on Hydrogen unless Sol has ample fresh headroom.
+    // Protect normal engineering capacity when a Gemini executor remains available.
     const minimumRemaining =
-      lowImplementationRemaining !== undefined && backup
-        ? Math.max(
-            ALTERNATE_RESERVE_PERCENT,
-            lowImplementationRemaining + LOW_IMPLEMENTATION_MARGIN_PERCENT,
-          )
-        : undefined;
+      complex && backup && (choices.length > 0 || provisionalOnly)
+        ? ALTERNATE_RESERVE_PERCENT
+        : lowImplementationRemaining !== undefined && backup
+          ? Math.max(
+              ALTERNATE_RESERVE_PERCENT,
+              lowImplementationRemaining + LOW_IMPLEMENTATION_MARGIN_PERCENT,
+            )
+          : undefined;
     if (
       backup &&
       (quota !== "available" ||
@@ -356,27 +356,56 @@ export const selectPeerModel = Effect.fn("mcp.selectPeerModel")(function* (
       continue;
     }
     choices.push({
-      selection: selection ?? { instanceId: match.instanceId, model },
+      selection: selection ?? {
+        instanceId: match.instanceId,
+        model,
+        ...(level ? { options: level } : {}),
+      },
       quota,
       ...(minimumRemaining === undefined ? {} : { minimumRemaining }),
       ...(backup ? { budgetFallback: "gemini" as const } : {}),
     });
   }
   const choice =
+    (complex ? choices.find((c) => c.budgetFallback && c.quota === "available") : undefined) ??
     choices.find((entry) => entry.quota === "available") ??
     choices.find((entry) => entry.quota === "low") ??
     // Credits are real money, so any plan quota comes first.
     choices.find((entry) => entry.quota !== "credits") ??
     choices[0];
-  if (!choice)
+  if (!choice) {
+    if (held)
+      return yield* new OrchestratorMcpFailure({
+        code: "model_unavailable",
+        message:
+          "The existing delivery's model is unavailable or lacks confirmed allowance. Keep the assignment intact. Use an explicit authorized model or a new delivery to change it.",
+      });
+    const availableRoles = ambiguous
+      ? []
+      : (Object.entries(routes) as Array<[keyof typeof routes, Route]>)
+          .filter(([candidateRole, route]) => {
+            if (candidateRole === role) return false;
+            const candidate = currentProviders.find(
+              (provider) => provider.driver === route.driver && readyPeerSubscription(provider),
+            );
+            if (!candidate) return false;
+            const candidateModel = resolveCatalogModelForTier(candidate.models, route);
+            if (!candidateModel) return false;
+            const candidateBudget = dispatchBudget(candidate, candidateModel, now);
+            return !candidateBudget.blocked && candidateBudget.quota !== "credits";
+          })
+          .map(([candidateRole]) => candidateRole);
+    const availableHint =
+      availableRoles.length > 0 ? ` Available roles right now: ${availableRoles.join(", ")}.` : "";
     return yield* new OrchestratorMcpFailure({
       code: ambiguous ? "invalid_request" : "model_unavailable",
       message: ambiguous
         ? "Multiple instances. Specify the intended modelSelection.instanceId and model. No thread was created. Next: call orchestrator_capabilities to inspect available instanceIds, then retry with an explicit modelSelection."
         : blocked
-          ? `${blocked} No thread was created. Next: report the quota/capacity gap to the user, continue permitted independent work, and do not retry in a loop.`
-          : "No eligible subscription advertises a ready model for this role. No thread was created. Next: verify provider readiness via orchestrator_capabilities or ask the user before switching providers.",
+          ? `${blocked} No thread was created.${availableHint} Next: report the quota/capacity gap to the user, use an available role if it fits, continue permitted independent work, and do not retry in a loop.`
+          : `No eligible subscription advertises a ready model for this role. No thread was created.${availableHint} Next: verify provider readiness via orchestrator_capabilities or ask the user before switching providers.`,
     });
+  }
   if (
     role === "reviewer" &&
     !assignment.blind &&
@@ -402,8 +431,82 @@ export const selectPeerModel = Effect.fn("mcp.selectPeerModel")(function* (
       });
     return ranked;
   }
+  // Compare alternatives from the same verified series and subscription. This reads
+  // only the existing catalog and allowance snapshot. No probes or speculative runs.
+  if (
+    role !== "reviewer" &&
+    assignment.deliverable &&
+    !selection &&
+    !assignment.blind &&
+    !complex &&
+    !choice.budgetFallback &&
+    choice.quota === "available" &&
+    policy.quality?.length
+  ) {
+    const provider = currentProviders.find((p) => p.instanceId === choice.selection.instanceId);
+    const peers = choices.filter(
+      (c) => !c.budgetFallback && c.selection.instanceId === choice.selection.instanceId,
+    );
+    if (provider) {
+      const tiers = role === "implementation" ? executors : [routes[role]];
+      for (const tier of tiers) {
+        for (const entry of catalogForTier(provider.models, tier)) {
+          if (
+            peers.some((p) => p.selection.model === entry.slug) ||
+            !policy.quality.some(
+              (o) =>
+                !o.assignedOnly && o.instanceId === provider.instanceId && o.model === entry.slug,
+            )
+          )
+            continue;
+          const options = role === "implementation" ? executorOptions(entry) : undefined;
+          if (options === null) continue;
+          const budget = dispatchBudget(provider, entry.slug, now);
+          if (budget.blocked || budget.quota !== "available") continue;
+          peers.push({
+            selection: {
+              model: entry.slug,
+              instanceId: provider.instanceId,
+              ...(options ? { options } : {}),
+            },
+            quota: "available",
+          });
+        }
+      }
+    }
+    if (peers.length > 1) {
+      const ranked = chooseByQuality({
+        topic: { ...assignment, workload },
+        choices: peers,
+        primary: choice,
+        observations: policy.quality,
+        now,
+      });
+      if (ranked.routing.reason === "verified") return ranked;
+    }
+  }
   return choice;
 });
+
+export function selectionBasis(
+  assignment: Assignment,
+  choice: Effect.Success<ReturnType<typeof selectPeerModel>>,
+  requested: ModelSelection | undefined,
+  previous: ModelSelection | undefined,
+): typeof PeerDecision.Type.basis {
+  if (requested) return "requested";
+  if (previous || choice.routing?.reason === "same_delivery") return "continuation";
+  if (choice.routing?.reason === "verified" || choice.routing?.reason === "rework")
+    return "evidence";
+  if (assignment.role === "implementation") {
+    const workload = executionWorkload(assignment);
+    if (workload !== "focused") return workload;
+  }
+  if (choice.budgetFallback) return "quota";
+  if (assignment.role === "implementation")
+    return choice.selection.model.endsWith("-hydrogen") ? "legacy" : "focused";
+  return "role";
+}
 
 export function peerRoleHeader(assignment: Assignment) {
   return [
@@ -450,12 +553,18 @@ export function peerBrief(assignment: Assignment, task: string): string {
           "Own the approved experiment through implementation, controls, troubleshooting and reproducible results. Pause affected work for changed hypotheses, data leakage, unauthorized training or additional cost.",
         ]
       : []),
+    ...(assignment.role === "analysis"
+      ? [
+          "Recompute and verify directly from raw files using scripts (Python/Node/PowerShell). Write outputs only inside your declared writePaths folder; do not edit project source or other folders.",
+        ]
+      : []),
     ...(assignment.handoff ? [`Handoff (background only): ${assignment.handoff}`] : []),
     ...(assignment.workstream && !assignment.blind
       ? [
           "Only this assignment's scope and access limits apply. Prior write scopes do not carry over. Include a short handoff with verified state, rejected approaches, paths and next checks.",
         ]
       : []),
+    "Start your final answer with a concise standalone summary (within ~1500 characters: verdict, key numbers, evidence file paths, doubts and open decisions), then put detailed tables or derivations below (or in a file inside writePaths).",
     "Report evidence, changed paths and unresolved items to the coordinator. Do not claim unverified success.",
     "",
     task,

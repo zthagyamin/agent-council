@@ -85,6 +85,7 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import { getModelSelectionStringOptionValue } from "@t3tools/shared/model";
 import { SpawnExecutableResolution } from "@t3tools/shared/shell";
 
+import * as ServerSettings from "../../serverSettings.ts";
 import * as PortScanner from "../../preview/PortScanner.ts";
 import { attachmentRelativePath } from "../../attachmentStore.ts";
 import { WorkflowAgentTranscriptReadObserver } from "../workflowAgentTranscript.ts";
@@ -3195,7 +3196,7 @@ describe("ClaudeAdapterV2 native fork", () => {
         runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
           runtimeMode: "full-access",
           interactionMode: "default",
-          cwd: "/workspace",
+          cwd: NodePath.resolve("/workspace"),
         }),
       });
       const sourceProviderThread = yield* runtime.ensureThread({
@@ -3207,7 +3208,7 @@ describe("ClaudeAdapterV2 native fork", () => {
         runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
           runtimeMode: "full-access",
           interactionMode: "default",
-          cwd: "/workspace",
+          cwd: NodePath.resolve("/workspace"),
         }),
       });
       const now = yield* DateTime.now;
@@ -3308,7 +3309,7 @@ describe("ClaudeAdapterV2 native fork", () => {
         runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
           runtimeMode: "full-access",
           interactionMode: "default",
-          cwd: "/workspace",
+          cwd: NodePath.resolve("/workspace"),
         }),
       });
 
@@ -8855,16 +8856,27 @@ describe("ClaudeAdapterV2 background wake turns", () => {
     const makeInstall = Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
       const root = yield* fileSystem.makeTempDirectoryScoped({ prefix: "claude-program-" });
+      const windows = NodePath.sep === "\\";
       const link = NodePath.join(root, "claude");
       const install = (version: string) => {
-        const file = NodePath.join(root, version);
+        const versionDir = NodePath.join(root, version);
+        if (windows) NodeFS.mkdirSync(versionDir);
+        const file = windows ? NodePath.join(versionDir, "claude.exe") : versionDir;
         NodeFS.writeFileSync(file, "#!/bin/sh\n", { mode: 0o755 });
-        NodeFS.rmSync(link, { force: true });
-        NodeFS.symlinkSync(file, link);
+        if (windows) {
+          if (NodeFS.existsSync(link)) NodeFS.unlinkSync(link);
+          NodeFS.symlinkSync(versionDir, link, "junction");
+        } else {
+          NodeFS.rmSync(link, { force: true });
+          NodeFS.symlinkSync(file, link);
+        }
       };
       install("1.0.0");
       return {
-        settings: { ...DEFAULT_CLAUDE_SETTINGS, binaryPath: link },
+        settings: {
+          ...DEFAULT_CLAUDE_SETTINGS,
+          binaryPath: windows ? NodePath.join(link, "claude.exe") : link,
+        },
         update: () => install("1.0.1"),
       };
     });
@@ -26420,6 +26432,258 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           ),
         ),
       ),
+    );
+
+    it.effect("holds a coordinator chat to its tools until it is taken off the list", () =>
+      Effect.gen(function* () {
+        const harness = yield* makeWakeHarness;
+        const settings = yield* ServerSettings.ServerSettingsService;
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const folder = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-hub-" });
+        const ledger = path.join(folder, "ledger.md");
+        yield* fileSystem.writeFileString(path.join(folder, "long.md"), "x".repeat(100_000));
+        const say = Effect.fnUntraced(function* (attempt: string) {
+          yield* harness.runtime.startTurn(
+            makeClaudeTestTurnInput({
+              threadId: harness.threadId,
+              providerThread: harness.providerThread,
+              now: yield* DateTime.now,
+              attemptId: RunAttemptId.make(attempt),
+              text: "What is next?",
+              attachments: [],
+            }),
+          );
+        });
+        yield* say("before-hub");
+        assert.isUndefined(harness.getOpenedOptions()?.hooks?.PreToolUse);
+        yield* Queue.offer(harness.sdkMessages, makeResultFrame({ uuid: "before", result: "Ok" }));
+        yield* Queue.take(harness.terminalReceipts);
+        yield* settings.updateSettings({
+          collaboration: { hubs: { [harness.threadId]: { ledger } } },
+        });
+        // The live process opened without the hook, so the next turn must not reuse it.
+        yield* say("hub-attempt");
+        assert.include(harness.getOpenedOptions()?.disallowedTools ?? [], "Bash");
+        assert.include(harness.getOpenedOptions()?.disallowedTools ?? [], "Agent");
+        const use = (tool_name: string, tool_input: object = {}) =>
+          Effect.promise(() =>
+            Promise.all(
+              (harness.getOpenedOptions()?.hooks?.PreToolUse ?? []).flatMap((matcher) =>
+                matcher.hooks.map((hook) =>
+                  hook(
+                    {
+                      hook_event_name: "PreToolUse",
+                      tool_name,
+                      tool_input,
+                      tool_use_id: "tool",
+                      session_id: WAKE_NATIVE_SESSION,
+                      transcript_path: "/transcript.jsonl",
+                      cwd: folder,
+                    },
+                    undefined,
+                    { signal: new AbortController().signal },
+                  ),
+                ),
+              ),
+            ),
+          ).pipe(Effect.map((outputs) => JSON.stringify(outputs).includes('"deny"')));
+        assert.isTrue(yield* use("Bash", { command: "dir" }));
+        assert.isTrue(yield* use("Write", { file_path: path.join(folder, "..", "other.md") }));
+        assert.isTrue(yield* use("Read", { file_path: path.join(folder, "long.md") }));
+        assert.isFalse(yield* use("Read", { file_path: path.join(folder, "long.md"), limit: 50 }));
+        assert.isFalse(yield* use("Write", { file_path: ledger }));
+        assert.isFalse(yield* use("mcp__t3-code__t3_thread_launch"));
+        yield* settings.updateSettings({ collaboration: { hubs: { [harness.threadId]: null } } });
+        assert.isFalse(yield* use("Bash", { command: "dir" }));
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            NodeServices.layer,
+            NodeCrypto.layer,
+            ServerSettings.layerTest(),
+          ),
+        ),
+      ),
+    );
+
+    it.effect(
+      "enforces 48 KB / 6-call hub budget with long-line post-call reconciliation, Windows paths, replay idempotency, and turn reset",
+      () =>
+        Effect.gen(function* () {
+          const harness = yield* makeWakeHarness;
+          const settings = yield* ServerSettings.ServerSettingsService;
+          const fileSystem = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const folder = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-hub-budget-" });
+          const ledgerDir = path.join(folder, "ledger");
+          const srcDir = path.join(folder, "src");
+          yield* fileSystem.makeDirectory(ledgerDir, { recursive: true });
+          yield* fileSystem.makeDirectory(srcDir, { recursive: true });
+          const ledger = path.join(ledgerDir, "ledger.md");
+          const file72k = path.join(srcDir, "file72k.ts");
+          const longLine72k = path.join(srcDir, "longline72k.ts");
+          const smallFile = path.join(srcDir, "small.ts");
+          yield* fileSystem.writeFileString(file72k, `${"a".repeat(80)}\n`.repeat(888));
+          yield* fileSystem.writeFileString(longLine72k, "b".repeat(72_000));
+          yield* fileSystem.writeFileString(smallFile, "export const x = 1;\n");
+
+          yield* settings.updateSettings({
+            collaboration: { hubs: { [harness.threadId]: { ledger } } },
+          });
+          const say = Effect.fnUntraced(function* (attempt: string) {
+            yield* harness.runtime.startTurn(
+              makeClaudeTestTurnInput({
+                threadId: harness.threadId,
+                providerThread: harness.providerThread,
+                now: yield* DateTime.now,
+                attemptId: RunAttemptId.make(attempt),
+                text: "Check status",
+                attachments: [],
+              }),
+            );
+          });
+          yield* say("hub-budget-turn-1");
+
+          const callHook = (
+            hookName: "PreToolUse" | "PostToolUse",
+            tool_name: string,
+            tool_input: object,
+            tool_use_id: string,
+            tool_response?: unknown,
+          ) =>
+            Effect.promise(() =>
+              Promise.all(
+                (
+                  (hookName === "PreToolUse"
+                    ? harness.getOpenedOptions()?.hooks?.PreToolUse
+                    : harness.getOpenedOptions()?.hooks?.PostToolUse) ?? []
+                ).flatMap((matcher) =>
+                  matcher.hooks.map((hook) =>
+                    hook(
+                      hookName === "PreToolUse"
+                        ? {
+                            hook_event_name: "PreToolUse",
+                            tool_name,
+                            tool_input,
+                            tool_use_id,
+                            session_id: WAKE_NATIVE_SESSION,
+                            transcript_path: "/transcript.jsonl",
+                            cwd: ledgerDir,
+                          }
+                        : {
+                            hook_event_name: "PostToolUse",
+                            tool_name,
+                            tool_input,
+                            tool_response,
+                            tool_use_id,
+                            session_id: WAKE_NATIVE_SESSION,
+                            transcript_path: "/transcript.jsonl",
+                            cwd: ledgerDir,
+                          },
+                      undefined,
+                      { signal: new AbortController().signal },
+                    ),
+                  ),
+                ),
+              ),
+            );
+          const isDenied = (tool_name: string, tool_input: object, tool_use_id: string) =>
+            callHook("PreToolUse", tool_name, tool_input, tool_use_id).pipe(
+              Effect.map((outputs) => JSON.stringify(outputs).includes('"deny"')),
+            );
+
+          // Unbounded 72,000-byte Read is denied by 48 KB turn cap.
+          assert.isTrue(yield* isDenied("Read", { file_path: file72k }, "read-72k"));
+          // Bounded long-line Read passes pre-call estimate, then PostToolUse reconciles actual 72,000 B.
+          assert.isFalse(
+            yield* isDenied("Read", { file_path: longLine72k, offset: 1, limit: 5 }, "read-long-1"),
+          );
+          // Replay with identical tool_use_id stays idempotent.
+          assert.isFalse(
+            yield* isDenied("Read", { file_path: longLine72k, offset: 1, limit: 5 }, "read-long-1"),
+          );
+          yield* callHook(
+            "PostToolUse",
+            "Read",
+            { file_path: longLine72k, offset: 1, limit: 5 },
+            "read-long-1",
+            { type: "text", file: { content: "b".repeat(72_000) } },
+          );
+          // Subsequent small non-ledger Read and Grep in the same turn are now denied!
+          assert.isTrue(yield* isDenied("Read", { file_path: smallFile }, "read-after-long"));
+          assert.isTrue(
+            yield* isDenied(
+              "Grep",
+              { path: `${ledgerDir}\\..\\src`, pattern: "x" },
+              "grep-after-long",
+            ),
+          );
+          // Ledger folder & image/PDF remain exempt even after budget exhaustion.
+          assert.isFalse(
+            yield* isDenied("Read", { file_path: path.join(srcDir, "shot.png") }, "read-png"),
+          );
+          assert.isFalse(yield* isDenied("Read", { file_path: ledger }, "read-ledger"));
+
+          // Finish turn 1 and start turn 2 -> budget resets cleanly!
+          yield* Queue.offer(
+            harness.sdkMessages,
+            makeResultFrame({ uuid: "hub-t1", result: "Done" }),
+          );
+          yield* Queue.take(harness.terminalReceipts);
+          yield* say("hub-budget-turn-2");
+          assert.isFalse(yield* isDenied("Read", { file_path: smallFile }, "read-t2"));
+
+          // Verify SDK tool_result stream path also reconciles when PostToolUse hook is absent.
+          assert.isFalse(
+            yield* isDenied("Read", { file_path: longLine72k, offset: 1, limit: 5 }, "stream-long"),
+          );
+          yield* harness.offerAndWait({
+            type: "user",
+            session_id: WAKE_NATIVE_SESSION,
+            parent_tool_use_id: null,
+            message: {
+              role: "user",
+              content: [
+                {
+                  type: "tool_result",
+                  tool_use_id: "stream-long",
+                  content: "b".repeat(72_000),
+                },
+              ],
+            },
+          } as unknown as SDKMessage);
+          assert.isTrue(yield* isDenied("Read", { file_path: smallFile }, "after-stream-long"));
+
+          // User-selected 500k line (`autoCompactWindow`) stays configured independently of hub budget.
+          const hub500kOptions = ClaudeAdapterV2.makeClaudeQueryOptions({
+            modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+            nativeThreadId: WAKE_NATIVE_SESSION,
+            resume: false,
+            cwd: ledgerDir,
+            coordinatorHub: true,
+            settings: { ...DEFAULT_CLAUDE_SETTINGS, autoCompactWindow: "500000" },
+          });
+          assert.equal(
+            (hub500kOptions.settings as { env?: Record<string, string> }).env
+              ?.CLAUDE_CODE_AUTO_COMPACT_WINDOW,
+            "500000",
+          );
+        }).pipe(
+          Effect.scoped,
+          Effect.provide(
+            Layer.mergeAll(
+              IdAllocator.layer,
+              McpProviderSessions.layer,
+              NodeServices.layer,
+              NodeCrypto.layer,
+              ServerSettings.layerTest(),
+            ),
+          ),
+        ),
     );
 
     it.effect("ends a goal check without re-prompting while T3 work will wake the thread", () =>

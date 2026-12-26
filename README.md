@@ -48,6 +48,22 @@
 
 ## What's New / 最近更新
 
+### 2026-12-26
+
+**English**
+
+- **Coordinator trees.** Group related work under a coordinator, keep independent branches separate from direct assignments, and inspect delivery receipts before accepting results.
+- **Sidebar navigation.** Collapse a project without losing its activity counts. Filter by pinned, pending or running threads, then locate the selected thread in the tree. Manual order takes priority.
+- **Model selection.** Bounded implementation tasks prefer Gemini Helium when available. Hydrogen remains a compatibility option. Dispatch checks subscription headroom again before work starts. Codex credits remain off by default.
+- **Session management.** Inspect stalled work, missing receipts and storage use in Settings. Create a handoff locally. Automatic archiving is opt-in and only covers eligible idle execution sessions.
+
+**中文**
+
+- **总控与分支**。同一总控可管理多条工作线，区分独立分支和直属任务。验收时可以核对交付回执。
+- **侧栏导航**。收起项目仍能看到活动和待办数量。按置顶、待处理或进行中筛选后，可定位到会话在树中的位置。手动排序优先。
+- **模型分配**。范围明确的实现任务优先选用可用的 Gemini Helium，保留 Hydrogen 兼容选项。启动前再次核对订阅额度，默认关闭 Codex 积分消费。
+- **会话管理**。在设置中查看停滞任务、缺失回执和存储占用，也可以在本地生成交接简报。自动归档默认关闭，开启后只处理符合条件的闲置执行会话。
+
 ### 2026-12-24
 
 **English**
@@ -186,6 +202,10 @@ AGENT_COUNCIL_ALLOW_CODEX_CREDITS=1 pnpm dev
 ```powershell
 $env:AGENT_COUNCIL_ALLOW_CODEX_CREDITS = "1"; pnpm dev
 ```
+
+When a completed assignment would start another Codex turn automatically, the coordinator keeps the report pending until the subscription allows it or the server owner has explicitly enabled eligible credits.
+
+执行会话交付后，如果自动通知会启动新一轮 Codex 对话，总控会先核对额度。额度不足时保留待送达的结果，等订阅恢复或服务器管理者明确允许使用符合条件的已有积分。
 
 Credits are real money. They are used only after a fresh reading confirms that the weekly limit is reached, and AgentCouncil never buys any. A Codex chat you run yourself follows the settings of your own ChatGPT account.
 积分是真钱：只有最新读数确认周额度用完后才会用到，AgentCouncil 也不会替你购买。你自己直接开的 Codex 聊天，按你 ChatGPT 账户的设置走。

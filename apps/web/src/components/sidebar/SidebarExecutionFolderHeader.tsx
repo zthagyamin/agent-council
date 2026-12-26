@@ -1,22 +1,17 @@
 import { useAtomValue } from "@effect/atom-react";
-import {
-  parseScopedThreadKey,
-  scopedThreadKey,
-  scopeThreadRef,
-} from "@t3tools/client-runtime/environment";
+import { parseScopedThreadKey } from "@t3tools/client-runtime/environment";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
 import { threadFamilyRead } from "@t3tools/client-runtime/state/threads";
 import { Atom } from "effect/reactivity";
 import { useGT } from "gt-react";
-import { ChevronRightIcon, PlayIcon, TriangleAlertIcon, UsersRoundIcon } from "lucide-react";
+import { ChevronRightIcon, PlayIcon, TriangleAlertIcon } from "lucide-react";
 import { useEffect, useId } from "react";
 
 import { cn } from "~/lib/utils";
 import { appAtomRegistry } from "../../rpc/atomRegistry";
 import { threadFamilies } from "../../state/threads";
-import { useUiStateStore } from "../../uiStateStore";
-import { groupSidebarActivity } from "../Sidebar.logic";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
+import { SidebarExecutionGuides } from "./SidebarExecutionRoleHeader";
 import { SidebarFolderDropTarget } from "./SidebarFolderDropTarget";
 
 const readFamilyKeys = (keys: string) =>
@@ -33,7 +28,15 @@ const executionFamilyReads = Atom.family((keys: string) =>
   ),
 );
 
-function ExecutionFamilyStatus({ keys, complete }: { keys: string; complete: boolean }) {
+function ExecutionFamilyStatus({
+  keys,
+  complete,
+  nested = false,
+}: {
+  keys: string;
+  complete: boolean;
+  nested?: boolean;
+}) {
   const gt = useGT();
   const reads = useAtomValue(executionFamilyReads(keys));
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- keep this controller's idle children available while the folder is open
@@ -46,214 +49,269 @@ function ExecutionFamilyStatus({ keys, complete }: { keys: string; complete: boo
   const pending = reads.includes("pending");
   if (complete || (!pending && !reads.includes("failed"))) return null;
   return (
-    <li className="ms-12 list-none py-1 text-xs text-sidebar-muted-foreground" role="status">
+    <li
+      className={cn(
+        "relative list-none py-1 text-xs text-sidebar-muted-foreground",
+        nested ? "ps-15" : "ps-11",
+      )}
+      role="status"
+    >
+      <SidebarExecutionGuides nested={nested} />
       {pending ? gt("Loading…") : gt("Could not load child threads.")}
     </li>
   );
 }
 
-export function SidebarExecutionFolderHeader({
+export function SidebarExecutionToggle({
   rowId,
   parentThreadKey,
   dropId,
   expanded,
   count,
-  threads,
+  loaded,
   historyCount,
-  loadThreadKeys,
+  running,
+  attention,
   onToggle,
-  roleView,
-  teamCount,
-  onViewChange,
-  currentThreadKey,
-  onAttention,
 }: {
   rowId: string;
   parentThreadKey: string;
   dropId: string;
   expanded: boolean;
   count: number;
-  threads: readonly EnvironmentThreadShell[];
+  loaded: number;
   historyCount: number;
-  loadThreadKeys: string;
+  running: number;
+  attention: number;
   onToggle: () => void;
-  roleView: boolean | undefined;
-  teamCount?: number | undefined;
-  onViewChange: (showRoles: boolean) => void;
-  currentThreadKey: string | null;
-  onAttention: (thread: EnvironmentThreadShell) => void;
 }) {
   const gt = useGT();
   const descriptionId = useId();
-  const label = gt("Execution threads");
-  const localVisits = useUiStateStore((state) => state.threadLastVisitedAtById);
-  const activity = groupSidebarActivity(threads, localVisits);
-  const attention = activity.attention.length;
-  const at = activity.attention.findIndex(
-    (row) => scopedThreadKey(scopeThreadRef(row.environmentId, row.id)) === currentThreadKey,
+  const activityLabel = gt(
+    "Loaded threads: {loaded}. Need attention: {attention}. Running: {running}.",
+    { loaded, attention, running },
   );
-  const next = activity.attention[at + 1] ?? activity.attention[0];
-  const running = activity.running.length;
-  const attentionLabel = gt("Need attention: {count}", { count: attention });
-  const runningLabel = gt("{count} running", { count: running });
-  const current = threads.length - historyCount;
-  const splitLabel = gt("Current: {current}. In history: {history}.", {
-    current,
+  const label = gt("Execution threads");
+  const loadedLabel =
+    count > loaded
+      ? gt("{loaded} of {count} loaded", { loaded, count })
+      : gt("{count} loaded", { count: loaded });
+  const split = gt("Current: {current}. In history: {history}.", {
+    current: Math.max(0, loaded - historyCount),
     history: historyCount,
   });
-  const loadedLabel =
-    count > threads.length
-      ? gt("{loaded} of {count} loaded", { loaded: threads.length, count })
-      : gt("{count} loaded", { count: threads.length });
-  const members =
-    teamCount === undefined ? undefined : gt("Team members: {count}", { count: teamCount });
-  const showViews = expanded && roleView !== undefined;
+  return (
+    <SidebarFolderDropTarget id={dropId}>
+      {({ ref, isOver }) => (
+        <span ref={ref} className="inline-flex size-5" data-testid="sidebar-execution-folder">
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <button
+                  type="button"
+                  aria-label={count > 0 ? `${label} ${count}` : label}
+                  aria-describedby={descriptionId}
+                  data-sidebar-row={rowId}
+                  data-sidebar-action-for={parentThreadKey}
+                  data-sidebar-toggle-for={parentThreadKey}
+                  data-sidebar-parent={parentThreadKey}
+                  aria-expanded={expanded}
+                  onClick={onToggle}
+                  className={cn(
+                    "inline-flex size-5 cursor-pointer items-center justify-center rounded-sm text-sidebar-muted-foreground hover:bg-sidebar-row-hover hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring outline-none pointer-coarse:before:absolute pointer-coarse:before:-inset-y-1.5 pointer-coarse:before:inset-x-0",
+                    isOver && "bg-sidebar-row-hover ring-1 ring-primary",
+                  )}
+                />
+              }
+            >
+              <ChevronRightIcon
+                aria-hidden
+                className={cn("size-3.5", expanded ? "rotate-90" : "rtl:rotate-180")}
+              />
+            </TooltipTrigger>
+            <TooltipPopup side="right">
+              <div>{label}</div>
+              <div>{split}</div>
+              <div>{loadedLabel}</div>
+              {(attention > 0 || running > 0) && <div>{activityLabel}</div>}
+            </TooltipPopup>
+          </Tooltip>
+          <span className="sr-only" id={descriptionId}>
+            {split} {loadedLabel} {activityLabel}
+          </span>
+        </span>
+      )}
+    </SidebarFolderDropTarget>
+  );
+}
+
+export function SidebarExecutionSummary({
+  running,
+  attention,
+  next,
+  onAttention,
+  partial,
+}: {
+  running: number;
+  attention: number;
+  next: EnvironmentThreadShell | undefined;
+  onAttention: (thread: EnvironmentThreadShell) => void;
+  partial: boolean;
+}) {
+  const gt = useGT();
+  const runningLabel = gt("{count} running", { count: running });
+  const attentionLabel = gt("Need attention: {count}", { count: attention });
+  return (
+    <span className="inline-flex shrink-0 items-center gap-1 text-xs tabular-nums">
+      {next && (
+        <button
+          data-tree-attention=""
+          type="button"
+          aria-label={attentionLabel + " · " + (next.source.delivery?.label ?? next.title)}
+          onPointerDown={(e) => e.stopPropagation()}
+          onClick={(e) => {
+            e.stopPropagation();
+            onAttention(next);
+          }}
+          className="inline-flex min-h-6 cursor-pointer items-center gap-0.5 rounded-sm px-0.5 font-medium text-warning-foreground hover:bg-warning/10 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring outline-none"
+        >
+          <TriangleAlertIcon aria-hidden className="size-3" />
+          {attention}
+        </button>
+      )}
+      {running > 0 && (
+        <span
+          data-tree-running=""
+          role="img"
+          aria-label={runningLabel}
+          className="inline-flex items-center gap-0.5 font-medium text-info-foreground"
+        >
+          <PlayIcon aria-hidden className="size-3" />
+          {running}
+        </span>
+      )}
+      {partial && (
+        <span aria-hidden className="text-sidebar-muted-foreground">
+          +
+        </span>
+      )}
+    </span>
+  );
+}
+
+export function SidebarDirectTasks({
+  id,
+  parent,
+  expanded,
+  running,
+  attention,
+  onToggle,
+  onAttention,
+}: {
+  id: string;
+  parent: string;
+  expanded: boolean;
+  running: number;
+  attention: readonly EnvironmentThreadShell[];
+  onToggle: () => void;
+  onAttention: (thread: EnvironmentThreadShell) => void;
+}) {
+  const gt = useGT();
+  return (
+    <li className="relative flex min-h-8 items-center gap-1 ps-6 pe-2 pointer-coarse:ps-9">
+      <SidebarExecutionGuides nested={false} />
+      <button
+        type="button"
+        data-sidebar-row={id}
+        data-sidebar-parent={parent}
+        aria-expanded={expanded}
+        onClick={onToggle}
+        className="flex min-h-8 flex-1 cursor-pointer items-center gap-1 rounded-sm ps-1 text-xs font-medium text-sidebar-muted-foreground hover:bg-sidebar-row-hover hover:text-foreground focus-visible:ring-inset focus-visible:ring-2 focus-visible:ring-ring outline-none"
+      >
+        <ChevronRightIcon
+          aria-hidden
+          className={cn("size-3", expanded ? "rotate-90" : "rtl:rotate-180")}
+        />
+        {gt("Direct tasks")}
+      </button>
+      {(running > 0 || attention.length > 0) && (
+        <SidebarExecutionSummary
+          running={running}
+          attention={attention.length}
+          next={attention[0]}
+          onAttention={onAttention}
+          partial={false}
+        />
+      )}
+    </li>
+  );
+}
+
+export function SidebarExecutionFolderHeader({
+  count,
+  loaded,
+  loadThreadKeys,
+  roleView,
+  teamCount,
+  onViewChange,
+  nested = false,
+}: {
+  count: number;
+  loaded: number;
+  loadThreadKeys: string;
+  roleView: boolean | undefined;
+  teamCount?: number | undefined;
+  onViewChange: (roles: boolean) => void;
+  nested?: boolean;
+}) {
+  const gt = useGT();
   return (
     <>
-      <SidebarFolderDropTarget id={dropId}>
-        {({ ref, isOver }) => (
-          <li
-            ref={ref}
-            data-testid="sidebar-execution-folder"
-            className="ms-[1.45rem] flex min-w-0 list-none flex-wrap items-center gap-x-1 border-s border-sidebar-border/75"
+      {roleView !== undefined && (
+        <li
+          className={cn(
+            "flex flex-wrap min-w-0 items-center gap-1 py-0.5 pe-1",
+            nested ? "ps-8" : "ps-5",
+          )}
+        >
+          <div
+            role="group"
+            aria-label={gt("Execution threads")}
+            className="ms-auto flex min-w-0 max-w-full gap-1"
           >
-            <Tooltip>
-              <TooltipTrigger
-                render={
-                  <button
-                    type="button"
-                    data-sidebar-row={rowId}
-                    data-sidebar-parent={parentThreadKey}
-                    aria-label={count > 0 ? `${label} ${count}` : label}
-                    aria-describedby={descriptionId}
-                    aria-expanded={expanded}
-                    onClick={onToggle}
-                    className={cn(
-                      "flex min-h-7 min-w-0 flex-1 cursor-pointer items-center gap-1 rounded-(--control-radius) px-1.5 py-1 text-start text-xs text-sidebar-muted-foreground outline-none hover:bg-sidebar-row-hover focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
-                      showViews && "min-w-fit gap-0.5 px-0.5",
-                      isOver && "bg-sidebar-row-hover ring-1 ring-inset ring-primary/70",
-                    )}
-                  />
+            {[gt("Tasks"), teamCount === undefined ? gt("Roles") : gt("Team")].map((caption, i) => (
+              <button
+                key={caption}
+                aria-label={caption}
+                aria-description={
+                  i === 1 && teamCount !== undefined
+                    ? gt("Team members: {count}", { count: teamCount })
+                    : undefined
                 }
-              >
-                <ChevronRightIcon
-                  aria-hidden
-                  className={cn("size-3 shrink-0", expanded ? "rotate-90" : "rtl:rotate-180")}
-                />
-                <span className={showViews ? "sr-only" : "min-w-0 truncate"}>{label}</span>
-                <span
-                  aria-hidden
-                  className={cn(
-                    "flex shrink-0 items-center gap-1.5 tabular-nums",
-                    !showViews && "ms-auto",
-                  )}
-                >
-                  <span
-                    className={cn(
-                      "inline-flex items-center gap-0.5",
-                      running > 0 ? "text-info-foreground" : "hidden",
-                    )}
-                  >
-                    <PlayIcon className="size-3" />
-                    {running}
-                  </span>
-                  {!expanded ? (
-                    // One number while closed; the tooltip breaks it down.
-                    count > 0 && <span data-testid="execution-total-count">{count}</span>
-                  ) : teamCount !== undefined ? (
-                    <span
-                      data-testid="execution-team-count"
-                      className="inline-flex items-center gap-1 text-sidebar-foreground"
-                    >
-                      <UsersRoundIcon className="size-3.5" />
-                      {teamCount}
-                    </span>
-                  ) : (
-                    <span
-                      data-testid="execution-current-count"
-                      className="border-s border-sidebar-border ps-1"
-                    >
-                      {current}
-                      {count > threads.length ? "+" : null}
-                    </span>
-                  )}
-                </span>
-              </TooltipTrigger>
-              <TooltipPopup side="right">
-                <div className="flex flex-col gap-1">
-                  {members && <span>{members}</span>}
-                  <span>{splitLabel}</span>
-                  <span>{loadedLabel}</span>
-                  <span>{attentionLabel}</span>
-                  <span>{runningLabel}</span>
-                </div>
-              </TooltipPopup>
-            </Tooltip>
-            {next && (
-              <Tooltip>
-                <TooltipTrigger
-                  render={
-                    <button
-                      type="button"
-                      aria-label={
-                        attentionLabel + " · " + (next.source.delivery?.label ?? next.title)
-                      }
-                      onClick={() => onAttention(next)}
-                      className="inline-flex min-h-6 shrink-0 cursor-pointer items-center gap-1 rounded-md bg-warning/10 px-1 text-xs font-medium text-warning-foreground tabular-nums outline-none hover:bg-warning/20 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring pointer-coarse:min-h-9"
-                    />
-                  }
-                >
-                  <TriangleAlertIcon aria-hidden className="size-3" />
-                  {attention}
-                </TooltipTrigger>
-                <TooltipPopup side="right">
-                  {attentionLabel} · {next.source.delivery?.label ?? next.title}
-                </TooltipPopup>
-              </Tooltip>
-            )}
-            {showViews && (
-              <div
-                role="group"
-                aria-label={label}
-                className="me-1 my-1 flex min-w-0 max-w-[52%] shrink-0 ms-auto gap-0.5 rounded-md bg-sidebar-row-hover p-0.5"
-              >
-                {[gt("Tasks"), teamCount === undefined ? gt("Roles") : gt("Team")].map(
-                  (caption, index) => {
-                    const selected = roleView === (index === 1);
-                    return (
-                      <button
-                        key={caption}
-                        type="button"
-                        aria-pressed={selected}
-                        onClick={() => onViewChange(index === 1)}
-                        className={cn(
-                          "min-h-6 min-w-0 cursor-pointer truncate rounded-sm px-1.5 text-xs font-medium outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring pointer-coarse:min-h-9",
-                          selected
-                            ? "bg-sidebar text-sidebar-foreground shadow-xs ring-1 ring-inset ring-sidebar-border"
-                            : "text-sidebar-muted-foreground hover:text-sidebar-foreground",
-                        )}
-                      >
-                        {caption}
-                      </button>
-                    );
-                  },
+                type="button"
+                aria-pressed={roleView === (i === 1)}
+                onClick={() => onViewChange(i === 1)}
+                className={cn(
+                  "cursor-pointer min-h-6 min-w-0 truncate rounded-md px-2 text-xs outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring pointer-coarse:min-h-9",
+                  roleView === (i === 1)
+                    ? "bg-sidebar-row-hover text-foreground font-medium"
+                    : "text-sidebar-muted-foreground hover:text-foreground",
                 )}
-              </div>
-            )}
-            <span id={descriptionId} className="sr-only">
-              {members} {splitLabel}{" "}
-              {gt("Loaded threads: {loaded}. Need attention: {attention}. Running: {running}.", {
-                loaded: threads.length,
-                attention,
-                running,
-              })}
-            </span>
-          </li>
-        )}
-      </SidebarFolderDropTarget>
-      {expanded && loadThreadKeys ? (
-        <ExecutionFamilyStatus keys={loadThreadKeys} complete={threads.length >= count} />
-      ) : null}
+              >
+                {caption}
+                {i === 1 && teamCount !== undefined && (
+                  <span data-testid="execution-team-count" className="ms-1 tabular-nums">
+                    {teamCount}
+                  </span>
+                )}
+              </button>
+            ))}
+          </div>
+        </li>
+      )}
+      {loadThreadKeys && (
+        <ExecutionFamilyStatus keys={loadThreadKeys} complete={loaded >= count} nested={nested} />
+      )}
     </>
   );
 }

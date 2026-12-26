@@ -6,6 +6,7 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Context from "effect/Context";
 import * as NodeHttpServerRequest from "@effect/platform-node/NodeHttpServerRequest";
 import * as SecureRandom from "effect/crypto/SecureRandom";
+import { makeLifecycle } from "./orchestration-v2/ThreadLifecycle.ts";
 import * as Orchestrator from "./orchestration-v2/Orchestrator.ts";
 import { readExecutionIndex } from "./orchestration-v2/ExecutionIndex.ts";
 import * as PeerClientPairing from "./peer/PeerClientPairing.ts";
@@ -2051,6 +2052,15 @@ export const layerWsRpc = (
         return yield* mutateProjectWithClone(projectService, projectCloneTracker, mutation);
       });
 
+      const lifecycle = makeLifecycle(
+        sql,
+        serverSettings,
+        orchestrationEngine,
+        threadManagement,
+        threadViewers,
+        terminalManager,
+        random,
+      );
       const handlers = ServerWsRpcGroup.of({
         [WS_METHODS.issuesList]: (input) => issues.list(input),
         [WS_METHODS.issuesDetail]: (input) => issues.detail(input),
@@ -2853,6 +2863,7 @@ export const layerWsRpc = (
           Effect.fnUntraced(function* (rule) {
             return yield* keybindings.removeKeybindingRule(rule);
           }),
+        [WS_METHODS.serverThreadLifecycle]: (input) => lifecycle.request(input),
         [WS_METHODS.serverRunStorageCleanup]: () => storageCleanup.runNow,
         [WS_METHODS.serverGetStorageCleanupReport]: () => storageCleanup.reports,
         [WS_METHODS.serverGetDatabaseStorage]: () => databaseStorage.status,

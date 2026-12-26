@@ -908,7 +908,7 @@ describe("serverSettings helpers", () => {
 
 describe("collaboration switches", () => {
   it("start on, also for a settings file from before them", () => {
-    const on = { remindClaudeAtStart: true, resumeRefusedPeers: true };
+    const on = { remindClaudeAtStart: true, resumeRefusedPeers: true, hubs: {} };
     expect(decodeServerSettings({}).collaboration).toEqual(on);
     expect(decodeServerSettings({ collaboration: {} }).collaboration).toEqual(on);
   });
@@ -918,13 +918,30 @@ describe("collaboration switches", () => {
     expect(current.collaboration).toEqual({
       remindClaudeAtStart: true,
       resumeRefusedPeers: false,
+      hubs: {},
     });
     expect(
       applyServerSettingsPatch(
         current,
         decodeServerSettingsPatch({ collaboration: { remindClaudeAtStart: false } }),
       ).collaboration,
-    ).toEqual({ remindClaudeAtStart: false, resumeRefusedPeers: false });
+    ).toEqual({ remindClaudeAtStart: false, resumeRefusedPeers: false, hubs: {} });
+  });
+
+  it("list a coordinator chat and take it off again without touching the others", () => {
+    const a = { ledger: "C:\\a\\ledger.md" };
+    const b = { ledger: "C:\\b\\ledger.md", parent: "a", since: "2026-12-24T12:00:00.000Z" };
+    const patch = (hubs: object) => decodeServerSettingsPatch({ collaboration: { hubs } });
+    const both = applyServerSettingsPatch(
+      applyServerSettingsPatch(decodeServerSettings({}), patch({ a })),
+      patch({ b }),
+    );
+    expect(both.collaboration).toEqual({
+      remindClaudeAtStart: true,
+      resumeRefusedPeers: true,
+      hubs: { a, b },
+    });
+    expect(applyServerSettingsPatch(both, patch({ a: null })).collaboration.hubs).toEqual({ b });
   });
 });
 

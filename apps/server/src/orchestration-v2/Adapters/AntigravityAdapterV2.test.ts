@@ -80,6 +80,31 @@ function permissionRequest(
 }
 
 describe("AntigravityAdapterV2 flavor", () => {
+  it("isolates turn budgets across interleaved sessions on one provider instance", () => {
+    const policy = {
+      runtimeMode: "full-access" as const,
+      interactionMode: "default" as const,
+      cwd: "C:/work",
+      coordinatorHubPolicy: { ledger: "C:/work/notes/ledger.md" },
+    };
+    const a = {},
+      b = {};
+    const use = (sessionKey: object, turnKey: string, id: number) =>
+      flavor.permissionDisposition?.(
+        policy,
+        {
+          sessionId: turnKey,
+          toolCall: { toolCallId: "c" + id, kind: "search", title: "search" },
+          options: [],
+        },
+        { turnKey, sessionKey },
+      );
+    for (let i = 0; i < 6; i++) assert.equal(use(a, "a", i), "allow");
+    assert.equal(use(b, "b", 0), "allow");
+    assert.equal(use(a, "a", 6), "deny");
+    assert.equal(use(a, "a2", 0), "allow");
+    assert.equal(use(b, "b", 1), "allow");
+  });
   it("keeps a successful subagent launch running until the parent turn becomes idle", () => {
     const batch = flavor.extractSubagentUpdate?.({
       toolCallId: "trajectory:4",
@@ -494,7 +519,8 @@ describe("AntigravityAdapterV2 client file system", () => {
         readTextFile: true,
         writeTextFile: false,
       });
-      assert.equal(initialize?.params?.clientInfo?.name, "zed");
+      // Identify this client accurately on the official ACP connection.
+      assert.equal(initialize?.params?.clientInfo?.name, "t3-code");
       assert.isUndefined(writeTextFile);
       if (readTextFile === undefined) {
         return yield* Effect.die("Antigravity sessions must serve client file reads");
@@ -534,15 +560,25 @@ describe("AntigravityAdapterV2 client file system", () => {
         context("fs/read_text_file"),
       ).pipe(Effect.exit);
       assert.isTrue(Exit.isFailure(outsideRead));
-      const linkPath = path.join(workspace, "linked-secret.txt");
-      yield* fileSystem.symlink(outsideFile, linkPath);
+      // Windows directory junctions exercise the same realpath policy without
+      // requiring Developer Mode or the create-symbolic-link privilege.
+      const linkedFile = Effect.fnUntraced(function* (source: string, name: string) {
+        const target = path.join(workspace, name);
+        if (path.sep !== "\\") {
+          yield* fileSystem.symlink(source, target);
+          return target;
+        }
+        const fs = yield* Effect.promise(() => import("node:fs/promises"));
+        yield* Effect.promise(() => fs.symlink(path.dirname(source), target, "junction"));
+        return path.join(target, path.basename(source));
+      });
+      const linkPath = yield* linkedFile(outsideFile, "linked-secret.txt");
       const linkedRead = yield* readTextFile(
         { sessionId: "mock-session-1", path: linkPath },
         context("fs/read_text_file"),
       ).pipe(Effect.exit);
       assert.isTrue(Exit.isFailure(linkedRead), "a read through an escaping symlink is denied");
-      const insideLink = path.join(workspace, "inside-link.ts");
-      yield* fileSystem.symlink(insidePath, insideLink);
+      const insideLink = yield* linkedFile(insidePath, "inside-link.ts");
       const viaInsideLink = yield* readTextFile(
         { sessionId: "mock-session-1", path: insideLink },
         context("fs/read_text_file"),
@@ -2215,6 +2251,12 @@ describe("AntigravityAdapterV2 work after the prompt ends", () => {
       const terminal = run.at(-1);
       assert.equal(terminal?.type === "turn.terminal" && terminal.status, "completed");
       assert.include(JSON.stringify(run), "Switching to opus subagents.");
+      const turns = run.flatMap((event) =>
+        event.type === "provider_turn.updated" ? [event.providerTurn] : [],
+      );
+      assert.isTrue(turns.some((turn) => turn.status === "running"));
+      assert.isTrue(turns.some((turn) => turn.status === "completed"));
+      assert.isTrue(turns.every((turn) => turn.model === undefined));
       const finished = run.findLast(
         (event) =>
           event.type === "turn_item.updated" &&
@@ -2694,6 +2736,108 @@ describe("AntigravityAdapterV2 subagent reads", () => {
   );
 });
 
+describe("AntigravityAdapterV2 Helium effort", () => {
+  const openWith = (actual: "high" | "xhigh" | "missing" | "reject") =>
+    Effect.gen(function* () {
+      const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+      const path = yield* Path.Path;
+      const crypto = yield* SecureRandom.SecureRandom;
+      const mockAgentPath = yield* path.fromFileUrl(
+        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
+      );
+      const instanceId = ProviderInstanceId.make("antigravity-effort");
+      const model = "gemini-helium";
+      let level = "xhigh",
+        updates = 0;
+      const getConfigOptions = Effect.sync(
+        (): ReadonlyArray<EffectAcpSchema.SessionConfigOption> => {
+          const config: EffectAcpSchema.SessionConfigOption[] = [
+            {
+              type: "select",
+              id: "model",
+              name: "Model",
+              category: "model",
+              currentValue: model,
+              options: [{ value: model, name: "Helium" }],
+            },
+          ];
+          if (actual !== "missing")
+            config.push({
+              type: "select",
+              id: "thought_level",
+              name: "Thinking",
+              category: "thought_level",
+              currentValue: level,
+              options: [
+                { value: "high", name: "High" },
+                { value: "xhigh", name: "Extra high" },
+              ],
+            });
+          return config;
+        },
+      );
+      const adapter = yield* makeAntigravityAdapterV2({
+        instanceId,
+        selfInvocation: yield* resolveSelfInvocation(),
+        makeRuntime: (input) =>
+          makeAntigravityAcpRuntime({
+            ...input,
+            childProcessSpawner,
+            spawn: {
+              command: process.execPath,
+              args: [mockAgentPath],
+              cwd: input.cwd,
+              env: { T3_ACP_ANTIGRAVITY: "1" },
+            },
+          }).pipe(
+            Effect.provideService(SecureRandom.SecureRandom, crypto),
+            Effect.map((runtime): AcpSessionRuntime.AcpSessionRuntime["Service"] => ({
+              ...runtime,
+              getConfigOptions,
+              setModel: () => Effect.void,
+              setConfigOption: (id, value) =>
+                Effect.gen(function* () {
+                  if (id === "thought_level") {
+                    updates++;
+                    if (actual === "reject")
+                      return yield* EffectAcpErrors.AcpRequestError.invalidParams("unsupported");
+                    if (actual === "high") level = String(value);
+                  }
+                  return { configOptions: yield* getConfigOptions };
+                }),
+              prompt: () => Effect.die("no model request during setup"),
+            })),
+          ),
+        withProcess: (_stop, task) => task,
+        defaultModel: Effect.undefined,
+      });
+      yield* adapter.openSession({
+        threadId: ThreadId.make("thread-helium"),
+        providerSessionId: ProviderSessionId.make("session-helium"),
+        modelSelection: { instanceId, model, options: [{ id: "thought_level", value: "high" }] },
+        runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          runtimeMode: "approval-required",
+          interactionMode: "default",
+          cwd: process.cwd(),
+        }),
+      });
+      return { level, updates };
+    }).pipe(Effect.provide(layerSession), Effect.scoped);
+  it.effect("checks the local session once configured and sends no second option update", () =>
+    Effect.gen(function* () {
+      assert.deepEqual(yield* openWith("high"), { level: "high", updates: 1 });
+    }),
+  );
+  it.effect.each(["missing", "xhigh", "reject"] as const)(
+    "does not accept silent escalation to xhigh (%s)",
+    (actual) =>
+      Effect.gen(function* () {
+        const failure = yield* Effect.flip(openWith(actual));
+        assert.include(String(failure.cause), "thought_level");
+      }),
+  );
+});
+
 describe("AntigravityAdapterV2 runtime mode ceiling", () => {
   const modesSetFor = (
     pickedMode: string,
@@ -3141,5 +3285,353 @@ describe("AntigravityAdapterV2 update_steps checklist", () => {
         ["Create b.txt", "running"],
       ]);
     }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.effect(
+    "enforces coordinator 48 KB / 6-call inspection budget across readTextFile, long-line reads, replays, tool_call_update, and resets cleanly across turns",
+    () =>
+      Effect.gen(function* () {
+        const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const crypto = yield* SecureRandom.SecureRandom;
+        const mockAgentPath = yield* path.fromFileUrl(
+          new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
+        );
+        const workspace = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "t3-acp-adapter-hub-",
+        });
+        const ledgerDir = path.join(workspace, "hub");
+        const srcDir = path.join(workspace, "src");
+        yield* fileSystem.makeDirectory(ledgerDir, { recursive: true });
+        yield* fileSystem.makeDirectory(srcDir, { recursive: true });
+        const ledgerPath = path.join(ledgerDir, "ledger.md");
+        const file72k = path.join(srcDir, "file72k.ts");
+        const longLine72k = path.join(srcDir, "longline72k.ts");
+        const file30k = path.join(srcDir, "file30k.ts");
+        const file20k = path.join(srcDir, "file20k.ts");
+        const file4k = path.join(srcDir, "file4k.ts");
+        yield* fileSystem.writeFileString(ledgerPath, "ledger ".repeat(10_000)); // > 48 KB ledger exempt
+        yield* fileSystem.writeFileString(file72k, `${"a".repeat(80)}\n`.repeat(888)); // ~72 KB
+        yield* fileSystem.writeFileString(longLine72k, "b".repeat(72_000)); // single 72 KB line
+        yield* fileSystem.writeFileString(file30k, "c".repeat(30_000));
+        yield* fileSystem.writeFileString(file20k, "d".repeat(20_000));
+        yield* fileSystem.writeFileString(file4k, "e".repeat(4_000));
+
+        type RuntimeService = AcpSessionRuntime.AcpSessionRuntime["Service"];
+        let readTextFile: Parameters<RuntimeService["handleReadTextFile"]>[0] | undefined;
+        let requestPermission: Parameters<RuntimeService["handleRequestPermission"]>[0] | undefined;
+        let sessionUpdate: Parameters<RuntimeService["handleSessionUpdate"]>[0] | undefined;
+        let turnCounter = 0;
+
+        const instanceId = ProviderInstanceId.make("antigravity-hub-budget-test");
+        const threadId = ThreadId.make("thread-antigravity-hub-budget");
+        const adapter = yield* makeAntigravityAdapterV2({
+          instanceId,
+          selfInvocation: yield* resolveSelfInvocation(),
+          makeRuntime: (input) =>
+            makeAntigravityAcpRuntime({
+              ...input,
+              childProcessSpawner,
+              spawn: {
+                command: process.execPath,
+                args: [mockAgentPath],
+                cwd: input.cwd,
+                env: { T3_ACP_ANTIGRAVITY: "1" },
+              },
+            }).pipe(
+              Effect.provideService(SecureRandom.SecureRandom, crypto),
+              Effect.map((runtime): RuntimeService => ({
+                ...runtime,
+                handleReadTextFile: (handler) =>
+                  Effect.sync(() => {
+                    readTextFile = handler;
+                  }).pipe(Effect.andThen(runtime.handleReadTextFile(handler))),
+                handleRequestPermission: (handler) =>
+                  Effect.sync(() => {
+                    requestPermission = handler;
+                  }).pipe(Effect.andThen(runtime.handleRequestPermission(handler))),
+                handleSessionUpdate: (handler) =>
+                  Effect.sync(() => {
+                    sessionUpdate = handler;
+                  }).pipe(Effect.andThen(runtime.handleSessionUpdate(handler))),
+                prompt: () =>
+                  Effect.gen(function* () {
+                    turnCounter += 1;
+                    const read = readTextFile!;
+                    const permit = requestPermission!;
+                    const sendUpdate = sessionUpdate!;
+                    const ctx = (method: string) => ({
+                      requestId: `req-${turnCounter}-${method}`,
+                      method,
+                    });
+                    const expectReadRefused = (req: EffectAcpSchema.ReadTextFileRequest) =>
+                      read(req, ctx("fs/read_text_file")).pipe(
+                        Effect.matchEffect({
+                          onFailure: (error) =>
+                            Effect.sync(() => {
+                              assert.propertyVal(error, "code", -32602);
+                            }),
+                          onSuccess: () => Effect.die("expected client read refusal"),
+                        }),
+                      );
+
+                    if (turnCounter === 1) {
+                      // Ledger >48 KB read stays exempt.
+                      const ledgerRes = yield* read(
+                        { sessionId: "mock-session-1", path: ledgerPath },
+                        ctx("fs/read_text_file"),
+                      );
+                      assert.isAtLeast(ledgerRes.content.length, 60_000);
+
+                      // 72,000-byte direct readTextFile must be refused before returning.
+                      yield* expectReadRefused({ sessionId: "mock-session-1", path: file72k });
+
+                      // Long-line read: StartLine/EndLine 1..5 passes pre-call estimate (600 B),
+                      // but readTextFile sees 72,000 B actual line content and refuses delivery!
+                      const longPerm = yield* permit(
+                        {
+                          sessionId: "mock-session-1",
+                          toolCall: {
+                            toolCallId: "long-line-1",
+                            title: "Read long line",
+                            kind: "read",
+                            locations: [{ path: longLine72k }],
+                            rawInput: { AbsolutePath: longLine72k, StartLine: 1, EndLine: 5 },
+                          },
+                          options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }],
+                        },
+                        ctx("session/request_permission"),
+                      );
+                      assert.equal(longPerm.outcome.outcome, "selected");
+                      yield* expectReadRefused({
+                        sessionId: "mock-session-1",
+                        path: longLine72k,
+                        line: 1,
+                        limit: 5,
+                      });
+
+                      // Replay same permission callId stays idempotent (still selected, not blocked).
+                      const perm30k = yield* permit(
+                        {
+                          sessionId: "mock-session-1",
+                          toolCall: {
+                            toolCallId: "perm-30k",
+                            title: "Read 30k",
+                            kind: "read",
+                            locations: [{ path: file30k }],
+                            rawInput: { AbsolutePath: file30k },
+                          },
+                          options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }],
+                        },
+                        ctx("session/request_permission"),
+                      );
+                      assert.equal(perm30k.outcome.outcome, "selected");
+                      const perm30kReplay = yield* permit(
+                        {
+                          sessionId: "mock-session-1",
+                          toolCall: {
+                            toolCallId: "perm-30k",
+                            title: "Read 30k",
+                            kind: "read",
+                            locations: [{ path: file30k }],
+                            rawInput: { AbsolutePath: file30k },
+                          },
+                          options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }],
+                        },
+                        ctx("session/request_permission"),
+                      );
+                      assert.equal(perm30kReplay.outcome.outcome, "selected");
+                      // Paired readTextFile consumes perm-30k and records actual 30,000 B without double counting calls.
+                      const res30k = yield* read(
+                        { sessionId: "mock-session-1", path: file30k },
+                        ctx("fs/read_text_file"),
+                      );
+                      assert.equal(res30k.content.length, 30_000);
+
+                      // Next 20,000 B read exceeds 48,000 B (30k + 20k = 50k) -> refused!
+                      yield* expectReadRefused({ sessionId: "mock-session-1", path: file20k });
+
+                      // Small 4,000 B spot check still succeeds (34k <= 48k).
+                      const res4k = yield* read(
+                        { sessionId: "mock-session-1", path: file4k },
+                        ctx("fs/read_text_file"),
+                      );
+                      assert.equal(res4k.content.length, 4_000);
+
+                      // Native ACP tool_call_update compensation: 20,000 B rawOutput pushes turn past 48,000 B,
+                      // blocking even a tiny 4k read afterward.
+                      yield* sendUpdate({
+                        sessionId: "mock-session-1",
+                        update: {
+                          sessionUpdate: "tool_call_update",
+                          toolCallId: "native-search-big",
+                          kind: "search",
+                          status: "completed",
+                          rawOutput: { content: "z".repeat(20_000) },
+                        },
+                      });
+                      yield* expectReadRefused({ sessionId: "mock-session-1", path: file4k });
+                    } else if (turnCounter === 2) {
+                      // Turn 2 with the exact same runtimePolicy object resets budget cleanly -> 30,000 B passes again!
+                      const res30kTurn2 = yield* read(
+                        { sessionId: "mock-session-1", path: file30k },
+                        ctx("fs/read_text_file"),
+                      );
+                      assert.equal(res30kTurn2.content.length, 30_000);
+                    } else {
+                      // Turn 3 is a non-coordinator thread -> full 72 KB read succeeds without restriction!
+                      const plain72k = yield* read(
+                        { sessionId: "mock-session-1", path: file72k },
+                        ctx("fs/read_text_file"),
+                      );
+                      assert.isAtLeast(plain72k.content.length, 70_000);
+                    }
+                    return { stopReason: "end_turn" as const };
+                  }),
+              })),
+            ),
+          withProcess: (_stop, task) => task,
+          defaultModel: Effect.undefined,
+        });
+
+        const runtimePolicy = {
+          runtimeMode: "full-access" as const,
+          interactionMode: "default" as const,
+          cwd: workspace,
+          coordinatorHubPolicy: { ledger: ledgerPath },
+        };
+        const modelSelection = { instanceId, model: "gemini-test-low" } as const;
+        const now = yield* DateTime.now;
+        const session = yield* adapter.openSession({
+          threadId,
+          providerSessionId: ProviderSessionId.make("provider-session-hub-budget"),
+          modelSelection,
+          runtimePolicy,
+        });
+        const providerThread = yield* session.ensureThread({
+          threadId,
+          modelSelection,
+          runtimePolicy,
+        });
+        const appThread = {
+          createdBy: "user" as const,
+          creationSource: "web" as const,
+          id: threadId,
+          projectId: ProjectId.make("project-hub-budget"),
+          title: "Hub Budget",
+          providerInstanceId: instanceId,
+          modelSelection,
+          runtimeMode: "full-access" as const,
+          interactionMode: "default" as const,
+          branch: null,
+          worktreePath: workspace,
+          activeProviderThreadId: providerThread.id,
+          lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId },
+          forkedFrom: null,
+          createdAt: now,
+          updatedAt: now,
+          archivedAt: null,
+          settledOverride: null,
+          settledAt: null,
+          lastVisitedAt: null,
+          deletedAt: null,
+        };
+        yield* session.startTurn({
+          appThread,
+          threadId,
+          runId: RunId.make("run-hub-1"),
+          runOrdinal: 1,
+          providerTurnOrdinal: 1,
+          attemptId: RunAttemptId.make("attempt-hub-1"),
+          rootNodeId: NodeId.make("node-hub-1"),
+          providerThread,
+          message: {
+            createdBy: "user",
+            creationSource: "web",
+            messageId: MessageId.make("msg-hub-1"),
+            text: "turn 1",
+            attachments: [],
+          },
+          modelSelection,
+          runtimePolicy,
+        });
+        yield* session.events.pipe(
+          Stream.takeUntil((event) => event.type === "turn.terminal"),
+          Stream.runDrain,
+        );
+        // Turn 2 with the exact same runtimePolicy reference resets budget cleanly!
+        yield* session.startTurn({
+          appThread,
+          threadId,
+          runId: RunId.make("run-hub-2"),
+          runOrdinal: 2,
+          providerTurnOrdinal: 2,
+          attemptId: RunAttemptId.make("attempt-hub-2"),
+          rootNodeId: NodeId.make("node-hub-2"),
+          providerThread,
+          message: {
+            createdBy: "user",
+            creationSource: "web",
+            messageId: MessageId.make("msg-hub-2"),
+            text: "turn 2",
+            attachments: [],
+          },
+          modelSelection,
+          runtimePolicy,
+        });
+        yield* session.events.pipe(
+          Stream.takeUntil((event) => event.type === "turn.terminal"),
+          Stream.runDrain,
+        );
+        assert.equal(turnCounter, 2);
+
+        // Non-coordinator thread stays unrestricted on 72,000-byte readTextFile.
+        const plainPolicy = {
+          runtimeMode: "full-access" as const,
+          interactionMode: "default" as const,
+          cwd: workspace,
+        };
+        const plainSession = yield* adapter.openSession({
+          threadId: ThreadId.make("thread-non-hub-plain"),
+          providerSessionId: ProviderSessionId.make("provider-session-plain"),
+          modelSelection,
+          runtimePolicy: plainPolicy,
+        });
+        const plainProviderThread = yield* plainSession.ensureThread({
+          threadId: ThreadId.make("thread-non-hub-plain"),
+          modelSelection,
+          runtimePolicy: plainPolicy,
+        });
+        yield* plainSession.startTurn({
+          appThread: {
+            ...appThread,
+            id: ThreadId.make("thread-non-hub-plain"),
+            activeProviderThreadId: plainProviderThread.id,
+          },
+          threadId: ThreadId.make("thread-non-hub-plain"),
+          runId: RunId.make("run-plain-1"),
+          runOrdinal: 1,
+          providerTurnOrdinal: 1,
+          attemptId: RunAttemptId.make("attempt-plain-1"),
+          rootNodeId: NodeId.make("node-plain-1"),
+          providerThread: plainProviderThread,
+          message: {
+            createdBy: "user",
+            creationSource: "web",
+            messageId: MessageId.make("msg-plain-1"),
+            text: "non-hub read",
+            attachments: [],
+          },
+          modelSelection,
+          runtimePolicy: plainPolicy,
+        });
+        // Non-coordinator thread receives the full 72 KB read during prompt without hub denial.
+        yield* plainSession.events.pipe(
+          Stream.takeUntil((event) => event.type === "turn.terminal"),
+          Stream.runDrain,
+        );
+        assert.equal(turnCounter, 3);
+      }).pipe(Effect.scoped, Effect.provide(layerSession)),
   );
 });

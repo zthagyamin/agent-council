@@ -11,6 +11,7 @@ import {
   type OrchestrationV2Run,
   type OrchestrationV2Subagent,
   type OrchestrationV2ThreadProjection,
+  type OrchestrationV2AppThread,
   type OrchestrationV2ThreadShell,
   type OrchestrationV2ThreadLaunchWorkspaceStrategy,
   type OrchestrationV2TurnItem,
@@ -112,6 +113,13 @@ import {
   delegatedTaskRuns,
   runOutcome,
 } from "../orchestration-v2/RestartBackgroundNote.ts";
+import {
+  HUB_WAIT_NEXT,
+  hubBranches,
+  hubOf,
+  hubOwnsThread,
+  isAdoptedLine,
+} from "../orchestration-v2/hub.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import {
   DelegationSession,
@@ -133,6 +141,7 @@ import { isSnoozed } from "../orchestration-v2/ThreadSettlementService.ts";
 import { userFacingDispatchErrorMessage } from "../orchestration-v2/UserFacingErrors.ts";
 import { DeliveryIntent, ExpectedRevision } from "../orchestration-v2/Delivery.ts";
 import { PEER_UNDELIVERED, verifiedPeerReply, WAIT_REPLY_MAX_CHARS } from "./peerWaitReply.ts";
+import { fitHubListPage, hubPageBudget } from "./hubPageBudget.ts";
 import { deliveryWorkstream } from "@t3tools/contracts";
 import { deliveryRequest, parallelDeliveryKey } from "./deliveryRequest.ts";
 import * as ProjectService from "../project/ProjectService.ts";
@@ -1375,12 +1384,10 @@ function timelineItemsWithinBudget(
   envelope: Omit<OrchestratorMcpThreadReadResult, "items">,
   inputs: ReadonlyArray<Parameters<typeof timelineItem>[0]>,
   newestFirst: boolean,
+  pageBytes = THREAD_READ_RESULT_MAX_BYTES,
 ): { readonly items: Array<OrchestratorMcpThreadTimelineItem>; readonly start: number } {
   // An oversized envelope (say, a huge thread title) must not starve items to one char per read.
-  const budget = Math.max(
-    THREAD_READ_RESULT_MAX_BYTES - jsonBytes({ ...envelope, items: [] }),
-    THREAD_READ_RESULT_MAX_BYTES / 2,
-  );
+  const budget = Math.max(pageBytes - jsonBytes({ ...envelope, items: [] }), pageBytes / 2);
   const items: Array<OrchestratorMcpThreadTimelineItem> = [];
   let bytes = 0;
   for (const input of newestFirst ? inputs.toReversed() : inputs) {
@@ -1558,6 +1565,38 @@ const make = Effect.gen(function* () {
   });
 
   /** For a caller that can hold a long wait: ends when someone sends a message into its turn. */
+  const readServerSettings = serverSettings.getSettings.pipe(
+    Effect.mapError((error) =>
+      failure("orchestration_error", `Unable to read the settings: ${errorMessage(error)}`),
+    ),
+  );
+  const pageBudget = Effect.fn("OrchestratorMcpService.pageBudget")(function* (
+    id: ThreadId | undefined,
+  ) {
+    if (!id || !hubOf(yield* readServerSettings, id)) return;
+    const caller = yield* threadManagement
+      .getThreadShell(id)
+      .pipe(Effect.mapError(threadManagementFailure));
+    const run = caller?.activeRunId ?? caller?.latestRunId;
+    return run ? hubPageBudget(threadManagement, id, run) : undefined;
+  });
+  /** The chats whose results `HubReports` brings to this hub. */
+  const isHubExecutor = Effect.fn("OrchestratorMcpService.isHubExecutor")(function* (
+    hubId: ThreadId,
+    thread: Pick<OrchestrationV2AppThread, "id" | "deliveryClaim">,
+  ) {
+    if (hubId === thread.id) return false;
+    const settings = yield* readServerSettings;
+    const shell = yield* threadManagement
+      .getThreadShell(thread.id)
+      .pipe(Effect.mapError(threadManagementFailure));
+    return hubOwnsThread(settings, hubId, {
+      id: thread.id,
+      deliveryClaimOwner: thread.deliveryClaim?.owner,
+      launchedByThreadId: shell?.launchedByThreadId,
+    });
+  });
+
   const longWaitFor = Effect.fn("OrchestratorMcpService.longWaitFor")(function* (
     scope: McpInvocationScope,
     parent: Pick<OrchestrationV2ThreadProjection, "thread" | "runs"> | undefined,
@@ -3839,7 +3878,74 @@ const make = Effect.gen(function* () {
               ),
             )
           : null;
-      const candidates = projectThreads
+      const treeOnly = input.treeOnly === true && parent !== undefined;
+      const treeMeta = new Map<
+        ThreadId,
+        {
+          readonly hubRole: "root" | "branch" | "adopted_line" | "executor";
+          readonly hubOwnerId: ThreadId;
+        }
+      >();
+      const budget = yield* pageBudget(parent?.thread.id);
+      let treeShells: ReadonlyMap<ThreadId, OrchestrationV2ThreadShell> | undefined;
+      let scopedThreads = projectThreads;
+      if (treeOnly && parent !== undefined) {
+        const rootId = parent.thread.id;
+        const currentSettings = yield* readServerSettings;
+        const branchIds = new Set(hubBranches(currentSettings, rootId));
+        const allShells = yield* threadManagement
+          .getShellSnapshot({
+            location: "active",
+            threadIds: projectThreads.map((thread) => thread.id),
+          })
+          .pipe(
+            Effect.map((snapshot) => new Map(snapshot.threads.map((shell) => [shell.id, shell]))),
+            Effect.mapError(listFailure),
+          );
+        treeShells = allShells;
+        const byId = new Map(projectThreads.map((x) => [x.id, x]));
+        const ownerOf = (threadId: ThreadId): ThreadId | undefined => {
+          const shell = allShells.get(threadId);
+          const proj = byId.get(threadId);
+          if (branchIds.has(threadId)) return rootId;
+          if (
+            hubOwnsThread(currentSettings, rootId, {
+              id: threadId,
+              launchedByThreadId: shell?.launchedByThreadId,
+            }) ||
+            proj?.lineage.parentThreadId === rootId
+          ) {
+            return rootId;
+          }
+          for (const branchId of branchIds) {
+            const bid = ThreadId.make(branchId);
+            if (
+              hubOwnsThread(currentSettings, bid, {
+                id: threadId,
+                launchedByThreadId: shell?.launchedByThreadId,
+              }) ||
+              proj?.lineage.parentThreadId === bid
+            ) {
+              return bid;
+            }
+          }
+          return undefined;
+        };
+        for (const thread of projectThreads) {
+          if (thread.id === rootId) continue;
+          const ownerId = ownerOf(thread.id);
+          if (ownerId === undefined) continue;
+          const hubRole =
+            ownerId === rootId && branchIds.has(thread.id)
+              ? isAdoptedLine(currentSettings, rootId, thread.id)
+                ? ("adopted_line" as const)
+                : ("branch" as const)
+              : ("executor" as const);
+          treeMeta.set(thread.id, { hubRole, hubOwnerId: ownerId });
+        }
+        scopedThreads = projectThreads.filter((thread) => treeMeta.has(thread.id));
+      }
+      const candidates = scopedThreads
         .filter((thread) => mayBeLiveIds === null || mayBeLiveIds.has(thread.id))
         .filter(
           (thread) =>
@@ -3857,19 +3963,23 @@ const make = Effect.gen(function* () {
         );
       // Shells are the costly part, so build them only for the threads the page needs.
       const shellsOf = (threads: ReadonlyArray<{ readonly id: ThreadId }>) =>
-        threads.length === 0
-          ? Effect.succeed([])
-          : threadManagement
-              .getShellSnapshot({ location: "active", threadIds: threads.map(({ id }) => id) })
-              .pipe(
-                Effect.map((snapshot) => {
-                  const shellsById = new Map(snapshot.threads.map((shell) => [shell.id, shell]));
-                  return threads.flatMap(({ id }) => shellsById.get(id) ?? []);
-                }),
-                Effect.mapError(listFailure),
-              );
+        treeShells
+          ? Effect.succeed(threads.flatMap(({ id }) => treeShells?.get(id) ?? []))
+          : threads.length === 0
+            ? Effect.succeed([])
+            : threadManagement
+                .getShellSnapshot({ location: "active", threadIds: threads.map(({ id }) => id) })
+                .pipe(
+                  Effect.map((snapshot) => {
+                    const shellsById = new Map(snapshot.threads.map((shell) => [shell.id, shell]));
+                    return threads.flatMap(({ id }) => shellsById.get(id) ?? []);
+                  }),
+                  Effect.mapError(listFailure),
+                );
       const cursor = input.cursor ?? 0;
-      const limit = input.limit ?? DEFAULT_THREAD_LIST_LIMIT;
+      const limit = budget
+        ? Math.min(input.limit ?? DEFAULT_THREAD_LIST_LIMIT, Math.ceil(budget.pageBytes / 900))
+        : (input.limit ?? DEFAULT_THREAD_LIST_LIMIT);
       let page: ReadonlyArray<OrchestrationV2ThreadShell>;
       let total: number;
       if (statuses === null && input.snoozed === undefined) {
@@ -3886,12 +3996,35 @@ const make = Effect.gen(function* () {
         page = filtered.slice(cursor, cursor + limit);
       }
       const nextCursor = cursor + limit < total ? cursor + limit : null;
-      return {
+      const providerQuotas = treeOnly
+        ? (yield* providerRegistry.getProviders)
+            .filter((provider) => provider.enabled)
+            .map((provider) => ({
+              instanceId: provider.instanceId,
+              driver: provider.driver,
+              windows: (provider.usageLimits?.windows ?? []).map((window) => ({
+                label: window.label,
+                remainingPercent: Math.max(0, Math.min(100, Math.round(100 - window.usedPercent))),
+                resetsAt: window.resetsAt ?? null,
+              })),
+            }))
+        : undefined;
+      const header = {
         projectId,
         currentThreadId: parent?.thread.id ?? null,
-        threads: page.map((shell) => listItemFromShell(scope, shell, nowMs)),
-        nextCursor,
+        ...(providerQuotas === undefined ? {} : { providerQuotas }),
         total,
+      };
+      const rows = page.map((shell) => {
+        const item = listItemFromShell(scope, shell, nowMs);
+        const meta = treeMeta.get(shell.id);
+        return meta === undefined ? item : { ...item, ...meta };
+      });
+      return {
+        ...header,
+        ...(budget
+          ? fitHubListPage(rows, cursor, total, header, budget, limit)
+          : { threads: rows, nextCursor }),
       } satisfies OrchestratorMcpThreadListResult;
     }),
     readThread: Effect.fn("OrchestratorMcpService.readThread")(function* (
@@ -3899,7 +4032,9 @@ const make = Effect.gen(function* () {
       input,
       peek = false,
     ) {
-      const runLimit = input.runLimit ?? DEFAULT_THREAD_RUN_LIMIT;
+      const budget = yield* pageBudget(scope.thread?.threadId);
+      const targeted = input.itemId !== undefined || input.expectedRevision !== undefined;
+      const runLimit = input.runLimit ?? (budget && !targeted ? 3 : DEFAULT_THREAD_RUN_LIMIT);
       const { parent, target, shell, runCount } = yield* loadReadableThread(
         scope,
         input.threadId,
@@ -3914,7 +4049,11 @@ const make = Effect.gen(function* () {
           "The requested delivery revision is no longer current. Check the latest assignment before acceptance.",
         );
       const view = input.view ?? "messages";
-      const limit = input.limit ?? DEFAULT_THREAD_READ_LIMIT;
+      const requestedLimit = input.limit ?? DEFAULT_THREAD_READ_LIMIT;
+      const limit =
+        budget && !targeted
+          ? Math.min(requestedLimit, Math.ceil(budget.pageBytes / 500))
+          : requestedLimit;
       const maxChars = input.maxCharsPerItem ?? DEFAULT_THREAD_ITEM_MAX_CHARS;
       const newestFirst = input.beforePosition !== undefined || input.afterPosition === undefined;
       const timeline = yield* threadManagement
@@ -3985,6 +4124,7 @@ const make = Effect.gen(function* () {
           ...(input.itemId === undefined ? {} : { textOffset: input.textOffset ?? 0 }),
         })),
         newestFirst,
+        targeted ? undefined : budget?.pageBytes,
       );
       const page = timeline.items.slice(start, start + items.length);
       const returnedRunIds = new Set(
@@ -4037,7 +4177,7 @@ const make = Effect.gen(function* () {
           }
         }
       }
-      return {
+      const response = {
         thread,
         recentRuns,
         items,
@@ -4045,6 +4185,8 @@ const make = Effect.gen(function* () {
         hasMore: timeline.hasMore || (!newestFirst && items.length < timeline.items.length),
         earlierPosition: timeline.hasEarlier || start > 0 ? (items[0]?.position ?? null) : null,
       } satisfies OrchestratorMcpThreadReadResult;
+      budget?.record(response);
+      return response;
     }),
     sendToThread: Effect.fn("OrchestratorMcpService.sendToThread")(function* (scope, input) {
       const { parent, limits, target } = yield* loadScopedThread(scope, input.threadId, ["runs"]);
@@ -4141,6 +4283,14 @@ const make = Effect.gen(function* () {
           peers.set(other.threadId, peer);
         }
       }
+      // T3 wakes a hub when its executors finish, so holding its turn open only costs it context.
+      const hub =
+        parent === undefined ? undefined : hubOf(yield* readServerSettings, parent.thread.id);
+      const hubIsWoken =
+        hub !== undefined &&
+        (yield* Effect.forEach([...peers.values()], (peer) =>
+          isHubExecutor(parent!.thread.id, peer.thread),
+        )).every(Boolean);
       const waitOne = (timeoutMs: number, threadId: ThreadId, runId?: RunId) =>
         threadManagement
           .waitForThread({
@@ -4163,13 +4313,15 @@ const make = Effect.gen(function* () {
           waitOne(timeoutMs, input.threadId, input.runId),
         );
       const longWait =
-        parent?.thread.id === input.threadId ? undefined : yield* longWaitFor(scope, parent);
+        hubIsWoken || parent?.thread.id === input.threadId
+          ? undefined
+          : yield* longWaitFor(scope, parent);
       const result =
         longWait === undefined
           ? yield* wait(
               Math.min(
                 MAX_WAIT_TIMEOUT_MS,
-                Math.max(1, input.timeoutMs ?? DEFAULT_WAIT_TIMEOUT_MS),
+                Math.max(1, hubIsWoken ? 1 : (input.timeoutMs ?? DEFAULT_WAIT_TIMEOUT_MS)),
               ),
             )
           : yield* Effect.raceFirst(
@@ -4290,7 +4442,11 @@ const make = Effect.gen(function* () {
         timedOut: result.timedOut,
         ...(answerState === undefined ? {} : { toolCalls: answerState.toolCalls }),
         ...(result.pendingApproval ? { pendingApproval: result.pendingApproval } : {}),
-        ...(wakesCaller ? { next: ORCHESTRATOR_MCP_RUNNING_TASK_NEXT } : {}),
+        ...(wakesCaller
+          ? { next: ORCHESTRATOR_MCP_RUNNING_TASK_NEXT }
+          : hubIsWoken && result.timedOut
+            ? { next: HUB_WAIT_NEXT }
+            : {}),
         ...(result.resultRun === undefined
           ? {}
           : {
@@ -4303,6 +4459,16 @@ const make = Effect.gen(function* () {
       const { parent, limits, target } = yield* loadScopedThread(scope, input.threadId, ["runs"]);
       yield* assertLiveCallerForOtherThread(scope, parent, target);
       yield* assertTargetWithinLimits(limits, target.thread);
+      if (
+        parent !== undefined &&
+        parent.thread.id !== input.threadId &&
+        hubOf(yield* readServerSettings, parent.thread.id) !== undefined &&
+        !(yield* isHubExecutor(parent.thread.id, target.thread))
+      )
+        return yield* failure(
+          "invalid_request",
+          "A coordinator stops only the chats it started. Ask the user about this one.",
+        );
       const key = yield* requestKey(input.clientRequestId);
       // A peer from before `stop` drops it when decoding, so it interrupts
       // the run instead, as this call did then.

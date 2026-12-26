@@ -1961,6 +1961,8 @@ describe("OrchestratorMcpService provider resolution", () => {
       | "unreadable";
     readonly output?: string;
     readonly runStatus?: "failed";
+    /** The caller is a coordinator, and started the chat or not. */
+    readonly hub?: "started" | "foreign";
   }) {
     const revision = MessageId.make("review-revision");
     const messageId = MessageId.make("review-answer");
@@ -2061,6 +2063,7 @@ describe("OrchestratorMcpService provider resolution", () => {
         getThreadShell: (threadId) =>
           Effect.succeed({
             ...liveThreadShell(threadId),
+            ...(input.hub === "started" ? { launchedByThreadId: parentThreadId } : {}),
             ...(visible(threadId)
               ? {
                   delivery: {
@@ -2096,7 +2099,11 @@ describe("OrchestratorMcpService provider resolution", () => {
             }),
           ),
       }),
-      ServerSettings.layerTest(),
+      ServerSettings.layerTest(
+        input.hub === undefined
+          ? {}
+          : { collaboration: { hubs: { [parentThreadId]: { ledger: "C:\\hub\\ledger.md" } } } },
+      ),
       providerRegistryLayer([
         providerSnapshot({
           instanceId: codexInstanceId,
@@ -2144,6 +2151,20 @@ describe("OrchestratorMcpService provider resolution", () => {
           });
         else assert.isUndefined(result.peerReply, visible);
       }
+    }),
+  );
+
+  it.effect("does not hold a coordinator's turn for a chat that will wake it", () =>
+    Effect.gen(function* () {
+      const own = yield* threadWaitHarness({ driver: "claudeAgent", hub: "started", blocks: true });
+      const result = yield* own.wait();
+      assert.isTrue(result.timedOut);
+      assert.include(result.next, "T3 sends you this result");
+      assert.deepEqual(yield* Ref.get(own.budgets), [1]);
+      // T3 brings it nothing from a chat it did not start, so waiting still works there.
+      const foreign = yield* threadWaitHarness({ driver: "claudeAgent", hub: "foreign" });
+      assert.isUndefined((yield* foreign.wait()).next);
+      assert.isAbove((yield* Ref.get(foreign.budgets))[0]!, 1);
     }),
   );
 

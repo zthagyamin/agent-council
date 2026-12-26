@@ -985,7 +985,7 @@ type SidebarThreadStatusInput = Pick<
   | "blockedOnThreadWait"
 >;
 
-export type SidebarActivityFilter = "all" | "attention" | "running";
+export type SidebarActivityFilter = "all" | "attention" | "running" | "pinned";
 
 export function groupSidebarActivity<T extends SidebarThreadSummary>(
   threads: readonly T[],

@@ -71,6 +71,7 @@ import {
   withInlineContext,
 } from "./ContextHandoffDelivery.ts";
 import { COLLABORATION_CHECK, isUserTaskForClaude } from "./collaborationCheck.ts";
+import { hubBranches, hubOf, makeHubNotes } from "./hub.ts";
 import { isProviderCommand, outputInstructions } from "./runOutput.ts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
@@ -324,10 +325,14 @@ export const layer: Layer.Layer<
     const runtimePolicy = yield* RuntimePolicy.RuntimePolicyV2;
     const restoreMissingWorktree = yield* makeRestoreMissingWorktree;
     const worktreeRestore = yield* ThreadWorktreeRestore;
-    const remindClaudeAtStart = (yield* ServerSettings.ServerSettingsService).getSettings.pipe(
+    const serverSettings = yield* ServerSettings.ServerSettingsService;
+    const remindClaudeAtStart = serverSettings.getSettings.pipe(
       Effect.map((settings) => settings.collaboration.remindClaudeAtStart),
       Effect.orElseSucceed(() => true),
     );
+    const readHubSettings = () =>
+      serverSettings.getSettings.pipe(Effect.orElseSucceed(() => undefined));
+    const hubNotes = makeHubNotes();
     const turnItemPositions = yield* TurnItemPositionStore.TurnItemPositionStoreV2;
 
     // Build draining callbacks outside startup scope so they cannot retain full thread history.
@@ -1159,18 +1164,78 @@ export const layer: Layer.Layer<
         .filter((part) => part !== "")
         .join("\n\n");
       // A native resume sends no prompt, so it has nothing to put the question in.
+      const canCarryNote = !(manualResume && unsentResumeMessage === undefined) && !slashCommand;
+      // Tasks from the user, the coordinator above, or a server wake: wakes still receive the full
+      // brief on the first turn after restart/compaction and omit the reminder once briefed.
+      const hubSettings = canCarryNote ? yield* readHubSettings() : undefined;
+      const hub = hubSettings === undefined ? undefined : hubOf(hubSettings, projection.thread.id);
+      const isServerWake = providerMessage.creationSource === "server";
+      const hubDeltaNote = yield* Effect.gen(function* () {
+        if (hub === undefined || hubSettings === undefined || hub.parent !== undefined) return "";
+        const branchIds = hubBranches(hubSettings, projection.thread.id);
+        if (branchIds.length === 0) return "";
+        const lastCompleted = projection.runs.findLast(
+          (candidate) => candidate.ordinal < run.ordinal && candidate.completedAt != null,
+        );
+        const since =
+          lastCompleted?.completedAt != null
+            ? DateTime.formatIso(lastCompleted.completedAt)
+            : hub.since;
+        if (since === undefined) return "";
+        const deltas = yield* Effect.suspend(() =>
+          projectionStore.getHubBranchDeltas({
+            hubId: projection.thread.id,
+            branchIds,
+            since,
+          }),
+        ).pipe(Effect.catchCause(() => Effect.succeed([] as ReadonlyArray<never>)));
+        if (deltas.length === 0) return "";
+        return `[T3 Code] Direct user updates in your tree since your last turn: ${deltas.map((item) => `${item.title} (${item.status}, threadId: ${item.threadId})`).join("; ")}. Inspect with t3_thread_peek if relevant.`;
+      });
+      const hubNote =
+        hub === undefined
+          ? undefined
+          : yield* projectionStore
+              .getThreadRecords(projection.thread.id, ["turnItems"], {
+                turnItemTypes: ["compaction"],
+              })
+              .pipe(
+                Effect.map(({ turnItems }) => String(turnItems.length)),
+                Effect.orElseSucceed(() => run.id),
+                Effect.map((compactions) => {
+                  const contextFor = (nativeId: string | null | undefined) =>
+                    [
+                      providerThread.id,
+                      nativeId ?? "",
+                      compactions,
+                      run.freshContext === true ? run.id : "",
+                    ].join("\n");
+                  const note = hubNotes(
+                    projection.thread.id,
+                    hub,
+                    contextFor(providerThread.nativeThreadRef?.nativeId),
+                    isServerWake,
+                  );
+                  return {
+                    text: [note.text, hubDeltaNote].filter((part) => part !== "").join("\n\n"),
+                    delivered: (nativeId: string | null | undefined) =>
+                      note.delivered(contextFor(nativeId)),
+                  };
+                }),
+              );
       const collaborationCheck =
-        !(manualResume && unsentResumeMessage === undefined) &&
-        !slashCommand &&
-        isUserTaskForClaude({
-          driver: session.driver,
-          assignedLeaf: resolvedRuntimePolicy.assignedLeaf === true,
-          lineage: projection.thread.lineage,
-          message: providerMessage,
-        }) &&
-        (yield* remindClaudeAtStart)
-          ? COLLABORATION_CHECK
-          : "";
+        hubNote !== undefined
+          ? hubNote.text
+          : canCarryNote &&
+              isUserTaskForClaude({
+                driver: session.driver,
+                assignedLeaf: resolvedRuntimePolicy.assignedLeaf === true,
+                lineage: projection.thread.lineage,
+                message: providerMessage,
+              }) &&
+              (yield* remindClaudeAtStart)
+            ? COLLABORATION_CHECK
+            : "";
       const tokenCap = yield* handoffTokenCapConfig.pipe(
         Effect.orElseSucceed(() => DEFAULT_HANDOFF_TOKEN_CAP),
       );
@@ -2306,6 +2371,7 @@ export const layer: Layer.Layer<
               if (promptDroppedOnTerminal) return;
               // After provider acceptance, failed delivery bookkeeping must not stop live ingestion.
               const nativeThreadId = runningProviderThread.nativeThreadRef?.nativeId;
+              hubNote?.delivered(nativeThreadId ?? providerThread.nativeThreadRef?.nativeId);
               yield* Effect.forEach(
                 [
                   delivery.delivered,

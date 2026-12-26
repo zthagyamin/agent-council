@@ -1523,6 +1523,11 @@ export function createServerEnvironmentAtoms<R, E>(
 
   return {
     configValueAtom,
+    threadLifecycle: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:thread-lifecycle",
+      tag: WS_METHODS.serverThreadLifecycle,
+      concurrency: { mode: "serial", key: ({ environmentId }) => environmentId },
+    }),
     runStorageCleanup: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:server:run-storage-cleanup",
       tag: WS_METHODS.serverRunStorageCleanup,

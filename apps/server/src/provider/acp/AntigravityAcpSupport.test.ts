@@ -1,3 +1,8 @@
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- sync test fixture writes directly to isolated inspect temp folder.
+import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- sync test fixture builds paths across inspect temp folder.
+import * as NodePath from "node:path";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
 import {
@@ -21,7 +26,42 @@ import {
   antigravitySessionMeta,
   antigravitySessionMode,
   buildAntigravityPrompt,
+  makeAntigravityHubNotificationReconciler,
 } from "./AntigravityAcpSupport.ts";
+import { makeHubTurnInspectionBudget } from "../../orchestration-v2/HubInspection.ts";
+it("uses the same memory exemption and native UTF-8 accounting on final ACP updates", () => {
+  const budget = makeHubTurnInspectionBudget();
+  const collect = makeAntigravityHubNotificationReconciler(["C:/app/projects"]);
+  const policy = {
+    runtimeMode: "full-access" as const,
+    cwd: "C:/work",
+    coordinatorHubPolicy: { ledger: "C:/work/notes/ledger.md" },
+  };
+  const done = (toolCallId: string, path: string) =>
+    collect(
+      {
+        sessionId: "one",
+        update: {
+          sessionUpdate: "tool_call",
+          toolCallId,
+          kind: "read",
+          status: "completed",
+          title: "Read",
+          locations: [{ path }],
+          rawOutput: "中".repeat(100),
+          content: [{ type: "content", content: { type: "text", text: "中".repeat(100) } }],
+        },
+      },
+      policy,
+      "turn",
+      budget,
+    );
+  done("mem", "C:/app/projects/p/memory/view.md");
+  expect(budget.calls).toBe(0);
+  done("file", "C:/app/projects/p/other/view.md");
+  done("file", "C:/app/projects/p/other/view.md");
+  expect([budget.calls, budget.readBytes]).toEqual([1, 300]);
+});
 
 const modelConfig = {
   id: "model",
@@ -258,6 +298,264 @@ describe("Antigravity Auto", () => {
         makeReq("execute", { CommandLine: "Get-ChildItem -Name" }),
       ),
     ).toBe("ask");
+
+    // Analysis recompute peers allow scripts and writes strictly inside allowedWritePaths.
+    const analysisPolicy = {
+      runtimeMode: "full-access" as const,
+      cwd: "C:\\workspace",
+      allowedWritePaths: ["C:\\workspace\\out\\analysis"],
+    };
+    expect(
+      antigravityPermissionDisposition(
+        analysisPolicy,
+        makeReq("execute", { CommandLine: "python -c 'print(1+1)'" }),
+      ),
+    ).toBe("allow");
+    expect(
+      antigravityPermissionDisposition(analysisPolicy, {
+        sessionId: "session-1",
+        toolCall: {
+          toolCallId: "call-ok",
+          title: "Write report",
+          kind: "edit",
+          locations: [{ path: "C:\\workspace\\out\\analysis\\summary.md" }],
+        },
+        options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }],
+      }),
+    ).toBe("allow");
+    expect(
+      antigravityPermissionDisposition(analysisPolicy, {
+        sessionId: "session-1",
+        toolCall: {
+          toolCallId: "call-bad",
+          title: "Edit source",
+          kind: "edit",
+          locations: [{ path: "C:\\workspace\\src\\app.ts" }],
+        },
+        options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }],
+      }),
+    ).toBe("deny");
+    expect(antigravityPermissionDisposition(analysisPolicy, makeReq("edit"))).toBe("deny");
+    expect(antigravityAutomaticRefusals(analysisPolicy)?.limits).toContain("write_scope_limit");
+
+    // Coordinator hubs on Gemini/Antigravity are hard-enforced identically to Claude hubs.
+    const hubScript = "C:\\Users\\demo\\kb.ps1";
+    const hubPolicy = {
+      runtimeMode: "full-access" as const,
+      cwd: "C:\\workspace",
+      coordinatorHubPolicy: {
+        ledger: "C:\\workspace\\hub\\ledger.md",
+        scripts: [hubScript],
+      },
+    };
+    expect(antigravityPermissionDisposition(hubPolicy, makeReq("read"))).toBe("allow");
+    expect(antigravityPermissionDisposition(hubPolicy, makeReq("search"))).toBe("allow");
+    // Advertised hub MCP tools allowed; non-hub MCP tools (e.g. t3_thread_wait, delegate_task) denied.
+    const makeMcpReq = (
+      title: string,
+      rawInput?: Record<string, unknown>,
+    ): EffectAcpSchema.RequestPermissionRequest => ({
+      sessionId: "session-1",
+      toolCall: { toolCallId: "call-mcp", title, kind: "execute", rawInput },
+      options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }],
+    });
+    expect(
+      antigravityPermissionDisposition(hubPolicy, makeMcpReq("Run mcp_t3-code_t3_thread_launch")),
+    ).toBe("allow");
+    expect(
+      antigravityPermissionDisposition(
+        hubPolicy,
+        makeMcpReq("MCP Tool t3_thread_list", {
+          ServerName: "t3-code",
+          ToolName: "t3_thread_list",
+        }),
+      ),
+    ).toBe("allow");
+    // t3_thread_wait is allowed through so T3 returns HUB_WAIT_NEXT cleanly; delegate_task is denied.
+    expect(
+      antigravityPermissionDisposition(hubPolicy, makeMcpReq("Run mcp_t3-code_t3_thread_wait")),
+    ).toBe("allow");
+    expect(
+      antigravityPermissionDisposition(
+        hubPolicy,
+        makeMcpReq("MCP Tool delegate_task", {
+          ServerName: "t3-code",
+          ToolName: "delegate_task",
+        }),
+      ),
+    ).toBe("deny");
+    // Writes: ONLY .md inside the ledger folder.
+    const makeEditReq = (path: string): EffectAcpSchema.RequestPermissionRequest => ({
+      sessionId: "session-1",
+      toolCall: {
+        toolCallId: "call-edit",
+        title: "Edit file",
+        kind: "edit",
+        locations: [{ path }],
+      },
+      options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }],
+    });
+    expect(
+      antigravityPermissionDisposition(hubPolicy, makeEditReq("C:\\workspace\\hub\\ledger.md")),
+    ).toBe("allow");
+    expect(
+      antigravityPermissionDisposition(hubPolicy, makeEditReq("C:\\workspace\\hub\\sub\\facts.md")),
+    ).toBe("allow");
+    expect(
+      antigravityPermissionDisposition(hubPolicy, makeEditReq("C:\\workspace\\hub\\run.py")),
+    ).toBe("deny");
+    expect(
+      antigravityPermissionDisposition(hubPolicy, makeEditReq("C:\\workspace\\other\\notes.md")),
+    ).toBe("deny");
+    expect(antigravityPermissionDisposition(hubPolicy, makeReq("edit"))).toBe("deny");
+    // Shell: ONLY listed scripts, single call, no chaining.
+    expect(
+      antigravityPermissionDisposition(
+        hubPolicy,
+        makeReq("execute", {
+          CommandLine: `pwsh -NoProfile -File "${hubScript}" -Action Write`,
+        }),
+      ),
+    ).toBe("allow");
+    expect(
+      antigravityPermissionDisposition(
+        hubPolicy,
+        makeReq("execute", {
+          CommandLine: `pwsh -NoProfile -File "${hubScript}"; python evil.py`,
+        }),
+      ),
+    ).toBe("deny");
+    expect(
+      antigravityPermissionDisposition(
+        hubPolicy,
+        makeReq("execute", { CommandLine: "python train.py" }),
+      ),
+    ).toBe("deny");
+    expect(antigravityAutomaticRefusals(hubPolicy)?.limits).toContain("coordinator_hub_limit");
+    expect(antigravityAutomaticRefusals(hubPolicy)?.followUp).toContain("t3_thread_launch");
+
+    // Per-turn inspection budget on Gemini hubs: 6 non-ledger read/search calls allowed, 7th denied;
+    // ledger reads and media reads stay exempt, and a fresh turn policy resets the budget.
+    const freshTurnPolicy = {
+      runtimeMode: "full-access" as const,
+      cwd: "C:\\workspace",
+      coordinatorHubPolicy: { ledger: "C:\\workspace\\hub\\ledger.md" },
+    };
+    const makeReadReq = (
+      toolCallId: string,
+      path: string,
+      kind: "read" | "search" = "read",
+    ): EffectAcpSchema.RequestPermissionRequest => ({
+      sessionId: "session-1",
+      toolCall: { toolCallId, title: "Inspect", kind, locations: [{ path }] },
+      options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }],
+    });
+    for (let i = 0; i < 10; i++) {
+      expect(
+        antigravityPermissionDisposition(
+          freshTurnPolicy,
+          makeReadReq(`ledger-${i}`, "C:\\workspace\\hub\\ledger.md"),
+        ),
+      ).toBe("allow");
+    }
+    for (let i = 0; i < 6; i++) {
+      expect(
+        antigravityPermissionDisposition(
+          freshTurnPolicy,
+          makeReadReq(`ext-${i}`, `C:\\workspace\\src\\f${i}.ts`, i % 2 === 0 ? "read" : "search"),
+        ),
+      ).toBe("allow");
+    }
+    // Same toolCallId is idempotent.
+    expect(
+      antigravityPermissionDisposition(
+        freshTurnPolicy,
+        makeReadReq("ext-0", "C:\\workspace\\src\\f0.ts"),
+      ),
+    ).toBe("allow");
+    // 7th distinct non-ledger inspect call is denied.
+    expect(
+      antigravityPermissionDisposition(
+        freshTurnPolicy,
+        makeReadReq("ext-over", "C:\\workspace\\src\\f6.ts"),
+      ),
+    ).toBe("deny");
+    // New turn policy starts with a clean budget.
+    expect(
+      antigravityPermissionDisposition(
+        { ...freshTurnPolicy },
+        makeReadReq("next-turn-1", "C:\\workspace\\src\\f6.ts"),
+      ),
+    ).toBe("allow");
+
+    // 72,000-byte real file read without limit is < 80 KB single-file limit but > 48 KB turn budget -> denied.
+    const tempBase = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-acp-support-"));
+    try {
+      const ledgerDir = NodePath.join(tempBase, "hub");
+      const outDir = NodePath.join(tempBase, "src");
+      NodeFS.mkdirSync(ledgerDir, { recursive: true });
+      NodeFS.mkdirSync(outDir, { recursive: true });
+      const file72k = NodePath.join(outDir, "file72k.ts");
+      const file100k = NodePath.join(outDir, "file100k.ts");
+      NodeFS.writeFileSync(file72k, "x".repeat(72_000));
+      NodeFS.writeFileSync(file100k, "x".repeat(100_000));
+
+      const realPolicy = {
+        runtimeMode: "full-access" as const,
+        cwd: ledgerDir,
+        coordinatorHubPolicy: { ledger: NodePath.join(ledgerDir, "ledger.md") },
+      };
+      // Unbounded 72,000-byte read must be denied by 48 KB turn budget.
+      expect(antigravityPermissionDisposition(realPolicy, makeReadReq("read-72k", file72k))).toBe(
+        "deny",
+      );
+      // Unbounded 100,000-byte read must be denied by 80 KB single-file ceiling, while bounded range passes.
+      expect(antigravityPermissionDisposition(realPolicy, makeReadReq("read-100k", file100k))).toBe(
+        "deny",
+      );
+      expect(
+        antigravityPermissionDisposition(realPolicy, {
+          sessionId: "session-1",
+          toolCall: {
+            toolCallId: "read-100k-bounded",
+            title: "Inspect",
+            kind: "read",
+            locations: [{ path: file100k }],
+            rawInput: { AbsolutePath: file100k, StartLine: 1, EndLine: 50 },
+          },
+          options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }],
+        }),
+      ).toBe("allow");
+      // Windows `..` traversal out of ledger folder and relative `..\\` against cwd count against budget.
+      const escapePolicy = {
+        runtimeMode: "full-access" as const,
+        cwd: ledgerDir,
+        coordinatorHubPolicy: { ledger: NodePath.join(ledgerDir, "ledger.md") },
+      };
+      for (let i = 0; i < 6; i++) {
+        expect(
+          antigravityPermissionDisposition(
+            escapePolicy,
+            makeReadReq(
+              `escape-${i}`,
+              i % 2 === 0 ? `${ledgerDir}\\..\\src\\f${i}.ts` : `..\\src\\f${i}.ts`,
+            ),
+          ),
+        ).toBe("allow");
+      }
+      expect(
+        antigravityPermissionDisposition(
+          escapePolicy,
+          makeReadReq("escape-7", `${ledgerDir}\\..\\src\\f7.ts`),
+        ),
+      ).toBe("deny");
+      // Automatic refusals expose 48 KB and ACP boundaries honestly.
+      const refusalText = antigravityAutomaticRefusals(realPolicy);
+      expect(refusalText?.limits).toContain("48");
+      expect(refusalText?.followUp).toContain("48");
+    } finally {
+      NodeFS.rmSync(tempBase, { recursive: true, force: true });
+    }
   });
 });
 

@@ -16,6 +16,7 @@ import {
   EnvironmentId,
   ForwardCompatibleNullable,
   ForwardCompatibleOptional,
+  IsoDateTime,
   OmittedWhenNull,
   ProjectId,
   ThreadId,
@@ -1352,6 +1353,10 @@ export const StorageCleanupReport = Schema.Struct({
 });
 export type StorageCleanupReport = typeof StorageCleanupReport.Type;
 
+const LifecyclePreferences = Schema.Struct({
+  enabled: Schema.Boolean,
+  intervalHours: Schema.Literals([6, 12, 24, 48, 168]),
+});
 export const StorageCleanupSettings = Schema.Struct({
   worktreeKeepWhen: WorktreeKeepWhen.pipe(
     Schema.withDecodingDefault(Effect.succeed("uncommitted-changes")),
@@ -1390,16 +1395,45 @@ export const CloudSpeechCredentials = Schema.Struct({
   openrouter: CloudSpeechCredential,
 });
 
+/**
+ * A chat kept as a light coordinator. T3 limits its tools to talking, its ledger and executor chats,
+ * and wakes it when they finish.
+ */
+export const CollaborationHubLine = Schema.Struct({
+  /** Orders from the parent hub to this adopted line before this time are ignored. */
+  since: IsoDateTime,
+});
+export type CollaborationHubLine = typeof CollaborationHubLine.Type;
+
+export const CollaborationHub = Schema.Struct({
+  /** Absolute path of the notes that outlive the chat's context. */
+  ledger: TrimmedNonEmptyString,
+  /** The coordinator above this one; a branch has no branches of its own. */
+  parent: Schema.optionalKey(ThreadId),
+  /** Assignments made before this were followed without wakes, so they are not reported. */
+  since: Schema.optionalKey(IsoDateTime),
+  /** Absolute paths of scripts it may run itself, such as one that records notes for other agents. */
+  scripts: Schema.optionalKey(Schema.Array(TrimmedNonEmptyString)),
+  /** Existing parallel chats adopted under this root hub (tree ownership only; preserves their tools and identity). */
+  lines: Schema.optionalKey(Schema.Record(ThreadId, CollaborationHubLine)),
+});
+export type CollaborationHub = typeof CollaborationHub.Type;
+
 /** Switches for how T3 brings in and looks after other model families. Each is read live. */
 export const CollaborationSettings = Schema.Struct({
   /** Ask Claude, ahead of a message the user typed, whether another model should take part. */
   remindClaudeAtStart: Schema.Boolean.pipe(Schema.withDecodingDefaultKey(Effect.succeed(true))),
   /** Carry on a read-only peer's turn that one of T3's own refusals ended without an answer. */
   resumeRefusedPeers: Schema.Boolean.pipe(Schema.withDecodingDefaultKey(Effect.succeed(true))),
+  /** Coordinator chats by thread id. */
+  hubs: Schema.Record(Schema.String, CollaborationHub).pipe(
+    Schema.withDecodingDefaultKey(Effect.succeed({})),
+  ),
 });
 export const DEFAULT_COLLABORATION_SETTINGS = {
   remindClaudeAtStart: true,
   resumeRefusedPeers: true,
+  hubs: {},
 };
 
 export const ServerSettings = Schema.Struct({
@@ -1409,6 +1443,7 @@ export const ServerSettings = Schema.Struct({
     Schema.withDecodingDefault(Effect.succeed(null)),
   ),
   worktreeCleanup: WorktreeCleanup.pipe(Schema.withDecodingDefault(Effect.succeed(null))),
+  threadLifecycle: Schema.optionalKey(LifecyclePreferences),
   storageCleanup: StorageCleanupSettings.pipe(
     Schema.withDecodingDefault(Effect.succeed(Schema.decodeSync(StorageCleanupSettings)({}))),
   ),
@@ -1891,6 +1926,7 @@ export const ServerSettingsPatch = Schema.Struct({
       ]),
     ),
   ),
+  threadLifecycle: Schema.optionalKey(LifecyclePreferences),
   storageCleanup: Schema.optionalKey(
     Schema.Struct({
       worktreeKeepWhen: Schema.optionalKey(WorktreeKeepWhen),
@@ -1911,6 +1947,8 @@ export const ServerSettingsPatch = Schema.Struct({
     Schema.Struct({
       remindClaudeAtStart: Schema.optionalKey(Schema.Boolean),
       resumeRefusedPeers: Schema.optionalKey(Schema.Boolean),
+      /** Merged by thread id; `null` makes a chat an ordinary one again. */
+      hubs: Schema.optionalKey(Schema.Record(Schema.String, Schema.NullOr(CollaborationHub))),
     }),
   ),
   enableProviderUpdateChecks: Schema.optionalKey(Schema.Boolean),
@@ -2105,7 +2143,9 @@ export function requiredScopesForServerSettingsPatch(
     ...(changesProviders ? [AuthProvidersManageScope] : []),
     ...(changesAccess ? [AuthAccessWriteScope] : []),
     // Saving a script is choosing a command for the host to run, wherever the patch carries it.
-    ...(carriesProjectScripts(patch) ? [AuthOrchestrationOperateScope] : []),
+    ...(patch.threadLifecycle || carriesProjectScripts(patch)
+      ? [AuthOrchestrationOperateScope]
+      : []),
   ];
 }
 
